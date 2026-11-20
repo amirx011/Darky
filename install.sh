@@ -2,7 +2,7 @@
 
 # ╔══════════════════════════════════════════════╗
 # ║         Darky-Plasma Installer               ║
-# ║  Supports: Arch | Fedora | RHEL-based        ║
+# ║  Supports: Arch, Fedora, RHEL, Debian, NixOS ║
 # ╚══════════════════════════════════════════════╝
 
 # NOTE: `set -e` is deliberately NOT used.
@@ -14,6 +14,12 @@
 
 REPO_URL="https://github.com/amirx011/Darky"
 TMP_DIR="/tmp/darky-install"
+
+# NixOS packages are declarative, so the installer never installs system
+# packages there. Anything missing is collected here and printed once at the
+# end as an `environment.systemPackages` line.
+DARKY_NIX_MISSING=()
+DARKY_NIX_SHELL_HINTED=0
 
 # ─── Shared terminal state module ─────────────
 # Saves the user's pre-Darky terminal setup so uninstall.sh can put it back.
@@ -85,8 +91,15 @@ detect_distro() {
         error "Could not detect distro. /etc/os-release not found."
     fi
 
+    # ── NixOS ──
+    # Declarative by design: the installer only writes under $HOME, and every
+    # package it would normally install is reported as a configuration.nix line
+    # instead. /etc/passwd and /etc/shells are generated, so chsh is skipped too.
+    if [[ "$DISTRO_ID" == "nixos" ]]; then
+        PKG_MANAGER="nix"
+        info "Detected distro: NixOS (per-user install, no system packages touched)"
     # ── Arch family (Arch, Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch...) ──
-    if [[ "$DISTRO_ID" == "arch" || "$DISTRO_LIKE" == *"arch"* ]]; then
+    elif [[ "$DISTRO_ID" == "arch" || "$DISTRO_LIKE" == *"arch"* ]]; then
         PKG_MANAGER="pacman"
         if command -v pacman &>/dev/null; then
             info "Detected distro: Arch-based (${PRETTY_NAME:-Arch Linux})"
@@ -118,6 +131,14 @@ detect_distro() {
 # ─── Install a package (no prompt) ────────────
 install_pkg_silent() {
     local pkg="$1"
+
+    # NixOS: record it for the end-of-run hint instead of touching the system.
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        nixos_want_pkg "$pkg"
+        info "${pkg} is not installed (NixOS packages are declarative)."
+        return 1
+    fi
+
     info "Installing ${pkg}..."
     if [[ "$PKG_MANAGER" == "pacman" ]]; then
         # --needed: skip reinstall. On failure refresh the db and retry once.
@@ -162,10 +183,59 @@ install_pkg_silent() {
     fi
 }
 
+# ─── NixOS: hints instead of installs ─────────
+# Nothing under /etc is writable and there is no imperative package manager to
+# call, so every "install this" request turns into a line for the user's
+# configuration.nix. Names are mapped where nixpkgs differs from distro names.
+nixos_pkg_name() {
+    case "$1" in
+        ttf-jetbrains-mono|jetbrains-mono-fonts-all) echo "jetbrains-mono" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# Remember a missing attribute, without duplicates.
+nixos_want_pkg() {
+    local attr p
+    attr="$(nixos_pkg_name "$1")"
+    for p in ${DARKY_NIX_MISSING[@]+"${DARKY_NIX_MISSING[@]}"}; do
+        [ "$p" = "$attr" ] && return 0
+    done
+    DARKY_NIX_MISSING+=("$attr")
+}
+
+# One summary at the end of the run, so the user gets a single copy-paste block.
+print_nixos_hint() {
+    [[ "$PKG_MANAGER" == "nix" ]] || return 0
+    [ "${#DARKY_NIX_MISSING[@]}" -gt 0 ] || return 0
+
+    local p
+    echo ""
+    echo -e "${BOLD}NixOS: packages this setup expects${RESET}"
+    echo "  These are optional. Add them to configuration.nix and rebuild:"
+    echo ""
+    echo "    environment.systemPackages = with pkgs; ["
+    for p in "${DARKY_NIX_MISSING[@]}"; do
+        echo "      ${p}"
+    done
+    echo "    ];"
+    echo ""
+    echo "  sudo nixos-rebuild switch"
+    echo "  (Home Manager users can put the same names in home.packages.)"
+}
+
 # ─── Install a package with confirmation ──────
 install_pkg() {
     local pkg="$1"
     local display="${2:-$1}"
+
+    # No question on NixOS: the answer would be "it cannot be installed here".
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        nixos_want_pkg "$pkg"
+        warn "${display} is not installed. Add it to configuration.nix (see the summary at the end)."
+        return 1
+    fi
+
     if ask "  Install package '${display}'?"; then
         install_pkg_silent "$pkg" || warn "${display} was not installed — continuing."
     else
@@ -177,6 +247,9 @@ install_pkg() {
 check_git() {
     if ! command -v git &>/dev/null; then
         warn "git not found."
+        if [[ "$PKG_MANAGER" == "nix" ]]; then
+            error "git is required. On NixOS run: nix shell nixpkgs#git --command ./install.sh"
+        fi
         if ask "  Install git?"; then
             # git is the one thing the installer cannot work without.
             if ! install_pkg_silent "git"; then
@@ -298,6 +371,68 @@ detect_kwrite() {
     fi
 }
 
+# ─── Login shell: chsh, or config.nix on NixOS ─
+set_login_shell() {
+    local shell="$1" shell_path current
+
+    # NixOS generates /etc/passwd and keeps /etc/shells in the read-only store,
+    # so neither the append nor chsh can stick. Print the declarative lines.
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        # getent still works on NixOS and returns the declarative shell, which
+        # is the real answer even when the current session still uses the old
+        # one (a rebuild only affects new logins).
+        local cur
+        cur="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)"
+        if [ -n "$cur" ] && [ "$(basename "$cur")" = "$shell" ]; then
+            success "${shell} is already your login shell."
+            return 0
+        fi
+
+        # install_shell and apply_shell_default both come through here.
+        [ "$DARKY_NIX_SHELL_HINTED" -eq 1 ] && return 0
+        DARKY_NIX_SHELL_HINTED=1
+        case "$shell" in
+            zsh)
+                info "NixOS: set the login shell in configuration.nix:"
+                info "  programs.zsh.enable = true;"
+                info "  users.users.${USER}.shell = pkgs.zsh;"
+                ;;
+            fish)
+                info "NixOS: set the login shell in configuration.nix:"
+                info "  programs.fish.enable = true;"
+                info "  users.users.${USER}.shell = pkgs.fish;"
+                ;;
+            *)
+                info "NixOS: bash is already the default login shell."
+                ;;
+        esac
+        info "Then run: sudo nixos-rebuild switch"
+        return 0
+    fi
+
+    shell_path="$(command -v "$shell" 2>/dev/null)"
+    if [ -z "$shell_path" ]; then
+        warn "Could not locate the ${shell} binary. Skipping login shell change."
+        return 1
+    fi
+
+    grep -qF "$shell_path" /etc/shells 2>/dev/null \
+        || echo "$shell_path" | sudo tee -a /etc/shells > /dev/null 2>&1 || true
+
+    current="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)"
+    if [ "$current" = "$shell_path" ]; then
+        success "${shell} is already your login shell."
+        return 0
+    fi
+
+    if sudo chsh -s "$shell_path" "$USER" 2>/dev/null; then
+        success "Default shell changed to ${shell}. Takes effect on next login."
+    else
+        warn "chsh failed. Run manually: chsh -s $shell_path"
+    fi
+    return 0
+}
+
 # ─── Step 0: Shell selection (Bash or Zsh) ────
 install_shell() {
     echo ""
@@ -344,14 +479,7 @@ install_shell() {
         if [[ "$SHELL" == *"zsh"* ]]; then
             success "zsh is already your default shell."
         else
-            ZSH_PATH="$(command -v zsh)"
-            grep -qF "$ZSH_PATH" /etc/shells 2>/dev/null \
-                || echo "$ZSH_PATH" | sudo tee -a /etc/shells > /dev/null 2>&1 || true
-            if sudo chsh -s "$ZSH_PATH" "$USER" 2>/dev/null; then
-                success "Default shell changed to zsh. Takes effect on next login."
-            else
-                warn "chsh failed. Run manually: chsh -s $ZSH_PATH"
-            fi
+            set_login_shell zsh
         fi
 
         [ -f "$HOME/.zshrc" ] || touch "$HOME/.zshrc"
@@ -372,17 +500,10 @@ install_shell() {
             success "fish is already installed."
         fi
 
-        FISH_PATH="$(command -v fish)"
         if [[ "$SHELL" == *"fish"* ]]; then
             success "fish is already your default shell."
         else
-            grep -qF "$FISH_PATH" /etc/shells 2>/dev/null \
-                || echo "$FISH_PATH" | sudo tee -a /etc/shells > /dev/null 2>&1 || true
-            if sudo chsh -s "$FISH_PATH" "$USER" 2>/dev/null; then
-                success "Default shell changed to fish. Takes effect on next login."
-            else
-                warn "chsh failed. Run manually: chsh -s $FISH_PATH"
-            fi
+            set_login_shell fish
         fi
 
         mkdir -p "$HOME/.config/fish"
@@ -396,15 +517,8 @@ install_shell() {
             success "bash is already installed."
         fi
 
-        BASH_PATH="$(command -v bash)"
         if [[ "$SHELL" != *"bash"* ]]; then
-            grep -qF "$BASH_PATH" /etc/shells 2>/dev/null \
-                || echo "$BASH_PATH" | sudo tee -a /etc/shells > /dev/null 2>&1 || true
-            if sudo chsh -s "$BASH_PATH" "$USER" 2>/dev/null; then
-                success "Default shell changed to bash. Takes effect on next login."
-            else
-                warn "chsh failed. Run manually: chsh -s $BASH_PATH"
-            fi
+            set_login_shell bash
         else
             success "bash is already your default shell."
         fi
@@ -435,7 +549,11 @@ ensure_download_tools() {
     command -v unzip &>/dev/null || missing+=("unzip")
 
     if [ ${#missing[@]} -gt 0 ]; then
-        info "Installing required tools: ${missing[*]}"
+        if [[ "$PKG_MANAGER" == "nix" ]]; then
+            info "Missing tools: ${missing[*]} (NixOS: add them to configuration.nix)"
+        else
+            info "Installing required tools: ${missing[*]}"
+        fi
         for tool in "${missing[@]}"; do
             install_pkg_silent "$tool" || warn "Could not install ${tool}."
         done
@@ -483,7 +601,18 @@ install_font() {
         return
     fi
 
-    if [[ "$PKG_MANAGER" == "pacman" ]]; then
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        # A user-local font needs no rebuild: fontconfig reads
+        # ~/.local/share/fonts on NixOS too.
+        if ask "  Install JetBrains Mono for this user (~/.local/share/fonts)?"; then
+            if ! install_font_from_zip; then
+                warn "JetBrains Mono could not be installed."
+                warn "NixOS alternative: fonts.packages = with pkgs; [ jetbrains-mono ];"
+            fi
+        else
+            warn "Skipped JetBrains Mono."
+        fi
+    elif [[ "$PKG_MANAGER" == "pacman" ]]; then
         if ask "  Install JetBrains Mono (ttf-jetbrains-mono)?"; then
             if ! install_pkg_silent "ttf-jetbrains-mono"; then
                 warn "pacman install failed. Falling back to direct download..."
@@ -1814,6 +1943,11 @@ install_fastfetch() {
             else
                 warn "Skipped fastfetch."
             fi
+        elif [[ "$PKG_MANAGER" == "nix" ]]; then
+            # Config files are still copied below, so the look is ready as soon
+            # as the package is added to configuration.nix and rebuilt.
+            nixos_want_pkg fastfetch
+            warn "fastfetch is not installed; add pkgs.fastfetch to configuration.nix."
         else
             install_pkg "fastfetch" "fastfetch" || true
         fi
@@ -2017,7 +2151,12 @@ install_starship() {
 
         info "Installing Starship..."
 
-        if [[ "$PKG_MANAGER" == "pacman" ]]; then
+        if [[ "$PKG_MANAGER" == "nix" ]]; then
+            # starship.toml is still copied below, so only the init line waits
+            # for the rebuild.
+            nixos_want_pkg starship
+            warn "starship is not installed; add pkgs.starship to configuration.nix."
+        elif [[ "$PKG_MANAGER" == "pacman" ]]; then
             if sudo pacman -S --needed --noconfirm starship; then
                 success "Starship installed via pacman."
             else
@@ -2055,7 +2194,7 @@ install_starship() {
         success "Starship is already installed."
     fi
 
-    if ! command -v starship &>/dev/null; then
+    if ! command -v starship &>/dev/null && [[ "$PKG_MANAGER" != "nix" ]]; then
         info "Trying the official GitHub release as a last resort..."
         if install_starship_from_github; then
             export PATH="$HOME/.local/bin:$PATH"
@@ -2063,7 +2202,7 @@ install_starship() {
         fi
     fi
 
-    if ! command -v starship &>/dev/null; then
+    if ! command -v starship &>/dev/null && [[ "$PKG_MANAGER" != "nix" ]]; then
         warn "Starship is still not available on PATH after installation."
         warn "Install it manually (https://starship.rs/guide/), then re-run this installer."
         return 0
@@ -2088,6 +2227,14 @@ install_starship() {
         fi
     else
         warn "Skipped starship.toml."
+    fi
+
+    # NixOS without the binary: the config is in place, but an init line would
+    # only print "command not found" in every new shell.
+    if ! command -v starship &>/dev/null; then
+        warn "Starship init was not added: the binary is not on PATH yet."
+        info "Add pkgs.starship to configuration.nix, run nixos-rebuild switch, then re-run the installer."
+        return 0
     fi
 
     if [[ "$CHOSEN_SHELL" == "fish" ]]; then
@@ -2205,18 +2352,8 @@ apply_shell_default() {
     prev_shell="$(current_shell_name)"
 
     # 1) Register in /etc/shells and set as login shell
-    grep -qF "$shell_path" /etc/shells 2>/dev/null \
-        || echo "$shell_path" | sudo tee -a /etc/shells > /dev/null 2>&1 || true
-
-    if [ "$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)" != "$shell_path" ]; then
-        if sudo chsh -s "$shell_path" "$USER" 2>/dev/null; then
-            success "Login shell set to ${CHOSEN_SHELL} (active after next login)."
-        else
-            warn "chsh failed. Run manually: chsh -s $shell_path"
-        fi
-    else
-        success "Login shell is already ${CHOSEN_SHELL}."
-    fi
+    #    (on NixOS this prints the configuration.nix equivalent instead)
+    set_login_shell "$CHOSEN_SHELL"
 
     # 2) ml4w / Hyprland: make the terminal launcher use the chosen shell
     local ml4w_term="$HOME/.config/ml4w/settings/terminal.sh"
@@ -2791,6 +2928,9 @@ main() {
     info "Relaunching terminal with ${DARKY_THEME_NAME} in 3 seconds..."
     sleep 3
     run_step "terminal relaunch" relaunch_terminal
+
+    # NixOS: one copy-paste block for every package this run could not install.
+    print_nixos_hint
     return 0
 }
 

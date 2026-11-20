@@ -2,8 +2,7 @@
 
 # ╔══════════════════════════════════════════════╗
 # ║         Darky-Plasma Uninstaller             ║
-# ║  Supports: Arch | Fedora | RHEL-based        ║
-# ║            Kali | Ubuntu                     ║
+# ║  Supports: Arch, Fedora, RHEL, Debian, NixOS ║
 # ╚══════════════════════════════════════════════╝
 
 # NOTE: `set -e` is deliberately NOT used — same rule as install.sh.
@@ -68,8 +67,13 @@ detect_distro() {
         error "Could not detect distro. /etc/os-release not found."
     fi
 
+    # ── NixOS ──
+    # Nothing system-wide belongs to Darky here; the only cleanup left is
+    # per-user files plus a reminder about configuration.nix.
+    if [[ "$DISTRO_ID" == "nixos" ]]; then
+        PKG_MANAGER="nix"
     # ── Arch family (Arch, Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch...) ──
-    if [[ "$DISTRO_ID" == "arch" || "$DISTRO_LIKE" == *"arch"* ]]; then
+    elif [[ "$DISTRO_ID" == "arch" || "$DISTRO_LIKE" == *"arch"* ]]; then
         PKG_MANAGER="pacman"
     elif [[ "$DISTRO_ID" == "fedora" || "$DISTRO_LIKE" == *"rhel"* ||
             "$DISTRO_LIKE" == *"fedora"* || "$DISTRO_ID" == "rhel" ||
@@ -95,6 +99,9 @@ pkg_installed() {
         pacman) pacman -Qi "$pkg" &>/dev/null ;;
         dnf)    rpm -q "$pkg" &>/dev/null ;;
         apt)    dpkg -l "$pkg" 2>/dev/null | grep -q "^ii" ;;
+        # NixOS: packages come from configuration.nix; there is nothing to query
+        # and nothing to remove from here.
+        nix)    return 1 ;;
         *)      return 1 ;;
     esac
 }
@@ -106,6 +113,7 @@ remove_pkg() {
         pacman) sudo pacman -Rns --noconfirm "$pkg" ;;
         dnf)    sudo dnf remove -y "$pkg" ;;
         apt)    sudo apt remove -y --autoremove "$pkg" ;;
+        nix)    return 1 ;;
         *)      return 1 ;;
     esac
 }
@@ -388,7 +396,9 @@ remove_starship() {
         return 0
     fi
 
-    if pkg_installed "starship" 2>/dev/null; then
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        info "NixOS: if you added pkgs.starship to configuration.nix, remove it there."
+    elif pkg_installed "starship" 2>/dev/null; then
         remove_pkg "starship" \
             && success "Starship removed via ${PKG_MANAGER}." \
             || warn "Could not remove the starship package."
@@ -501,7 +511,23 @@ remove_shell() {
     fi
 
     # Never abort the uninstall just because chsh was refused.
-    if sudo chsh -s "$OLD_SHELL" "$USER" 2>/dev/null; then
+    # NixOS owns /etc/passwd, so point at configuration.nix instead.
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        local old_name
+        old_name="$(basename "$OLD_SHELL")"
+        case "$old_name" in
+            zsh|fish|bash)
+                info "NixOS: set the login shell back in configuration.nix:"
+                info "  users.users.${USER}.shell = pkgs.${old_name};"
+                ;;
+            *)
+                info "NixOS: set your login shell back in configuration.nix."
+                info "Original shell was: $OLD_SHELL"
+                ;;
+        esac
+        info "Then run: sudo nixos-rebuild switch"
+        rm -f "$backup_file" 2>/dev/null || true
+    elif sudo chsh -s "$OLD_SHELL" "$USER" 2>/dev/null; then
         success "Default shell restored to $OLD_SHELL. Takes effect on next login."
         rm -f "$backup_file" 2>/dev/null || true
     else
@@ -708,6 +734,11 @@ main() {
     warn "Fastfetch and JetBrains Mono were intentionally kept."
     warn "Re-login or restart your terminal for all changes to take effect."
     echo ""
+    if [[ "$PKG_MANAGER" == "nix" ]]; then
+        info "NixOS: Darky never installed system packages. If you added any of"
+        info "pkgs.fastfetch, pkgs.starship or jetbrains-mono to configuration.nix"
+        info "for this setup, remove them there and run: sudo nixos-rebuild switch"
+    fi
     return 0
 }
 

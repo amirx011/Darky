@@ -2,7 +2,7 @@
 
 ## What this is
 Bash installer/uninstaller that themes a terminal environment across distros
-(Arch family, Fedora/RHEL, Debian/Ubuntu/Kali), desktops (KDE, Hyprland, other)
+(Arch family, Fedora/RHEL, Debian/Ubuntu/Kali, NixOS), desktops (KDE, Hyprland, other)
 and terminals (Konsole, Kitty, Alacritty, WezTerm, Foot, Xterm) and shells
 (Zsh, Bash, Fish).
 
@@ -10,6 +10,10 @@ and terminals (Konsole, Kitty, Alacritty, WezTerm, Foot, Xterm) and shells
 - Syntax only: `bash -n install.sh && bash -n uninstall.sh`
 - Never run the installer on the dev machine — it calls `chsh`, `pacman`/`apt`/`dnf`
   and writes to `$HOME`. Test functions in isolation with a temp `$HOME`.
+- NixOS is the exception: `PKG_MANAGER=nix` never installs anything and never
+  runs `chsh`; missing packages go into `DARKY_NIX_MISSING` and are printed as
+  one `environment.systemPackages` block at the end. Detection can be tested
+  for real with `unshare -rm` + bind-mounting a fake `/etc/os-release`.
 
 ## Gotchas
 - `chsh` only applies on the NEXT login. A running Hyprland session keeps the old

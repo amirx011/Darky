@@ -91,7 +91,7 @@ Scripted install, no questions:
 
 | | |
 |---|---|
-| **Distros** | Arch & Arch-based (Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch), Fedora, RHEL-based, Debian/Ubuntu/Kali (+ Mint, Pop!_OS, Elementary) |
+| **Distros** | Arch & Arch-based (Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch), Fedora, RHEL-based, Debian/Ubuntu/Kali (+ Mint, Pop!_OS, Elementary), NixOS |
 | **Desktops** | KDE Plasma, Hyprland, and anything else — terminal theming is desktop-independent |
 | **Terminals** | Konsole, Kitty, Alacritty, WezTerm, Foot, Ghostty, BlackBox, Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st — every installed one gets themed |
 | **Shells** | Zsh, Bash, Fish |
@@ -145,7 +145,10 @@ sudo dnf install jetbrains-mono-fonts-all
 # Arch / Arch-based
 sudo pacman -S ttf-jetbrains-mono
 
-# Ubuntu / Debian / Kali (or any distro, no package needed)
+# NixOS (declarative; needs a rebuild)
+#   fonts.packages = with pkgs; [ jetbrains-mono ];
+
+# Ubuntu / Debian / Kali / NixOS (or any distro, no package needed)
 curl -fsSL https://download.jetbrains.com/fonts/JetBrainsMono-2.304.zip -o /tmp/JetBrainsMono.zip
 unzip -oq /tmp/JetBrainsMono.zip -d /tmp/JetBrainsMono
 mkdir -p ~/.local/share/fonts/JetBrainsMono
@@ -260,6 +263,9 @@ sudo pacman -S fastfetch
 # If it is not in your repos (older mirrors / AUR-only setups):
 #   yay -S fastfetch
 
+# NixOS
+#   environment.systemPackages = with pkgs; [ fastfetch ];
+
 # Ubuntu / Debian / Kali
 curl -sL https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-amd64.deb -o /tmp/fastfetch.deb
 sudo apt install -y /tmp/fastfetch.deb
@@ -301,6 +307,9 @@ curl -sS https://starship.rs/install.sh | sh
 # Arch / Arch-based (alternative)
 sudo pacman -S starship
 
+# NixOS
+#   environment.systemPackages = with pkgs; [ starship ];
+
 # Copy config
 cp starship.toml ~/.config/starship.toml
 # All four palettes ship in the file; pick the active one (blue is default):
@@ -318,9 +327,10 @@ echo 'starship init fish | source' >> ~/.config/fish/config.fish
 
 > `install.sh` installs the prompt in three steps: your distro package, then the
 > official `starship.rs` script, and finally the official GitHub release binary
-> (installed to `~/.local/bin` when no package exists). The init line is added
-> to the right file per shell — `~/.bashrc`, `~/.zshrc`, or
-> `~/.config/fish/config.fish`.
+> (installed to `~/.local/bin` when no package exists). On NixOS none of that
+> runs — the script only names `pkgs.starship` and copies the config, since
+> packages there are declarative. The init line is added to the right file per
+> shell — `~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`.
 
 ### Hyprland notes
 
@@ -435,6 +445,41 @@ fastfetch/starship setup. It never deletes anything.
   (`pacman -Sy`) automatically if a package is not found.
 - Prefer a full system upgrade before installing: `sudo pacman -Syu`
 
+### NixOS notes
+
+NixOS is supported without fighting its model: the installer never touches
+`/etc` and never installs a package. Everything it writes lives under `$HOME`
+(terminal configs, Konsole scheme, fastfetch, Starship, font), so the whole run
+works without root.
+
+- **Packages stay declarative.** `fastfetch`, `starship`, `zsh`/`fish` and `git`
+  are not installed by the script. Whatever is missing is collected and printed
+  once at the end as a ready-to-paste block:
+
+  ```nix
+  environment.systemPackages = with pkgs; [
+    fastfetch
+    starship
+  ];
+  ```
+
+  Add it to `configuration.nix` (or `home.packages` with Home Manager) and run
+  `sudo nixos-rebuild switch`.
+- **Login shell** is not changed with `chsh` (NixOS generates `/etc/passwd` and
+  keeps `/etc/shells` in the store). The installer prints the two lines instead:
+  `programs.zsh.enable = true;` and `users.users.<name>.shell = pkgs.zsh;`.
+  The terminal theme still applies right away; only the login shell waits for
+  the rebuild.
+- **JetBrains Mono** is installed user-locally into `~/.local/share/fonts`, which
+  fontconfig reads on NixOS, so no rebuild is needed. If `curl`/`unzip` are
+  missing, the script points at `fonts.packages = with pkgs; [ jetbrains-mono ];`
+  instead.
+- **Home Manager**: a `home-manager switch` can overwrite files it manages
+  (`~/.zshrc`, `starship.toml`, terminal configs). Either move the Darky lines
+  into `home.file`/`programs.*.extraConfig`, or keep those files unmanaged.
+- **Uninstall** never removes packages either — it tells you which attributes to
+  drop from `configuration.nix`.
+
 ### Failure behaviour (nothing aborts the run)
 
 Neither `install.sh` nor `uninstall.sh` uses `set -e`. Every step is optional and
@@ -443,7 +488,8 @@ wrapped so that a failure only prints a `[WARN]` line and the run continues:
 - a package missing from the repo, a mirror down, no network, `chsh` denied,
   a config file that cannot be written — all warn and move on;
 - each package install retries once after refreshing the package metadata
-  (`pacman -Sy` / `dnf makecache` / `apt update`) before giving up on that package;
+  (`pacman -Sy` / `dnf makecache` / `apt update`) before giving up on that package
+  (NixOS installs nothing, so there is nothing to retry there);
 - if your chosen shell cannot be installed, the installer falls back to Bash
   instead of stopping;
 - the only hard stops are an unsupported distro and a failed `git clone`,
