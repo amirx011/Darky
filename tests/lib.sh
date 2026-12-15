@@ -30,6 +30,12 @@ newhome() {
     rm -rf "$H"
     mkdir -p "$H"
     export HOME="$H"
+    # CI runners can pre-set XDG_* vars outside the throwaway HOME; keep every
+    # XDG lookup inside the temp home so tests are isolated there too.
+    export XDG_CONFIG_HOME="$H/.config"
+    export XDG_DATA_HOME="$H/.local/share"
+    export XDG_CACHE_HOME="$H/.cache"
+    export XDG_STATE_HOME="$H/.local/state"
     export DARKY_TEST_LOG="$H/test.log"
     : > "$DARKY_TEST_LOG"
 }
