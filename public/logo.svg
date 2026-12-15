@@ -64,11 +64,6 @@ L202 104 Z" fill="url(#batFill)"/>
     </g>
     <!-- head highlight -->
     <path d="M256 174 L304 198 L286 240 L256 258 L226 240 L208 198 Z" fill="#eaf4ff" fill-opacity="0.30"/>
-    <!-- eyes -->
-    <g fill="#0b1424">
-      <path d="M224 212 L240 207 L244 223 L228 228 Z"/>
-      <path d="M288 212 L272 207 L268 223 L284 228 Z"/>
-    </g>
   </g>
 
   <!-- prompt -->
