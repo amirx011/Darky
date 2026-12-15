@@ -2,8 +2,9 @@
 # Darky headless test helpers. All tests run against a throwaway $HOME and
 # fake desktop/terminal/package-manager binaries — never the real system.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LEGACY="$ROOT/legacy"
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/darky-tests.XXXXXX")"
-export TEST_TMP ROOT
+export TEST_TMP ROOT LEGACY
 trap 'rm -rf "$TEST_TMP"' EXIT
 
 fails=0
@@ -27,16 +28,16 @@ newhome() {
 
 # Source install.sh without running parse_args/main (last two lines).
 load_install() {
-    source <(head -n -2 "$ROOT/install.sh")
-    source "$ROOT/darky-terminal-state.sh"
-    SCRIPT_DIR="$ROOT"
+    source <(head -n -2 "$LEGACY/install.sh")
+    source "$LEGACY/darky-state.sh"
+    SCRIPT_DIR="$LEGACY"
 }
 
 # Source uninstall.sh without running main (last line).
 load_uninstall() {
-    source <(head -n -1 "$ROOT/uninstall.sh")
-    source "$ROOT/darky-terminal-state.sh"
-    SCRIPT_DIR="$ROOT"
+    source <(head -n -1 "$LEGACY/uninstall.sh")
+    source "$LEGACY/darky-state.sh"
+    SCRIPT_DIR="$LEGACY"
 }
 
 # Build a temp bin dir with only the named terminal/desktop fakes plus common

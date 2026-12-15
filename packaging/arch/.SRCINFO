@@ -1,0 +1,21 @@
+pkgbase = darky
+	pkgdesc = A focused terminal with themes, tabs and matte glass
+	pkgver = 0.2.0
+	pkgrel = 1
+	url = https://github.com/amirx011/Darky
+	arch = x86_64
+	license = MIT
+	makedepends = rust
+	makedepends = cargo
+	makedepends = nodejs
+	makedepends = npm
+	makedepends = pkgconf
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libsoup3
+	depends = librsvg
+	depends = hicolor-icon-theme
+	source = darky-0.2.0.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.2.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = darky

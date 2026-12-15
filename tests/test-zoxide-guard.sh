@@ -4,12 +4,12 @@ fails=0
 ck() { if ! eval "$2"; then echo "FAIL: $1"; fails=$((fails+1)); else echo "ok: $1"; fi; }
 newhome() { H="$TEST_TMP/home-$1"; rm -rf "$H"; mkdir -p "$H"; export HOME="$H"; export DARKY_TEST_LOG="$H/test.log"; : > "$DARKY_TEST_LOG"; }
 load_install() {
-  source <(head -n -2 $ROOT/install.sh)
-  source $ROOT/darky-terminal-state.sh
+  source <(head -n -2 $LEGACY/install.sh)
+  source $LEGACY/darky-state.sh
 }
 load_uninstall() {
-  source <(head -n -2 $ROOT/uninstall.sh)
-  source $ROOT/darky-terminal-state.sh
+  source <(head -n -2 $LEGACY/uninstall.sh)
+  source $LEGACY/darky-state.sh
 }
 export PATH="$ROOT/tests/fakebin:/usr/bin:/bin"
 

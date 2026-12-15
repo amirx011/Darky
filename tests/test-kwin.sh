@@ -3,14 +3,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 fails=0
 ck() { if ! eval "$2"; then echo "FAIL: $1"; fails=$((fails+1)); else echo "ok: $1"; fi; }
 newhome() { H="$TEST_TMP/home-$1"; rm -rf "$H"; mkdir -p "$H/.config"; export HOME="$H"; export DARKY_TEST_LOG="$H/test.log"; : > "$DARKY_TEST_LOG"; }
-source_state() { source $ROOT/darky-terminal-state.sh; }
+source_state() { source $LEGACY/darky-state.sh; }
 source_install() {
-  source <(head -n -2 $ROOT/install.sh)
+  source <(head -n -2 $LEGACY/install.sh)
   source_state
   DARKY_THEME_NAME="Darky Blue"; DARKY_FONT_FAMILY="JetBrains Mono"; set_theme_palette blue
   DESKTOP=kde
 }
-source_uninstall() { source <(head -n -1 $ROOT/uninstall.sh); }
+source_uninstall() { source <(head -n -1 $LEGACY/uninstall.sh); }
 export PATH="$ROOT/tests/fakebin:/usr/bin:/bin"
 KWC=$(command -v kwriteconfig6)
 KRC=$(command -v kreadconfig6)

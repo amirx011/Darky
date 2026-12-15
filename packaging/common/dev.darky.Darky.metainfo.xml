@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.darky.Darky</id>
+  <name>Darky</name>
+  <summary>A focused terminal with themes, tabs and matte glass</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Darky is a native Linux terminal built with Tauri, Rust and xterm.js.
+      It ships eight hand-tuned colour themes, three surface presets, tabs
+      that follow the shell's working directory, configurable typography and
+      a clean interface that is English by default and becomes right-to-left
+      Persian when the system locale is Persian.
+    </p>
+  </description>
+  <launchable type="desktop-id">darky.desktop</launchable>
+  <url type="homepage">https://github.com/amirx011/Darky</url>
+  <url type="bugtracker">https://github.com/amirx011/Darky/issues</url>
+  <developer id="dev.darky">
+    <name>amirx011</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Darky with the Blue theme</caption>
+      <image>https://raw.githubusercontent.com/amirx011/Darky/main/docs/screenshots/main.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Appearance settings</caption>
+      <image>https://raw.githubusercontent.com/amirx011/Darky/main/docs/screenshots/settings.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.2.0" date="2026-12-15">
+      <description>
+        <p>Darky 0.2.0: renamed app, first-run splash, directory tab titles and distro packages.</p>
+      </description>
+    </release>
+  </releases>
+</component>

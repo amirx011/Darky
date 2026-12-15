@@ -4,9 +4,9 @@ fails=0
 ck() { if ! eval "$2"; then echo "FAIL: $1"; fails=$((fails+1)); else echo "ok: $1"; fi; }
 newhome() { H="$TEST_TMP/home-$1"; rm -rf "$H"; mkdir -p "$H"; export HOME="$H"; export DARKY_TEST_LOG="$H/test.log"; : > "$DARKY_TEST_LOG"; }
 source_retheme() {
-  source <(head -n -2 $ROOT/install.sh)
-  source $ROOT/darky-terminal-state.sh
-  SCRIPT_DIR=$ROOT
+  source <(head -n -2 $LEGACY/install.sh)
+  source $LEGACY/darky-state.sh
+  SCRIPT_DIR=$LEGACY
 }
 export PATH="$ROOT/tests/fakebin:/usr/bin:/bin"
 KRC=$(command -v kreadconfig6)

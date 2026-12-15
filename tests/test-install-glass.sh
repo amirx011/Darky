@@ -8,8 +8,8 @@ load() {
 }
 # use repo path directly
 load_install() {
-  source <(head -n -2 $ROOT/install.sh)
-  source $ROOT/darky-terminal-state.sh
+  source <(head -n -2 $LEGACY/install.sh)
+  source $LEGACY/darky-state.sh
   DARKY_THEME_NAME="Darky Blue"
   DARKY_FONT_FAMILY="JetBrains Mono"
   set_theme_palette blue

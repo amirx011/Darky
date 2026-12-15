@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Darky",
+  "version": "0.2.0",
+  "identifier": "dev.darky.Darky",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Darky",
+        "width": 980,
+        "height": 620,
+        "minWidth": 640,
+        "minHeight": 400,
+        "center": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Darky — a focused terminal with themes, tabs and matte glass",
+    "longDescription": "Darky is a GPU-friendly Tauri terminal emulator with xterm.js, a native Rust PTY backend, eight Darky themes, matte glass presets and a clean English-first UI that follows Persian system locales.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ]
+  }
+}

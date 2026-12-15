@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <title>Darky</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <img class="brand-logo" src="/logo.svg" alt="" draggable="false" />
+          <span class="brand-name">Darky</span>
+        </div>
+        <div id="tabs" class="tabs" role="tablist"></div>
+        <button
+          id="new-tab"
+          class="icon-button"
+          data-i18n-title="newTab"
+          data-i18n-aria-label="newTabLabel"
+          title="New tab (Ctrl+Shift+T)"
+          aria-label="New tab"
+        >+</button>
+        <div class="topbar-spacer" data-tauri-drag-region></div>
+        <button
+          id="settings-toggle"
+          class="icon-button"
+          data-i18n-title="settings"
+          data-i18n-aria-label="settingsLabel"
+          title="Settings (Ctrl+,)"
+          aria-label="Settings"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M12 8.25a3.75 3.75 0 1 0 0 7.5 3.75 3.75 0 0 0 0-7.5Zm8.1 4.83v-2.16l-1.9-.55a6.2 6.2 0 0 0-.63-1.52l.98-1.72-1.53-1.53-1.72.98a6.2 6.2 0 0 0-1.52-.63l-.55-1.9h-2.16l-.55 1.9a6.2 6.2 0 0 0-1.52.63l-1.72-.98-1.53 1.53.98 1.72a6.2 6.2 0 0 0-.63 1.52l-1.9.55v2.16l1.9.55c.14.54.35 1.05.63 1.52l-.98 1.72 1.53 1.53 1.72-.98c.47.28.98.49 1.52.63l.55 1.9h2.16l.55-1.9a6.2 6.2 0 0 0 1.52-.63l1.72.98 1.53-1.53-.98-1.72c.28-.47.49-.98.63-1.52l1.9-.55Z"
+            />
+          </svg>
+        </button>
+        <div class="window-controls">
+          <button
+            id="win-min"
+            class="win-button"
+            data-i18n-title="minimize"
+            data-i18n-aria-label="minimize"
+            title="Minimize"
+            aria-label="Minimize"
+          >─</button>
+          <button
+            id="win-max"
+            class="win-button"
+            data-i18n-title="maximize"
+            data-i18n-aria-label="maximize"
+            title="Maximize"
+            aria-label="Maximize"
+          >□</button>
+          <button
+            id="win-close"
+            class="win-button close"
+            data-i18n-title="close"
+            data-i18n-aria-label="close"
+            title="Close"
+            aria-label="Close"
+          >✕</button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <main id="terminals" class="terminals"></main>
+        <aside id="settings" class="settings" hidden>
+          <div class="settings-head">
+            <div>
+              <h2 data-i18n="appearance">Appearance</h2>
+              <p class="muted" data-i18n="appearanceSubtitle">
+                Theme, transparency and terminal settings
+              </p>
+            </div>
+            <button
+              id="settings-close"
+              class="icon-button"
+              data-i18n-aria-label="closeSettings"
+              aria-label="Close settings"
+            >✕</button>
+          </div>
+          <div class="settings-body">
+            <section class="setting-group">
+              <h3 data-i18n="colorTheme">Color theme</h3>
+              <div id="theme-grid" class="theme-grid"></div>
+            </section>
+
+            <section class="setting-group">
+              <h3 data-i18n="surface">Surface</h3>
+              <div id="look-grid" class="look-grid"></div>
+              <label class="range-row">
+                <span>
+                  <span data-i18n="opacity">Opacity</span>
+                  <em id="opacity-value">88%</em>
+                </span>
+                <input id="opacity-input" type="range" min="0.60" max="1" step="0.01" />
+              </label>
+            </section>
+
+            <section class="setting-group">
+              <h3 data-i18n="typography">Typography</h3>
+              <label class="field">
+                <span data-i18n="fontFamily">Font family</span>
+                <span class="select-wrap">
+                  <select id="font-family">
+                    <option value="JetBrainsMono Nerd Font">JetBrainsMono Nerd Font</option>
+                    <option value="JetBrains Mono">JetBrains Mono</option>
+                    <option value="monospace" data-i18n="fontSystem">System monospace</option>
+                  </select>
+                </span>
+              </label>
+              <label class="range-row">
+                <span>
+                  <span data-i18n="fontSize">Font size</span>
+                  <em id="font-size-value">13px</em>
+                </span>
+                <input id="font-size" type="range" min="10" max="22" step="1" />
+              </label>
+              <label class="range-row">
+                <span>
+                  <span data-i18n="lineHeight">Line height</span>
+                  <em id="line-height-value">1.20</em>
+                </span>
+                <input id="line-height" type="range" min="1" max="1.6" step="0.05" />
+              </label>
+              <label class="range-row">
+                <span>
+                  <span data-i18n="padding">Padding</span>
+                  <em id="padding-value">14px</em>
+                </span>
+                <input id="padding" type="range" min="0" max="28" step="1" />
+              </label>
+            </section>
+
+            <section class="setting-group">
+              <h3 data-i18n="terminal">Terminal</h3>
+              <label class="field">
+                <span data-i18n="cursor">Cursor</span>
+                <span class="select-wrap">
+                  <select id="cursor-style">
+                    <option value="block" data-i18n="cursorBlock">Block</option>
+                    <option value="bar" data-i18n="cursorBar">Bar</option>
+                    <option value="underline" data-i18n="cursorUnderline">Underline</option>
+                  </select>
+                </span>
+              </label>
+              <label class="check-row">
+                <input id="cursor-blink" type="checkbox" />
+                <span data-i18n="cursorBlink">Blinking cursor</span>
+              </label>
+              <label class="field">
+                <span>
+                  <span data-i18n="shellOverride">Shell override</span>
+                  <small data-i18n="shellOverrideHint">(blank = $SHELL)</small>
+                </span>
+                <input id="shell" type="text" placeholder="/bin/zsh" spellcheck="false" dir="ltr" />
+              </label>
+            </section>
+
+            <div class="settings-actions">
+              <button id="reset-settings" class="secondary-button" data-i18n="resetDefaults">
+                Reset to defaults
+              </button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <div id="splash" class="splash" hidden aria-hidden="true">
+      <div class="splash-card">
+        <img class="splash-logo" src="/logo.svg" alt="" draggable="false" />
+        <h1>Darky</h1>
+        <p class="splash-tagline" data-i18n="splashTagline">A calmer, sharper place to type.</p>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

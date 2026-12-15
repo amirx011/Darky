@@ -4,8 +4,8 @@ fails=0
 ck() { if ! eval "$2"; then echo "FAIL: $1"; fails=$((fails+1)); else echo "ok: $1"; fi; }
 newhome() { H="$TEST_TMP/home-$1"; rm -rf "$H"; mkdir -p "$H"; export HOME="$H"; export DARKY_TEST_LOG="$H/test.log"; : > "$DARKY_TEST_LOG"; }
 source_install() {
-  source <(head -n -2 $ROOT/install.sh)
-  source $ROOT/darky-terminal-state.sh
+  source <(head -n -2 $LEGACY/install.sh)
+  source $LEGACY/darky-state.sh
   DARKY_THEME_NAME="Darky Blue"; DARKY_FONT_FAMILY="JetBrains Mono"; set_theme_palette blue
   DESKTOP=hyprland
 }

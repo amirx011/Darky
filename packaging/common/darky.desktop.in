@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Darky
+Comment=A focused terminal with themes, tabs and matte glass
+Comment[fa]=ترمینالی متمرکز با تم‌ها، تب‌ها و ظاهر شیشه‌ای مات
+Exec=@EXEC@
+TryExec=@EXEC@
+Icon=darky
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;darky;
+Keywords[fa]=ترمینال;شل;کنسول;دارکی;
+StartupNotify=true
+StartupWMClass=darky

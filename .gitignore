@@ -1,6 +1,4 @@
 # ── Internal notes ─────────────────────────────
-# Technical notes for maintainers/AI assistants. Not useful for users,
-# so it stays out of the public repository.
 points.md
 AGENTS.md
 
@@ -10,3 +8,23 @@ AGENTS.md
 *.swp
 *~
 .DS_Store
+
+# ── Rust / Tauri / frontend ────────────────────
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/icons/*.icns
+src-tauri/icons/*.ico
+crates/*/target/
+core/target/
+target/
+
+# ── Packaging artifacts ────────────────────────
+packaging/out/
+*.deb
+*.rpm
+*.AppImage
+*.pkg.tar.zst
+*.tar.gz
+*.src.tar.gz

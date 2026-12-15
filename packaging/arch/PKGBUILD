@@ -1,0 +1,38 @@
+# Maintainer: amirx011 <amirx011@users.noreply.github.com>
+# shellcheck shell=bash
+pkgname=darky
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="A focused terminal with themes, tabs and matte glass"
+arch=('x86_64')
+url="https://github.com/amirx011/Darky"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'librsvg' 'hicolor-icon-theme')
+makedepends=('rust' 'cargo' 'nodejs' 'npm' 'pkgconf')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/Darky-$pkgver"
+  npm ci --no-audit --no-fund
+  npm run tauri -- build --no-bundle
+}
+
+package() {
+  cd "$srcdir/Darky-$pkgver"
+  install -Dm755 src-tauri/target/release/darky "$pkgdir/usr/bin/darky"
+  install -d "$pkgdir/usr/share/applications"
+  sed 's|@EXEC@|/usr/bin/darky|g' packaging/common/darky.desktop.in \
+    > "$pkgdir/usr/share/applications/darky.desktop"
+  chmod 644 "$pkgdir/usr/share/applications/darky.desktop"
+
+  local size
+  for size in 32 48 128 256 512; do
+    install -Dm644 "assets/icons/${size}x${size}.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/darky.png"
+  done
+  install -Dm644 packaging/common/dev.darky.Darky.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/dev.darky.Darky.metainfo.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/darky/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/darky/README.md"
+}

@@ -118,7 +118,7 @@ for desktop in $DESKTOPS; do
         fi
 
         load_install
-        SCRIPT_DIR="$ROOT"
+        SCRIPT_DIR="$LEGACY"
         set_theme_palette blue
         denv="$(desktop_env "$desktop")"
         out="$(XDG_CURRENT_DESKTOP="$denv" retheme_main 2>&1)"; rc=$?
