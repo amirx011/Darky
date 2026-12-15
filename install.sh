@@ -21,6 +21,24 @@ TMP_DIR="/tmp/darky-install"
 DARKY_NIX_MISSING=()
 DARKY_NIX_SHELL_HINTED=0
 
+# Shell the user was running before this run changed anything. Captured in
+# install_shell() so apply_shell_default() can migrate the right config even
+# after chsh/ml4w already point at the new shell.
+PREV_SHELL_NAME=""
+
+# Set by install_terminal_theme() when at least one emulator was themed, so
+# main() only relaunches a terminal when there is something new to show.
+DARKY_TERMINAL_THEMED=0
+
+# Font family every terminal writer uses. install_fonts() switches it to the
+# Nerd Font variant when that font is present, so the prompt icons have glyphs.
+DARKY_FONT_FAMILY="JetBrains Mono"
+DARKY_NERD=0
+
+# --retheme: re-apply the colour theme only. This is what the installed
+# `darky` command runs; it never installs packages or touches shell config.
+DARKY_RETHEME=0
+
 # ─── Shared terminal state module ─────────────
 # Saves the user's pre-Darky terminal setup so uninstall.sh can put it back.
 # The file lives next to this script (repo root) and is optional: if it is
@@ -71,14 +89,37 @@ try() {
 }
 
 ask() {
+    local ans
     while true; do
-        read -rp "$(echo -e "${BOLD}$1 [y/N]${RESET} ")" ans
+        # EOF (piped/closed stdin) must behave like an empty answer, otherwise
+        # an invalid previous value could keep the loop spinning forever.
+        if ! read -rp "$(echo -e "${BOLD}$1 [y/N]${RESET} ")" ans; then
+            ans=""
+        fi
         case "${ans,,}" in
             y|yes) return 0 ;;
             n|no|"") return 1 ;;
             *) echo "Please enter y or n." ;;
         esac
     done
+}
+
+# Back up a file once. First snapshot wins, so re-running the installer can
+# never replace the user's real "before" state with an already-themed copy.
+backup_once() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    [ -f "${file}.darky-backup" ] && return 0
+    cp "$file" "${file}.darky-backup" 2>/dev/null || return 0
+}
+
+# Appending to a config that does not end in a newline would glue the new
+# line onto the last one. Make sure there is a newline before every append.
+ensure_trailing_newline() {
+    local file="$1"
+    [ -s "$file" ] || return 0
+    [ -n "$(tail -c 1 "$file" 2>/dev/null)" ] || return 0
+    printf '\n' >> "$file" 2>/dev/null || true
 }
 
 # ─── Detect distro ────────────────────────────
@@ -328,6 +369,25 @@ DARKY_TERMINAL_WRITER_ALIASES=(
     "st:xterm"
 )
 
+# ─── Shared glass look ─────────────────────────
+# One opacity everywhere, matching Konsole's .colorscheme Opacity=0.80.
+# Terminals that can request blur natively do so; KWin and Hyprland also get
+# blur enabled, plus window opacity rules for terminals with no native alpha.
+DARKY_GLASS_OPACITY="0.80"
+DARKY_GLASS_OPACITY_PERCENT="80"
+DARKY_GLASS_INACTIVE_OPACITY="0.85"
+DARKY_GLASS_INACTIVE_PERCENT="85"
+DARKY_GLASS_BLUR_STRENGTH="8"
+
+# Fixed KWin window-rule ids for terminals without native transparency.
+# Kept stable so re-runs update the same rule and uninstall can find it.
+DARKY_KWIN_GLASS_RULES=(
+    "gnome-terminal;9cc4209d-5d83-49c7-ae6e-85aed8132fb4;3;gnome-terminal|org\\.gnome\\.Terminal"
+    "xterm;a29bfe55-2f89-4cfa-a803-6a7557ff0a20;2;xterm"
+    "urxvt;f6ff8154-690a-4d09-9298-f28ec90f0f33;2;urxvt"
+    "st;4cab248e-09ba-4a4c-a1b0-4bc16e23e110;2;st"
+)
+
 # ─── Detect every terminal emulator present ───
 # Fills the TERMINALS array with ids of installed terminals.
 detect_terminals() {
@@ -351,11 +411,23 @@ detect_terminals() {
         TERMINALS+=("blackbox")
     fi
 
-    # Konsole from Flatpak/Snap as a last resort.
-    if [ ${#TERMINALS[@]} -eq 0 ] \
-       && command -v flatpak &>/dev/null \
-       && flatpak list 2>/dev/null | grep -qi 'konsole'; then
-        TERMINALS+=("konsole")
+    # Konsole from Flatpak/Snap: no `konsole` binary on PATH, so it would be
+    # missed even when the user clearly has it.
+    if ! command -v konsole &>/dev/null; then
+        local has_konsole=0
+        if command -v flatpak &>/dev/null \
+           && flatpak list 2>/dev/null | grep -qi 'konsole'; then
+            has_konsole=1
+        elif command -v snap &>/dev/null \
+           && snap list 2>/dev/null | grep -qi '^konsole'; then
+            has_konsole=1
+        fi
+        if [ "$has_konsole" -eq 1 ]; then
+            case " ${TERMINALS[*]} " in
+                *" konsole "*) ;;
+                *) TERMINALS+=("konsole") ;;
+            esac
+        fi
     fi
     export TERMINALS
 }
@@ -433,6 +505,32 @@ set_login_shell() {
     return 0
 }
 
+# Point SHELL_RC at the chosen shell's rc file, snapshot it before the first
+# change when a shell switch will migrate settings into it, and make sure the
+# file (and its directory) exists.
+prepare_shell_rc() {
+    local shell="$1"
+    SHELL_RC="$(shell_rc_path "$shell")"
+    [ -n "$SHELL_RC" ] || SHELL_RC="$HOME/.bashrc"
+    mkdir -p "$(dirname "$SHELL_RC")" 2>/dev/null || true
+    [ -f "$SHELL_RC" ] || touch "$SHELL_RC" 2>/dev/null || true
+    # Snapshot after the file exists but before anything is written, so an rc
+    # that did not exist before becomes an empty backup, not a themed one.
+    if [ -n "$PREV_SHELL_NAME" ] && [ "$PREV_SHELL_NAME" != "$shell" ]; then
+        backup_once "$SHELL_RC"
+    fi
+}
+
+# True when the named shell is already the *login* shell. `$SHELL` is not
+# reliable here: it reflects the process that launched the installer (often a
+# parent shell or a script), not the passwd entry chsh would change.
+login_shell_matches() {
+    local want="$1" cur="${OLD_SHELL:-}"
+    [ -n "$cur" ] && cur="$(basename "$cur")"
+    [ -n "$cur" ] || cur="$PREV_SHELL_NAME"
+    [ "$cur" = "$want" ]
+}
+
 # ─── Step 0: Shell selection (Bash or Zsh) ────
 install_shell() {
     echo ""
@@ -444,21 +542,44 @@ install_shell() {
     echo -e "  ${CYAN}3)${RESET} Fish"
     echo ""
 
+    # Any empty/failed read (EOF on a piped or closed stdin) falls back to the
+    # shell the user already has, instead of looping forever. Interactive runs
+    # still re-prompt until a valid choice is entered.
+    local shell_choice=""
     while true; do
-        read -rp "$(echo -e "${BOLD}  Enter choice [1/2/3]: ${RESET}")" shell_choice
+        if ! read -rp "$(echo -e "${BOLD}  Enter choice [1/2/3]: ${RESET}")" shell_choice; then
+            shell_choice=""
+        fi
         case "$shell_choice" in
             1) CHOSEN_SHELL="zsh";  break ;;
             2) CHOSEN_SHELL="bash"; break ;;
             3) CHOSEN_SHELL="fish"; break ;;
+            "") break ;;
             *) echo "  Please enter 1, 2 or 3." ;;
         esac
     done
+    if [ -z "$CHOSEN_SHELL" ]; then
+        case "$(current_shell_name)" in
+            zsh|bash|fish) CHOSEN_SHELL="$(current_shell_name)" ;;
+            *)             CHOSEN_SHELL="bash" ;;
+        esac
+        info "No input — keeping your current shell (${CHOSEN_SHELL})."
+    fi
+
+    # Capture the shell that is actually in use BEFORE chsh or the ml4w
+    # launcher is touched: migration has to start from the real previous shell.
+    PREV_SHELL_NAME="$(current_shell_name)"
 
     OLD_SHELL="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)"
     if [ -n "$OLD_SHELL" ]; then
         mkdir -p "$HOME/.config/darky-backup"
-        echo "$OLD_SHELL" > "$HOME/.config/darky-backup/old-shell"
-        info "Original shell saved: $OLD_SHELL"
+        local saved_shell="$HOME/.config/darky-backup/old-shell"
+        if [ ! -s "$saved_shell" ]; then
+            echo "$OLD_SHELL" > "$saved_shell" 2>/dev/null || true
+            info "Original shell saved: $OLD_SHELL"
+        else
+            info "Original shell already saved: $(cat "$saved_shell" 2>/dev/null)"
+        fi
     fi
 
     if [[ "$CHOSEN_SHELL" == "zsh" ]]; then
@@ -467,23 +588,21 @@ install_shell() {
             if ! install_pkg_silent "zsh"; then
                 warn "zsh could not be installed — falling back to bash."
                 CHOSEN_SHELL="bash"
-                SHELL_RC="$HOME/.bashrc"
-                [ -f "$SHELL_RC" ] || touch "$SHELL_RC"
-                export CHOSEN_SHELL SHELL_RC
+                prepare_shell_rc bash
+                export CHOSEN_SHELL SHELL_RC PREV_SHELL_NAME
                 return 0
             fi
         else
             success "zsh is already installed."
         fi
 
-        if [[ "$SHELL" == *"zsh"* ]]; then
+        if login_shell_matches zsh; then
             success "zsh is already your default shell."
         else
             set_login_shell zsh
         fi
 
-        [ -f "$HOME/.zshrc" ] || touch "$HOME/.zshrc"
-        SHELL_RC="$HOME/.zshrc"
+        prepare_shell_rc zsh
 
     elif [[ "$CHOSEN_SHELL" == "fish" ]]; then
         if ! command -v fish &>/dev/null; then
@@ -491,24 +610,21 @@ install_shell() {
             if ! install_pkg_silent "fish"; then
                 warn "fish could not be installed — falling back to bash."
                 CHOSEN_SHELL="bash"
-                SHELL_RC="$HOME/.bashrc"
-                [ -f "$SHELL_RC" ] || touch "$SHELL_RC"
-                export CHOSEN_SHELL SHELL_RC
+                prepare_shell_rc bash
+                export CHOSEN_SHELL SHELL_RC PREV_SHELL_NAME
                 return 0
             fi
         else
             success "fish is already installed."
         fi
 
-        if [[ "$SHELL" == *"fish"* ]]; then
+        if login_shell_matches fish; then
             success "fish is already your default shell."
         else
             set_login_shell fish
         fi
 
-        mkdir -p "$HOME/.config/fish"
-        [ -f "$HOME/.config/fish/config.fish" ] || touch "$HOME/.config/fish/config.fish"
-        SHELL_RC="$HOME/.config/fish/config.fish"
+        prepare_shell_rc fish
 
     else
         if ! command -v bash &>/dev/null; then
@@ -517,22 +633,21 @@ install_shell() {
             success "bash is already installed."
         fi
 
-        if [[ "$SHELL" != *"bash"* ]]; then
-            set_login_shell bash
-        else
+        if login_shell_matches bash; then
             success "bash is already your default shell."
+        else
+            set_login_shell bash
         fi
 
-        [ -f "$HOME/.bashrc" ] || touch "$HOME/.bashrc"
-        SHELL_RC="$HOME/.bashrc"
+        prepare_shell_rc bash
     fi
 
-    export CHOSEN_SHELL SHELL_RC
+    export CHOSEN_SHELL SHELL_RC PREV_SHELL_NAME
 }
 
 # ─── Step 1: JetBrains Mono Font ──────────────
 jetbrains_installed() {
-    if fc-list 2>/dev/null | grep -qi "JetBrains Mono"; then
+    if fc-list 2>/dev/null | grep -qiE "JetBrains ?Mono"; then
         return 0
     fi
     if [ -d "$HOME/.local/share/fonts/JetBrainsMono" ] && \
@@ -540,6 +655,92 @@ jetbrains_installed() {
         return 0
     fi
     return 1
+}
+
+# Icon-patched variant (nerd-fonts). Its family name is "JetBrainsMono Nerd
+# Font" — no space between JetBrains and Mono — and it keeps the ligatures.
+nerd_font_installed() {
+    if [ -d "$HOME/.local/share/fonts/JetBrainsMonoNerdFont" ] && \
+       ls "$HOME/.local/share/fonts/JetBrainsMonoNerdFont"/*.ttf &>/dev/null; then
+        return 0
+    fi
+    command -v fc-list &>/dev/null || return 1
+    fc-list : family 2>/dev/null | grep -qiE "JetBrains ?Mono.*Nerd Font"
+}
+
+use_nerd_font() {
+    DARKY_FONT_FAMILY="JetBrainsMono Nerd Font"
+    DARKY_NERD=1
+}
+
+# Pick the font family every writer should use. Called both by the full
+# installer and by --retheme (which must not reinstall anything).
+detect_font_family() {
+    if nerd_font_installed; then
+        use_nerd_font
+    else
+        DARKY_FONT_FAMILY="JetBrains Mono"
+        DARKY_NERD=0
+    fi
+}
+
+# Download JetBrainsMono Nerd Font from the nerd-fonts releases. Optional: on
+# failure the installer simply keeps the text-only prompt.
+install_nerd_font() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 1b: Prompt icons (Nerd Font) ━━━${RESET}"
+
+    if nerd_font_installed; then
+        use_nerd_font
+        success "JetBrainsMono Nerd Font is installed — prompt icons enabled."
+        return 0
+    fi
+
+    if ! ask "  Install JetBrainsMono Nerd Font for prompt icons?"; then
+        info "Keeping the plain JetBrains Mono font (no prompt icons)."
+        return 0
+    fi
+
+    ensure_download_tools
+    if ! command -v curl &>/dev/null || ! command -v unzip &>/dev/null; then
+        warn "curl/unzip unavailable — skipping the icon font."
+        return 0
+    fi
+
+    local zip="$HOME/.cache/darky/JetBrainsMonoNerdFont.zip" tmp
+    mkdir -p "$(dirname "$zip")"
+    info "Downloading JetBrainsMono Nerd Font..."
+    if ! curl -fsSL --connect-timeout 20 \
+            "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip" \
+            -o "$zip" 2>/dev/null; then
+        warn "Could not download the Nerd Font — prompt stays text-only."
+        rm -f "$zip" 2>/dev/null || true
+        return 0
+    fi
+
+    tmp="$(mktemp -d 2>/dev/null)" || { rm -f "$zip"; return 0; }
+    if unzip -oq "$zip" -d "$tmp" 2>/dev/null; then
+        mkdir -p "$HOME/.local/share/fonts/JetBrainsMonoNerdFont"
+        cp "$tmp"/*.ttf "$HOME/.local/share/fonts/JetBrainsMonoNerdFont/" 2>/dev/null || true
+    fi
+    rm -rf "$tmp" "$zip"
+    if command -v fc-cache &>/dev/null; then
+        fc-cache -f "$HOME/.local/share/fonts" &>/dev/null || true
+    fi
+    detect_font_family
+    if [ "$DARKY_NERD" -eq 1 ]; then
+        success "JetBrainsMono Nerd Font installed — prompt icons enabled."
+    else
+        warn "The Nerd Font did not register with fontconfig — keeping text symbols."
+    fi
+    return 0
+}
+
+# Runs both font steps; main() calls this as one step so a skipped base font
+# never skips the icon font check.
+install_fonts() {
+    install_font
+    install_nerd_font
 }
 
 # ─── Ensure curl + unzip are available (needed for direct downloads) ───
@@ -582,8 +783,11 @@ install_font_from_zip() {
         return 1
     fi
     mkdir -p "$HOME/.local/share/fonts/JetBrainsMono"
-    cp /tmp/JetBrainsMono/fonts/ttf/*.ttf "$HOME/.local/share/fonts/JetBrainsMono/" 2>/dev/null \
-        || warn "Could not copy the JetBrains Mono font files."
+    if ! cp /tmp/JetBrainsMono/fonts/ttf/*.ttf "$HOME/.local/share/fonts/JetBrainsMono/" 2>/dev/null; then
+        warn "Could not copy the JetBrains Mono font files."
+        rm -rf /tmp/JetBrainsMono /tmp/JetBrainsMono.zip
+        return 1
+    fi
     if command -v fc-cache &>/dev/null; then
         fc-cache -f "$HOME/.local/share/fonts" &>/dev/null || true
     fi
@@ -595,6 +799,7 @@ install_font_from_zip() {
 install_font() {
     echo ""
     echo -e "${BOLD}━━━ Step 1: JetBrains Mono Font ━━━${RESET}"
+    detect_font_family
 
     if jetbrains_installed; then
         success "JetBrains Mono is already installed. Skipping."
@@ -691,6 +896,153 @@ install_rounded_corners() {
     return 0
 }
 
+# ─── Desktop glass (KDE / KWin) ───────────────
+# KWin's Blur effect is what turns terminal transparency into the frosted
+# glass look. Native Wayland terminals (Konsole, Kitty, Alacritty, Ghostty,
+# Foot) request the blur region themselves; terminals with no alpha option
+# (GNOME Terminal, xterm, urxvt, st) get a KWin window rule so they become
+# translucent too. Rules use fixed group ids, so reruns update them and
+# uninstall can remove exactly them without touching the user's own rules.
+kwin_cfg_get() {
+    local file="$1" group="$2" key="$3" kr=""
+    if command -v kreadconfig6 >/dev/null 2>&1; then
+        kr="kreadconfig6"
+    elif command -v kreadconfig5 >/dev/null 2>&1; then
+        kr="kreadconfig5"
+    fi
+    if [ -n "$kr" ]; then
+        "$kr" --file "$file" --group "$group" --key "$key" 2>/dev/null || true
+        return 0
+    fi
+    [ -f "$file" ] || return 0
+    awk -v g="$group" -v k="$key" '
+        /^\[/ {
+            cur = $0
+            sub(/^\[/, "", cur)
+            sub(/\]$/, "", cur)
+            next
+        }
+        cur == g {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (index(line, k "=") == 1) {
+                print substr(line, length(k) + 2)
+                exit
+            }
+        }
+    ' "$file" 2>/dev/null
+}
+
+# Delete only Darky's fixed KWin rule groups and their Order entries.
+darky_kwin_strip_glass_rules() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    local ids="9cc4209d-5d83-49c7-ae6e-85aed8132fb4 a29bfe55-2f89-4cfa-a803-6a7557ff0a20 f6ff8154-690a-4d09-9298-f28ec90f0f33 4cab248e-09ba-4a4c-a1b0-4bc16e23e110"
+    awk -v idlist="$ids" '
+        BEGIN {
+            n = split(idlist, ids, " ")
+            for (i = 1; i <= n; i++) drop[ids[i]] = 1
+        }
+        /^\[/ {
+            g = $0
+            sub(/^\[/, "", g)
+            sub(/\]$/, "", g)
+            skip = (g in drop)
+        }
+        skip { next }
+        /^Order=/ {
+            line = substr($0, 7)
+            cnt = split(line, arr, ",")
+            out = ""
+            for (i = 1; i <= cnt; i++) {
+                if (arr[i] != "" && !(arr[i] in drop)) {
+                    out = (out == "" ? arr[i] : out "," arr[i])
+                }
+            }
+            if (out != "") print "Order=" out
+            next
+        }
+        { print }
+    ' "$file" > "$file.darky-tmp" 2>/dev/null \
+        && mv "$file.darky-tmp" "$file" 2>/dev/null \
+        || rm -f "$file.darky-tmp" 2>/dev/null || true
+}
+
+apply_kwin_glass() {
+    detect_kwrite
+    if [ -z "$KWRITE" ]; then
+        warn "KWin config tool not found. Skipping desktop glass setup."
+        return 0
+    fi
+
+    local rc="$HOME/.config/kwinrc"
+    local rules="$HOME/.config/kwinrulesrc"
+    mkdir -p "$HOME/.config" 2>/dev/null || true
+
+    # Remember whether the blur plugin was already on, so uninstall can put
+    # the exact previous setting back (missing key stays missing).
+    local prev
+    prev="$(kwin_cfg_get "$rc" Plugins blurEnabled)"
+    if declare -F darky_extra_save >/dev/null; then
+        darky_extra_save KWIN_BLUR_PREV "${prev:-__DARKY_UNSET__}"
+    fi
+    if [ "$prev" != "true" ]; then
+        if "$KWRITE" --file "$rc" --group Plugins --key blurEnabled true 2>/dev/null; then
+            success "KWin: blur effect enabled for glass transparency."
+        else
+            warn "KWin: could not enable the blur effect."
+        fi
+    fi
+
+    darky_kwin_strip_glass_rules "$rules"
+
+    local entry term uuid match pattern wrote=0
+    for entry in "${DARKY_KWIN_GLASS_RULES[@]}"; do
+        IFS=';' read -r term uuid match pattern <<< "$entry"
+        case " ${TERMINALS[*]} " in
+            *" $term "*) ;;
+            *) continue ;;
+        esac
+        "$KWRITE" --file "$rules" --group "$uuid" \
+            --key Description "Darky Glass: ${term}" 2>/dev/null || continue
+        "$KWRITE" --file "$rules" --group "$uuid" --key wmclass "$pattern" 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" --key wmclassmatch "$match" 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" --key wmclasscomplete true 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" --key types 1 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" \
+            --key opacityactive "$DARKY_GLASS_OPACITY_PERCENT" 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" --key opacityactiverule 2 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" \
+            --key opacityinactive "$DARKY_GLASS_INACTIVE_PERCENT" 2>/dev/null || true
+        "$KWRITE" --file "$rules" --group "$uuid" --key opacityinactiverule 2 2>/dev/null || true
+        wrote=1
+    done
+    if [ "$wrote" -eq 1 ]; then
+        success "KWin: glass opacity rules added for terminals without native transparency."
+    fi
+
+    if command -v qdbus6 >/dev/null 2>&1; then
+        qdbus6 org.kde.KWin /KWin reconfigure 2>/dev/null \
+            && success "KWin reconfigured (glass changes applied live)." \
+            || true
+    elif command -v qdbus >/dev/null 2>&1; then
+        qdbus org.kde.KWin /KWin reconfigure 2>/dev/null \
+            && success "KWin reconfigured (glass changes applied live)." \
+            || true
+    else
+        warn "qdbus not found. Glass changes will apply after next login."
+    fi
+    return 0
+}
+
+# KDE only; Hyprland glass lives in ~/.config/hypr/darky.conf.
+apply_desktop_glass() {
+    if [[ "$DESKTOP" == "kde" ]]; then
+        apply_kwin_glass
+    fi
+    return 0
+}
+
 # ─── Step 3: Terminal theme (any terminal) ────
 # Four palettes with the same structure — only the colours differ. One palette
 # drives every terminal writer (the 16 ANSI colours), the Konsole scheme and
@@ -698,6 +1050,8 @@ install_rounded_corners() {
 DARKY_THEME_ENV="${DARKY_THEME:-}"
 DARKY_THEME="blue"
 DARKY_THEME_CHOSEN=0
+# 1 for the -light palettes. Drives the fastfetch ramp direction only.
+DARKY_LIGHT=0
 
 # ─── Small colour helpers (hex <-> rgb) ───────
 # Everything fastfetch-related is derived from a single accent colour per
@@ -721,20 +1075,21 @@ darky_hex_mix() {
 }
 
 set_theme_palette() {
+    DARKY_LIGHT=0
     case "${1,,}" in
         blue)
             DARKY_THEME="blue"
             DARKY_THEME_NAME="Darky Blue"
             DARKY_SCHEME="DarkyBlue"
             DARKY_CURSOR_PASTEL="94B9F8"
-            DARKY_BG="1e2229"
-            DARKY_FG="c8d0e0"
-            DARKY_CURSOR="5f87af"
+            DARKY_BG="151C24"
+            DARKY_FG="F3F7FD"
+            DARKY_CURSOR="94B9F8"
             DARKY_PALETTE=(
-                "1e2229" "e06c75" "98c379" "e5c07b"
-                "61afef" "c678dd" "56b6c2" "c8d0e0"
-                "3b4048" "e06c75" "98c379" "e5c07b"
-                "61afef" "c678dd" "56b6c2" "ffffff"
+                "151C24" "F08282" "8CD2A0" "E6C88C"
+                "94B9F8" "AAA0E4" "76CADE" "D8E3F3"
+                "263241" "FFA0A0" "AAE6B9" "F5DCA5"
+                "B4D0FF" "C6BEF8" "96E1F5" "F3F7FD"
             )
             # fastfetch is derived from this accent: pale tint -> accent.
             DARKY_ACCENT="94B9F8"
@@ -746,14 +1101,14 @@ set_theme_palette() {
             DARKY_THEME_NAME="Darky Orange"
             DARKY_SCHEME="DarkyOrange"
             DARKY_CURSOR_PASTEL="F08C5F"
-            DARKY_BG="241b17"
-            DARKY_FG="e0d6cc"
-            DARKY_CURSOR="eb6637"
+            DARKY_BG="1C1511"
+            DARKY_FG="F0E8DE"
+            DARKY_CURSOR="F08C5F"
             DARKY_PALETTE=(
-                "241b17" "e06c75" "98c379" "e5c07b"
-                "e95420" "c678dd" "56b6c2" "e0d6cc"
-                "3d302a" "e06c75" "98c379" "e5c07b"
-                "ff8a5c" "c678dd" "56b6c2" "fff4e8"
+                "1E1713" "F08282" "8CD2A0" "E6C88C"
+                "F08C5F" "C8A5E1" "76CADE" "E2D8CC"
+                "30261E" "FFA0A0" "AAE6B9" "F5DCA5"
+                "FFAF82" "E1C3F5" "96E1F5" "F6F0E8"
             )
             # Same vivid orange as the folder icons / Papirus highlight.
             DARKY_ACCENT="E95420"
@@ -770,8 +1125,8 @@ set_theme_palette() {
             DARKY_PALETTE=(
                 "21222c" "ff5555" "50fa7b" "f1fa8c"
                 "bd93f9" "ff79c6" "8be9fd" "f8f8f2"
-                "6272a4" "ff6e6e" "69ff94" "ffffa5"
-                "d6acff" "ff92df" "a4ffff" "ffffff"
+                "44475a" "ff7878" "6eff96" "ffffa5"
+                "d6acff" "ff96d7" "a5f5ff" "ffffff"
             )
             DARKY_ACCENT="BD93F9"
             ;;
@@ -781,16 +1136,86 @@ set_theme_palette() {
             DARKY_THEME_NAME="Darky Green"
             DARKY_SCHEME="DarkyGreen"
             DARKY_CURSOR_PASTEL="9DD6A4"
-            DARKY_BG="1e2229"
-            DARKY_FG="c8d0e0"
-            DARKY_CURSOR="8fd694"
+            DARKY_BG="151C24"
+            DARKY_FG="F3F7FD"
+            DARKY_CURSOR="9DD6A4"
             DARKY_PALETTE=(
-                "1e2229" "e06c75" "98c379" "e5c07b"
-                "8fd694" "c678dd" "56b6c2" "c8d0e0"
-                "3b4048" "e06c75" "98c379" "e5c07b"
-                "b4e8b8" "c678dd" "56b6c2" "ffffff"
+                "151C24" "F08282" "8CD2A0" "E6C88C"
+                "9DD6A4" "AAA0E4" "76CADE" "D8E3F3"
+                "263241" "FFA0A0" "AAE6B9" "F5DCA5"
+                "BEEBC4" "C6BEF8" "96E1F5" "F3F7FD"
             )
             DARKY_ACCENT="9DD6A4"
+            ;;
+        blue-light)
+            # Same accent, light paper. Dark ANSI colours stay readable on it;
+            # 7/15 are the pale end, mirroring how 0 is bg-ish in the dark sets.
+            DARKY_THEME="blue-light"
+            DARKY_THEME_NAME="Darky Blue Light"
+            DARKY_SCHEME="DarkyBlueLight"
+            DARKY_CURSOR_PASTEL="5B8FE0"
+            DARKY_LIGHT=1
+            DARKY_BG="F4F7FC"
+            DARKY_FG="1B2430"
+            DARKY_CURSOR="2E6BD6"
+            DARKY_PALETTE=(
+                "2A3441" "B3261E" "2E7D32" "8A6A00"
+                "1F6FEB" "7C4DBE" "0B7285" "DCE6F2"
+                "3D4B5C" "D32F2F" "388E3C" "A87F00"
+                "2E7BE8" "8E5BD0" "12869B" "FFFFFF"
+            )
+            DARKY_ACCENT="2E6BD6"
+            ;;
+        orange-light)
+            DARKY_THEME="orange-light"
+            DARKY_THEME_NAME="Darky Orange Light"
+            DARKY_SCHEME="DarkyOrangeLight"
+            DARKY_CURSOR_PASTEL="E07A45"
+            DARKY_LIGHT=1
+            DARKY_BG="FDF6F0"
+            DARKY_FG="241A14"
+            DARKY_CURSOR="C2410C"
+            DARKY_PALETTE=(
+                "2B201A" "B3261E" "2E7D32" "9A6B00"
+                "B45309" "7C4DBE" "0B7285" "EADFD6"
+                "44362D" "D32F2F" "388E3C" "B58A00"
+                "D97706" "8E5BD0" "12869B" "FFFFFF"
+            )
+            DARKY_ACCENT="C2410C"
+            ;;
+        purple-light)
+            DARKY_THEME="purple-light"
+            DARKY_THEME_NAME="Darky Purple Light"
+            DARKY_SCHEME="DarkyPurpleLight"
+            DARKY_CURSOR_PASTEL="9B7BE0"
+            DARKY_LIGHT=1
+            DARKY_BG="F8F7FC"
+            DARKY_FG="282A36"
+            DARKY_CURSOR="6D4AC7"
+            DARKY_PALETTE=(
+                "282A36" "C7254E" "2E8B57" "A6791A"
+                "6D4AC7" "B0338C" "0E7C86" "E4E1EC"
+                "44475A" "E0485F" "3FA96B" "C08F1E"
+                "7C5CE0" "C94BA5" "1E97A3" "FFFFFF"
+            )
+            DARKY_ACCENT="6D4AC7"
+            ;;
+        green-light)
+            DARKY_THEME="green-light"
+            DARKY_THEME_NAME="Darky Green Light"
+            DARKY_SCHEME="DarkyGreenLight"
+            DARKY_CURSOR_PASTEL="6DBB77"
+            DARKY_LIGHT=1
+            DARKY_BG="F4FBF5"
+            DARKY_FG="15201A"
+            DARKY_CURSOR="2E7D32"
+            DARKY_PALETTE=(
+                "243029" "B3261E" "2E7D32" "8A6A00"
+                "2E9E5B" "7C4DBE" "0B7285" "DCEFE0"
+                "3B4C41" "D32F2F" "3FA96B" "A87F00"
+                "4BB673" "8E5BD0" "12869B" "FFFFFF"
+            )
+            DARKY_ACCENT="2E7D32"
             ;;
         *) return 1 ;;
     esac
@@ -804,8 +1229,16 @@ set_theme_palette() {
     DARKY_ACCENT_G=$DARKY_HEX_G
     DARKY_ACCENT_B=$DARKY_HEX_B
     local ar=$DARKY_ACCENT_R ag=$DARKY_ACCENT_G ab=$DARKY_ACCENT_B
+    # On a light background the ramp has to run towards black instead, or the
+    # pale end would be invisible against the paper.
+    local ramp_target="#ffffff" ramp_pct=68 user_target="#ffffff" user_pct=55
+    if [ "$DARKY_LIGHT" -eq 1 ]; then
+        ramp_target="#000000"; ramp_pct=45
+        user_target="#000000"; user_pct=25
+    fi
+
     local sr sg sb i
-    darky_hex_mix "$DARKY_ACCENT" "ffffff" 68
+    darky_hex_mix "$DARKY_ACCENT" "$ramp_target" "$ramp_pct"
     sr=$DARKY_MIX_R; sg=$DARKY_MIX_G; sb=$DARKY_MIX_B
 
     DARKY_FF_RAMP=()
@@ -815,7 +1248,7 @@ set_theme_palette() {
         )
     done
 
-    darky_hex_mix "$DARKY_ACCENT" "ffffff" 55
+    darky_hex_mix "$DARKY_ACCENT" "$user_target" "$user_pct"
     DARKY_FF_USER="${DARKY_MIX_R};${DARKY_MIX_G};${DARKY_MIX_B}"
 
     darky_hex_mix "$DARKY_ACCENT" "$DARKY_BG" 35
@@ -834,6 +1267,92 @@ if [ -n "$DARKY_THEME_ENV" ]; then
         warn "Unknown DARKY_THEME '$DARKY_THEME_ENV' — ignoring it."
     fi
 fi
+
+# ─── Theme name resolution (dark / light / auto) ───
+# The active theme is recorded so `darky theme light|dark|auto` knows which
+# base colour to keep.
+darky_current_theme() {
+    local dir="${DARKY_STATE_DIR:-$HOME/.config/darky-backup}"
+    if [ -f "$dir/current-theme" ]; then
+        head -n1 "$dir/current-theme" 2>/dev/null | tr -d '[:space:]'
+    fi
+    return 0
+}
+
+darky_write_current_theme() {
+    local dir="${DARKY_STATE_DIR:-$HOME/.config/darky-backup}"
+    mkdir -p "$dir" 2>/dev/null || return 1
+    printf '%s\n' "$1" > "$dir/current-theme" 2>/dev/null || return 1
+}
+
+# blue-light -> blue, blue -> blue
+darky_base_theme() {
+    local t="${1:-}"
+    printf '%s' "${t%-light}"
+}
+
+# Is Plasma currently using a light colour scheme? Reads BackgroundNormal from
+# the active scheme file and compares its perceived brightness; falls back to
+# the scheme's name when the file cannot be read.
+darky_plasma_is_light() {
+    local scheme="" file="" bg="" r g b lum kc
+    for kc in kreadconfig6 kreadconfig5; do
+        command -v "$kc" >/dev/null 2>&1 || continue
+        scheme="$("$kc" --file kdeglobals --group General --key ColorScheme 2>/dev/null)"
+        [ -n "$scheme" ] && break
+    done
+    if [ -n "$scheme" ]; then
+        for file in "$HOME/.local/share/color-schemes/${scheme}.colorscheme" \
+                    "/usr/share/color-schemes/${scheme}.colorscheme"; do
+            [ -f "$file" ] && break
+            file=""
+        done
+        if [ -n "$file" ]; then
+            bg="$(awk -F= '
+                /^\[Colors:Window\]/ { w = 1; next }
+                /^\[/ { w = 0 }
+                w && /^BackgroundNormal=/ { print $2; exit }
+            ' "$file" 2>/dev/null)"
+        fi
+    fi
+    if [[ "$bg" =~ ^([0-9]+),([0-9]+),([0-9]+)$ ]]; then
+        r=${BASH_REMATCH[1]}; g=${BASH_REMATCH[2]}; b=${BASH_REMATCH[3]}
+        lum=$(( (r * 299 + g * 587 + b * 114) / 1000 ))
+        [ "$lum" -ge 128 ]
+        return
+    fi
+    case "$scheme" in
+        *[Ll]ight*) return 0 ;;
+    esac
+    return 1
+}
+
+# Turn a user-facing name (blue, light, dark, auto, blue-light…) into a palette
+# key. Returns non-zero for anything unknown.
+resolve_theme_name() {
+    local want="${1,,}" base cur
+    case "$want" in
+        blue|orange|purple|green|blue-light|orange-light|purple-light|green-light)
+            printf '%s' "$want"
+            ;;
+        light|dark)
+            cur="$(darky_current_theme)"
+            base="$(darky_base_theme "$cur")"
+            [ -n "$base" ] || base="blue"
+            if [ "$want" = "light" ]; then printf '%s-light' "$base"; else printf '%s' "$base"; fi
+            ;;
+        auto)
+            cur="$(darky_current_theme)"
+            base="$(darky_base_theme "$cur")"
+            [ -n "$base" ] || base="blue"
+            if darky_plasma_is_light; then printf '%s-light' "$base"; else printf '%s' "$base"; fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
 
 # Ask which colour to install. `--theme <name>` (or a non-interactive run)
 # skips this. Enter keeps Blue, the original Darky look.
@@ -855,10 +1374,14 @@ choose_theme() {
     echo "  3) Darky Purple  Dracula purple"
     echo "  4) Darky Green   pastel green"
     echo ""
+    echo "  Light variants: --theme blue-light (or run 'darky theme light' later)."
+    echo ""
 
     local ans
     while true; do
-        read -rp "$(echo -e "${BOLD}Pick a theme [1-4 / name, Enter = blue]:${RESET} ")" ans
+        if ! read -rp "$(echo -e "${BOLD}Pick a theme [1-4 / name, Enter = blue]:${RESET} ")" ans; then
+            ans=""
+        fi
         case "${ans,,}" in
             ""|1|blue|b)     set_theme_palette blue   && break ;;
             2|orange|o)      set_theme_palette orange && break ;;
@@ -877,14 +1400,26 @@ theme_konsole() {
     local dir="$HOME/.local/share/konsole"
     mkdir -p "$dir"
 
-    # Drop schemes from an earlier run with a different colour (we own these).
-    rm -f "$dir"/Darky*.colorscheme 2>/dev/null || true
-
     local scheme="$TMP_DIR/themes/${DARKY_SCHEME}.colorscheme"
+    local src dest installed=0
+    # Install every Darky scheme (dark + light) so switching with `darky
+    # theme` is instant. Each file is copied to a temp name first: a
+    # missing/broken source must never leave the user with no Darky scheme.
     if [ -f "$scheme" ]; then
-        cp "$scheme" "$dir/" 2>/dev/null \
-            && success "Konsole: ${DARKY_THEME_NAME} colour scheme installed." \
-            || warn "Konsole: could not copy ${DARKY_SCHEME}.colorscheme."
+        for src in "$TMP_DIR"/themes/Darky*.colorscheme; do
+            [ -f "$src" ] || continue
+            dest="$dir/$(basename "$src")"
+            if cp "$src" "$dest.darky-tmp" 2>/dev/null && mv "$dest.darky-tmp" "$dest" 2>/dev/null; then
+                installed=1
+            else
+                rm -f "$dest.darky-tmp" 2>/dev/null || true
+            fi
+        done
+        if [ "$installed" -eq 1 ]; then
+            success "Konsole: ${DARKY_THEME_NAME} colour scheme installed."
+        else
+            warn "Konsole: could not install ${DARKY_SCHEME}.colorscheme."
+        fi
     else
         warn "Konsole: themes/${DARKY_SCHEME}.colorscheme not found in the repo."
     fi
@@ -892,6 +1427,7 @@ theme_konsole() {
     if [ -f "$TMP_DIR/Darky.profile" ]; then
         local tmp="$dir/Darky.profile.darky-tmp"
         if sed -e "s/^ColorScheme=.*/ColorScheme=${DARKY_SCHEME}/" \
+               -e "s|^Font=[^,]*|Font=${DARKY_FONT_FAMILY}|" \
                -e "s/^CustomCursorColor=.*/CustomCursorColor=#${DARKY_CURSOR_PASTEL}/" \
                "$TMP_DIR/Darky.profile" > "$tmp" 2>/dev/null \
            && mv "$tmp" "$dir/Darky.profile"; then
@@ -920,13 +1456,16 @@ theme_kitty() {
         for i in "${!DARKY_PALETTE[@]}"; do
             echo "color${i}              #${DARKY_PALETTE[$i]}"
         done
-        echo "font_family           JetBrains Mono"
+        echo "font_family           ${DARKY_FONT_FAMILY}"
         echo "font_size             11.0"
+        echo "background_opacity    ${DARKY_GLASS_OPACITY}"
+        echo "background_blur       ${DARKY_GLASS_BLUR_STRENGTH}"
     } > "$file"
 
     # Make sure the theme is actually loaded
     if [ -f "$dir/kitty.conf" ]; then
         if ! grep -qF "darky.conf" "$dir/kitty.conf"; then
+            ensure_trailing_newline "$dir/kitty.conf"
             echo "include darky.conf" >> "$dir/kitty.conf"
             success "Kitty: theme written and included in kitty.conf."
         else
@@ -953,13 +1492,16 @@ alacritty_add_import() {
             if (!done && !in_array && $0 ~ /^[[:space:]]*import[[:space:]]*=[[:space:]]*\[/) {
                 if ($0 ~ /\]/) {
                     line = $0
-                    sub(/[[:space:]]*\][[:space:]]*$/, "", line)
-                    if (line ~ /\[[[:space:]]*$/)
-                        print line "\"" p "\"]"
-                    else if (line ~ /,[[:space:]]*$/)
-                        print line "\"" p "\"]"
+                    # Keep anything after the array (e.g. " # mine") intact.
+                    pos = index(line, "]")
+                    head = substr(line, 1, pos - 1)
+                    tail = substr(line, pos + 1)
+                    if (head ~ /\[[[:space:]]*$/)
+                        print head "\"" p "\"]" tail
+                    else if (head ~ /,[[:space:]]*$/)
+                        print head "\"" p "\"]" tail
                     else
-                        print line ", \"" p "\"]"
+                        print head ", \"" p "\"]" tail
                     done = 1
                     next
                 }
@@ -996,6 +1538,19 @@ alacritty_supports_general_import() {
     minor="${minor%%.*}"
     [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
     (( major > 0 || (major == 0 && minor >= 14) ))
+}
+
+# `window.blur` was added in Alacritty 0.13. Unknown versions are assumed
+# modern so the generated config still asks for blur.
+alacritty_supports_blur() {
+    local v major minor
+    v="$(alacritty_version)"
+    [ -n "$v" ] || return 0
+    major="${v%%.*}"
+    minor="${v#*.}"
+    minor="${minor%%.*}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 0
+    (( major > 0 || (major == 0 && minor >= 13) ))
 }
 
 # True when a deprecated top-level `import = ...` key is present (top-level
@@ -1168,9 +1723,18 @@ theme_alacritty() {
         echo ""
         echo "[font]"
         echo "size = 11.0"
-        echo "normal = { family = 'JetBrains Mono' }"
+        echo "normal = { family = '${DARKY_FONT_FAMILY}' }"
+        echo ""
+        echo "[window]"
+        echo "opacity = ${DARKY_GLASS_OPACITY}"
+        if alacritty_supports_blur; then
+            echo "blur = true"
+        fi
     } > "$file"
 
+    # Alacritty expands `~` itself; an absolute $HOME path would break configs
+    # synced between machines.
+    # shellcheck disable=SC2088
     local import_path='~/.config/alacritty/darky.toml'
     local main_cfg="$dir/alacritty.toml"
     local general=0
@@ -1242,6 +1806,29 @@ theme_alacritty() {
 # done via a tiny hook that wraps wezterm.config_builder(): appending
 # `require('darky')` after the usual `return config` would be a Lua syntax
 # error, and a bare require() would not apply anything anyway.
+# The hook is rewritten on every run (including `--retheme`) so new Darky
+# settings, like window opacity, reach configs that were already wired.
+write_wezterm_hook() {
+    local dir="$1"
+    {
+        echo "-- Darky theme hook — generated by Darky installer"
+        echo "-- Merges darky.lua into whatever wezterm.config_builder() returns."
+        echo "local ok, darky = pcall(require, 'darky')"
+        echo "if ok then"
+        echo "  local w = require('wezterm')"
+        echo "  local build = w.config_builder"
+        echo "  w.config_builder = function(...)"
+        echo "    local cfg = build(...)"
+        echo "    cfg.colors = darky.colors"
+        echo "    cfg.font = darky.font"
+        echo "    cfg.font_size = darky.font_size"
+        echo "    cfg.window_background_opacity = darky.window_background_opacity"
+        echo "    return cfg"
+        echo "  end"
+        echo "end"
+    } > "$dir/darky-hook.lua"
+}
+
 theme_wezterm() {
     local dir="$HOME/.config/wezterm"
     mkdir -p "$dir"
@@ -1263,8 +1850,9 @@ theme_wezterm() {
             "#${DARKY_PALETTE[13]}" "#${DARKY_PALETTE[14]}" "#${DARKY_PALETTE[15]}"
         echo "    },"
         echo "  },"
-        echo "  font = wezterm.font('JetBrains Mono'),"
+        echo "  font = wezterm.font('${DARKY_FONT_FAMILY}'),"
         echo "  font_size = 11.0,"
+        echo "  window_background_opacity = ${DARKY_GLASS_OPACITY},"
         echo "}"
     } > "$dir/darky.lua"
 
@@ -1277,6 +1865,9 @@ theme_wezterm() {
     fi
 
     if grep -qF "darky" "$cfg"; then
+        if grep -qF "darky-hook.lua" "$cfg"; then
+            write_wezterm_hook "$dir"
+        fi
         success "WezTerm: theme updated (already wired)."
         return 0
     fi
@@ -1288,25 +1879,11 @@ theme_wezterm() {
         warn "  config.colors = darky.colors"
         warn "  config.font = darky.font"
         warn "  config.font_size = darky.font_size"
+        warn "  config.window_background_opacity = darky.window_background_opacity"
         return 0
     fi
 
-    {
-        echo "-- Darky theme hook — generated by Darky installer"
-        echo "-- Merges darky.lua into whatever wezterm.config_builder() returns."
-        echo "local ok, darky = pcall(require, 'darky')"
-        echo "if ok then"
-        echo "  local w = require('wezterm')"
-        echo "  local build = w.config_builder"
-        echo "  w.config_builder = function(...)"
-        echo "    local cfg = build(...)"
-        echo "    cfg.colors = darky.colors"
-        echo "    cfg.font = darky.font"
-        echo "    cfg.font_size = darky.font_size"
-        echo "    return cfg"
-        echo "  end"
-        echo "end"
-    } > "$dir/darky-hook.lua"
+    write_wezterm_hook "$dir"
 
     # One single line is prepended, so it is trivial to remove again.
     if sed -i "1i dofile(os.getenv('HOME') .. '/.config/wezterm/darky-hook.lua') -- Darky theme" "$cfg" 2>/dev/null; then
@@ -1317,6 +1894,24 @@ theme_wezterm() {
 }
 
 # Ghostty: plain key=value config, loaded through config-file
+# background-blur arrived in Ghostty 1.1; older builds would reject the key.
+# Unknown versions are assumed modern so blur is still requested.
+ghostty_supports_blur() {
+    local v major minor
+    v="$(ghostty +version 2>/dev/null | head -n1 \
+        | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
+    if [ -z "$v" ]; then
+        v="$(ghostty --version 2>/dev/null | head -n1 \
+            | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1)"
+    fi
+    [ -n "$v" ] || return 0
+    major="${v%%.*}"
+    minor="${v#*.}"
+    minor="${minor%%.*}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 0
+    (( major > 1 || (major == 1 && minor >= 1) ))
+}
+
 theme_ghostty() {
     local dir="$HOME/.config/ghostty"
     mkdir -p "$dir"
@@ -1331,8 +1926,12 @@ theme_ghostty() {
             echo "palette = ${i}=#${DARKY_PALETTE[$i]}"
             echo "palette = $((i + 8))=#${DARKY_PALETTE[$((i + 8))]}"
         done
-        echo "font-family = JetBrains Mono"
+        echo "font-family = ${DARKY_FONT_FAMILY}"
         echo "font-size = 11"
+        echo "background-opacity = ${DARKY_GLASS_OPACITY}"
+        if ghostty_supports_blur; then
+            echo "background-blur = true"
+        fi
     } > "$dir/darky.conf"
 
     # Ghostty reads `config.ghostty` (new) or `config` (legacy). Use whichever
@@ -1356,6 +1955,7 @@ theme_ghostty() {
     fi
 
     # Included files are loaded after the parent config, so Darky's colours win.
+    ensure_trailing_newline "$cfg"
     if echo "config-file = ?darky.conf" >> "$cfg" 2>/dev/null; then
         success "Ghostty: theme written and included in $(basename "$cfg")."
     else
@@ -1380,6 +1980,18 @@ foot_colors_section() {
     fi
 }
 
+# `blur` is recent (1.18+); older foot rejects unknown keys in its config.
+# Unknown versions are assumed recent enough so blur is still requested.
+foot_supports_blur() {
+    local ver major minor
+    ver="$(foot --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1)"
+    [ -n "$ver" ] || return 0
+    major="${ver%%.*}"
+    minor="${ver#*.}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 0
+    (( major > 1 || (major == 1 && minor >= 18) ))
+}
+
 theme_foot() {
     local dir="$HOME/.config/foot"
     mkdir -p "$dir"
@@ -1391,6 +2003,10 @@ theme_foot() {
         echo "[${section}]"
         echo "background=${DARKY_BG}"
         echo "foreground=${DARKY_FG}"
+        echo "alpha=${DARKY_GLASS_OPACITY}"
+        if foot_supports_blur; then
+            echo "blur=yes"
+        fi
         local i
         for i in 0 1 2 3 4 5 6 7; do
             echo "regular${i}=${DARKY_PALETTE[$i]}"
@@ -1399,7 +2015,7 @@ theme_foot() {
             echo "bright${i}=${DARKY_PALETTE[$((i + 8))]}"
         done
         echo "[main]"
-        echo "font=JetBrains Mono:size=11"
+        echo "font=${DARKY_FONT_FAMILY}:size=11"
     } > "$dir/darky.ini"
 
     if [ ! -f "$dir/foot.ini" ]; then
@@ -1435,7 +2051,7 @@ write_json_scheme() {
     palette="${palette%, }"
 
     mkdir -p "$(dirname "$file")" 2>/dev/null || return 1
-    cat > "$file" <<EOF
+    cat > "$file.darky-tmp" <<EOF
 {
   "name": "${DARKY_THEME_NAME}",
   "comment": "Darky ${DARKY_THEME_NAME#Darky } — generated by the Darky installer",
@@ -1445,6 +2061,10 @@ write_json_scheme() {
   "palette": [${palette}]
 }
 EOF
+    if ! mv "$file.darky-tmp" "$file" 2>/dev/null; then
+        rm -f "$file.darky-tmp" 2>/dev/null || true
+        return 1
+    fi
 }
 
 # BlackBox: JSON scheme + gsettings activation.
@@ -1471,11 +2091,14 @@ theme_blackbox() {
         warn "BlackBox: cannot create $schemes_dir."
         return 0
     }
-    rm -f "$schemes_dir"/Darky*.json 2>/dev/null || true
-    if ! write_json_scheme "$schemes_dir/${DARKY_SCHEME}.json"; then
+    local scheme_file="$schemes_dir/${DARKY_SCHEME}.json"
+    if ! write_json_scheme "$scheme_file"; then
         warn "BlackBox: could not write the colour scheme."
         return 0
     fi
+    # Drop schemes from earlier runs only after the new one is in place.
+    find "$schemes_dir" -maxdepth 1 -name 'Darky*.json' ! -name "${DARKY_SCHEME}.json" \
+        -delete 2>/dev/null || true
     success "BlackBox: ${DARKY_THEME_NAME} scheme installed."
 
     # Remember the pre-Darky values once, before the first overwrite.
@@ -1483,13 +2106,19 @@ theme_blackbox() {
         darky_extra_save BLACKBOX_FLAVOR "$flavor"
         darky_extra_save BLACKBOX_PREV_DARK "$("${gs[@]}" get com.raggesilver.BlackBox theme-dark 2>/dev/null)"
         darky_extra_save BLACKBOX_PREV_LIGHT "$("${gs[@]}" get com.raggesilver.BlackBox theme-light 2>/dev/null)"
+        darky_extra_save BLACKBOX_PREV_OPACITY "$("${gs[@]}" get com.raggesilver.BlackBox opacity 2>/dev/null)"
     fi
 
     # Set both variants, so "follow system" picks Darky either way.
     "${gs[@]}" set com.raggesilver.BlackBox theme-dark "$DARKY_THEME_NAME" 2>/dev/null || true
     "${gs[@]}" set com.raggesilver.BlackBox theme-light "$DARKY_THEME_NAME" 2>/dev/null || true
 
-    local dark light
+    # BlackBox's own opacity + the compositor's blur give the glass look.
+    # The schema type is uint32, so pass an explicit GVariant literal.
+    "${gs[@]}" set com.raggesilver.BlackBox opacity \
+        "uint32 ${DARKY_GLASS_OPACITY_PERCENT}" 2>/dev/null || true
+
+    local dark light opacity
     dark="$("${gs[@]}" get com.raggesilver.BlackBox theme-dark 2>/dev/null | tr -d "'")"
     light="$("${gs[@]}" get com.raggesilver.BlackBox theme-light 2>/dev/null | tr -d "'")"
     if [[ "$dark" == "$DARKY_THEME_NAME" && "$light" == "$DARKY_THEME_NAME" ]]; then
@@ -1501,6 +2130,11 @@ theme_blackbox() {
         else
             warn "Run: gsettings set com.raggesilver.BlackBox theme-dark \"${DARKY_THEME_NAME}\""
         fi
+    fi
+
+    opacity="$("${gs[@]}" get com.raggesilver.BlackBox opacity 2>/dev/null | awk '{print $NF}')"
+    if [[ "$opacity" == "$DARKY_GLASS_OPACITY_PERCENT" ]]; then
+        success "BlackBox: glass transparency enabled (${DARKY_GLASS_OPACITY_PERCENT}% opacity)."
     fi
 
     # Schemes are only read on startup.
@@ -1522,8 +2156,11 @@ theme_tilix() {
     local d wrote=0
     for d in "${dirs[@]}"; do
         mkdir -p "$d" 2>/dev/null || continue
-        rm -f "$d"/Darky*.json 2>/dev/null || true
-        write_json_scheme "$d/${DARKY_SCHEME}.json" && wrote=1
+        if write_json_scheme "$d/${DARKY_SCHEME}.json"; then
+            find "$d" -maxdepth 1 -name 'Darky*.json' ! -name "${DARKY_SCHEME}.json" \
+                -delete 2>/dev/null || true
+            wrote=1
+        fi
     done
 
     if [ "$wrote" -eq 1 ]; then
@@ -1562,6 +2199,9 @@ theme_tilix() {
     darky_extra_save TILIX_PREV_BG "$(gsettings get "$path" background-color 2>/dev/null)"
     darky_extra_save TILIX_PREV_PALETTE "$(gsettings get "$path" palette 2>/dev/null)"
     darky_extra_save TILIX_PREV_USE_THEME "$(gsettings get "$path" use-theme-colors 2>/dev/null)"
+    local prev_trans
+    prev_trans="$(gsettings get "$path" background-transparency-percent 2>/dev/null || true)"
+    [ -n "$prev_trans" ] && darky_extra_save TILIX_PREV_TRANSPARENCY "$prev_trans"
 
     local palette="" c
     for c in "${DARKY_PALETTE[@]}"; do
@@ -1573,11 +2213,16 @@ theme_tilix() {
     gsettings set "$path" background-color "'#${DARKY_BG}'" 2>/dev/null || true
     gsettings set "$path" palette "$palette" 2>/dev/null || true
     gsettings set "$path" use-theme-colors false 2>/dev/null || true
+    # Tilix stores transparency as percent transparent: 20 => 80% opacity.
+    gsettings set "$path" background-transparency-percent "int32 20" 2>/dev/null || true
 
     if [ "$(gsettings get "$path" background-color 2>/dev/null | tr -d "'" | tr '[:upper:]' '[:lower:]')" = "#${DARKY_BG,,}" ]; then
         success "Tilix: ${DARKY_THEME_NAME} applied to profile ${uuid}."
     else
         warn "Tilix: scheme written but the profile colours could not be set."
+    fi
+    if [ "$(gsettings get "$path" background-transparency-percent 2>/dev/null | awk '{print $NF}')" = "20" ]; then
+        success "Tilix: glass transparency enabled."
     fi
     return 0
 }
@@ -1619,6 +2264,10 @@ theme_gnome_terminal() {
     dconf write "${base}/:${uuid}/palette" "$palette" 2>/dev/null || true
     dconf write "${base}/:${uuid}/use-theme-colors" "false" 2>/dev/null || true
     dconf write "${base}/:${uuid}/bold-is-bright" "true" 2>/dev/null || true
+    # Glass transparency: only builds with these legacy keys honour them
+    # (upstream GNOME Terminal removed transparency); harmless otherwise.
+    dconf write "${base}/:${uuid}/background-transparency-percent" "20" 2>/dev/null || true
+    dconf write "${base}/:${uuid}/use-transparent-background" "true" 2>/dev/null || true
 
     # Make sure the profile is in the list and is the default.
     local list
@@ -1647,7 +2296,6 @@ theme_gnome_terminal() {
 theme_xfce4_terminal() {
     local dir="$HOME/.config/xfce4/terminal/colorschemes"
     mkdir -p "$dir" 2>/dev/null || true
-    rm -f "$dir"/Darky*.desktop 2>/dev/null || true
 
     local palette="" c
     for c in "${DARKY_PALETTE[@]}"; do
@@ -1655,7 +2303,8 @@ theme_xfce4_terminal() {
     done
     palette="${palette%;}"
 
-    cat > "$dir/${DARKY_SCHEME}.desktop" 2>/dev/null <<EOF
+    local preset="$dir/${DARKY_SCHEME}.desktop"
+    cat > "$preset.darky-tmp" 2>/dev/null <<EOF
 [Scheme]
 Name=${DARKY_THEME_NAME}
 ColorForeground=#${DARKY_FG}
@@ -1663,9 +2312,12 @@ ColorBackground=#${DARKY_BG}
 ColorCursor=#${DARKY_CURSOR}
 ColorPalette=${palette}
 EOF
-    if [ -f "$dir/${DARKY_SCHEME}.desktop" ]; then
+    if [ -f "$preset.darky-tmp" ] && mv "$preset.darky-tmp" "$preset" 2>/dev/null; then
+        find "$dir" -maxdepth 1 -name 'Darky*.desktop' ! -name "${DARKY_SCHEME}.desktop" \
+            -delete 2>/dev/null || true
         success "XFCE4-terminal: ${DARKY_THEME_NAME} preset installed."
     else
+        rm -f "$preset.darky-tmp" 2>/dev/null || true
         warn "XFCE4-terminal: could not write the colour preset."
         return 0
     fi
@@ -1681,10 +2333,40 @@ EOF
     for p in color-foreground color-background color-cursor color-palette; do
         darky_extra_save "XFCE_PREV_${p//-/_}" "$(xfconf-query -c xfce4-terminal -p "/${p}" 2>/dev/null | paste -sd';')"
     done
+    # Save transparency separately; unset properties need a sentinel so
+    # uninstall knows to reset them instead of writing an empty value.
+    if xfconf-query -c xfce4-terminal -p /background-mode >/dev/null 2>&1; then
+        darky_extra_save XFCE_PREV_background_mode \
+            "$(xfconf-query -c xfce4-terminal -p /background-mode 2>/dev/null)"
+    else
+        darky_extra_save XFCE_PREV_background_mode "__DARKY_UNSET__"
+    fi
+    if xfconf-query -c xfce4-terminal -p /background-darkness >/dev/null 2>&1; then
+        darky_extra_save XFCE_PREV_background_darkness \
+            "$(xfconf-query -c xfce4-terminal -p /background-darkness 2>/dev/null)"
+    else
+        darky_extra_save XFCE_PREV_background_darkness "__DARKY_UNSET__"
+    fi
 
     xfconf-query -c xfce4-terminal -p /color-foreground -s "#${DARKY_FG}" 2>/dev/null || true
     xfconf-query -c xfce4-terminal -p /color-background -s "#${DARKY_BG}" 2>/dev/null || true
     xfconf-query -c xfce4-terminal -p /color-cursor -s "#${DARKY_CURSOR}" 2>/dev/null || true
+
+    # Glass look: transparent background mode + 80% opacity ("darkness").
+    if xfconf-query -c xfce4-terminal -p /background-mode >/dev/null 2>&1; then
+        xfconf-query -c xfce4-terminal -p /background-mode \
+            -s "TERMINAL_BACKGROUND_TRANSPARENT" 2>/dev/null || true
+    else
+        xfconf-query -c xfce4-terminal -p /background-mode -n -t string \
+            -s "TERMINAL_BACKGROUND_TRANSPARENT" 2>/dev/null || true
+    fi
+    if xfconf-query -c xfce4-terminal -p /background-darkness >/dev/null 2>&1; then
+        xfconf-query -c xfce4-terminal -p /background-darkness \
+            -s "${DARKY_GLASS_OPACITY}" 2>/dev/null || true
+    else
+        xfconf-query -c xfce4-terminal -p /background-darkness -n -t double \
+            -s "${DARKY_GLASS_OPACITY}" 2>/dev/null || true
+    fi
 
     local current
     current="$(xfconf-query -c xfce4-terminal -p /color-palette 2>/dev/null)"
@@ -1721,6 +2403,11 @@ theme_terminator() {
         return 0
     fi
 
+    # If Darky creates the file from scratch there is no snapshot to restore;
+    # remember that so uninstall can delete it again.
+    if [ ! -f "$cfg" ]; then
+        darky_extra_save TERMINATOR_CREATED "yes"
+    fi
     mkdir -p "$(dirname "$cfg")" 2>/dev/null || true
     local palette="" c
     for c in "${DARKY_PALETTE[@]}"; do
@@ -1730,6 +2417,7 @@ theme_terminator() {
 
     DARKY_TERM_CFG="$cfg" DARKY_TERM_BG="$DARKY_BG" DARKY_TERM_FG="$DARKY_FG" \
     DARKY_TERM_CURSOR="$DARKY_CURSOR" DARKY_TERM_PALETTE="$palette" \
+    DARKY_TERM_GLASS="$DARKY_GLASS_OPACITY" \
     python3 - <<'PY' 2>/dev/null
 import configparser, os, sys
 
@@ -1753,6 +2441,9 @@ values = {
     "palette": os.environ["DARKY_TERM_PALETTE"],
     "use_theme_colors": "False",
     "bold_is_bright": "True",
+    "background_type": "transparent",
+    "background_darkness": os.environ["DARKY_TERM_GLASS"],
+    "background_blur": "True",
 }
 for key, value in values.items():
     cp.set(section, key, value)
@@ -1762,7 +2453,7 @@ with open(path, "w", encoding="utf-8") as fh:
 PY
 
     if grep -q '^[[:space:]]*background_color' "$cfg" 2>/dev/null; then
-        success "Terminator: ${DARKY_THEME_NAME} written to config."
+        success "Terminator: ${DARKY_THEME_NAME} written to config (glass transparency enabled)."
         info "Terminator: open a new window to see the colours."
     else
         warn "Terminator: could not update $cfg."
@@ -1778,28 +2469,52 @@ theme_xterm() {
     touch "$file" 2>/dev/null || { warn "Xterm: cannot write $file."; return 0; }
 
     if grep -qF "! Darky theme" "$file" 2>/dev/null; then
-        awk '
-            $0 == "! Darky theme — generated by Darky installer" { drop = 1; next }
-            drop && /^(XTerm|URxvt|St)[*.]/ { next }
-            { drop = 0; print }
-        ' "$file" > "$file.darky-tmp" 2>/dev/null \
-            && mv "$file.darky-tmp" "$file" \
-            || rm -f "$file.darky-tmp" 2>/dev/null || true
+        if grep -qF "! Darky theme end" "$file" 2>/dev/null; then
+            # New marker-delimited block: remove exactly what Darky wrote.
+            awk '
+                $0 == "! Darky theme — generated by Darky installer" { drop = 1; next }
+                $0 == "! Darky theme end" { drop = 0; next }
+                !drop { print }
+            ' "$file" > "$file.darky-tmp" 2>/dev/null \
+                && mv "$file.darky-tmp" "$file" \
+                || rm -f "$file.darky-tmp" 2>/dev/null || true
+        else
+            # Legacy block (no end marker). Every old block ended with the
+            # URxvt font line, so stop dropping there — otherwise a user's own
+            # URxvt line right below the block was deleted too.
+            awk '
+                $0 == "! Darky theme — generated by Darky installer" { drop = 1; next }
+                drop && /^URxvt[*]font:[[:space:]]*xft:JetBrains Mono/ { drop = 0; next }
+                drop && /^(XTerm|URxvt|St)[*.]/ { next }
+                drop { drop = 0 }
+                { print }
+            ' "$file" > "$file.darky-tmp" 2>/dev/null \
+                && mv "$file.darky-tmp" "$file" \
+                || rm -f "$file.darky-tmp" 2>/dev/null || true
+        fi
     fi
 
+    ensure_trailing_newline "$file"
     {
         echo "! Darky theme — generated by Darky installer"
-        local prefix i
+        local prefix i bg
         for prefix in "XTerm" "URxvt" "St"; do
-            echo "${prefix}*background: #${DARKY_BG}"
+            # urxvt understands `[percent]colour` and needs a 32-bit visual;
+            # xterm/st get transparency from the compositor instead.
+            bg="#${DARKY_BG}"
+            [ "$prefix" = "URxvt" ] && bg="[${DARKY_GLASS_OPACITY_PERCENT}]#${DARKY_BG}"
+            echo "${prefix}*background: ${bg}"
             echo "${prefix}*foreground: #${DARKY_FG}"
             echo "${prefix}*cursorColor: #${DARKY_CURSOR}"
             for i in "${!DARKY_PALETTE[@]}"; do
                 echo "${prefix}*color${i}: #${DARKY_PALETTE[$i]}"
             done
         done
-        echo "XTerm*faceName: JetBrains Mono"
+        echo "XTerm*faceName: ${DARKY_FONT_FAMILY}"
         echo "XTerm*faceSize: 11"
+        echo "URxvt*font: xft:${DARKY_FONT_FAMILY}:size=11"
+        echo "URxvt*depth: 32"
+        echo "! Darky theme end"
     } >> "$file"
     command -v xrdb &>/dev/null && xrdb -merge "$file" 2>/dev/null || true
     success "Xterm/urxvt/st: ${DARKY_THEME_NAME} colours written to ~/.Xresources."
@@ -1820,7 +2535,8 @@ add_fish_starship_init() {
         return 0
     fi
 
-    if echo 'starship init fish | source' >> "$cfg" 2>/dev/null; then
+    ensure_trailing_newline "$cfg"
+    if echo 'starship init fish | source  # Darky' >> "$cfg" 2>/dev/null; then
         success "Fish: starship init added to config.fish."
     else
         warn "Could not write to $cfg."
@@ -1837,9 +2553,12 @@ setup_fish() {
     add_fish_starship_init
 
     # Fish needs fastfetch startup in config.fish too
-    if [ -f "$HOME/.config/fastfetch/config-startup.jsonc" ]; then
+    if command -v fastfetch &>/dev/null \
+       && [ -f "$HOME/.config/fastfetch/config-startup.jsonc" ]; then
         if ! grep -qF "config-startup.jsonc" "$dir/config.fish" 2>/dev/null; then
-            echo 'fastfetch --config ~/.config/fastfetch/config-startup.jsonc' >> "$dir/config.fish"
+            ensure_trailing_newline "$dir/config.fish"
+            echo 'fastfetch --config ~/.config/fastfetch/config-startup.jsonc  # Darky' \
+                >> "$dir/config.fish"
             success "Fish: fastfetch startup added to config.fish."
         fi
     fi
@@ -1876,26 +2595,7 @@ install_terminal_theme() {
     # One writer can cover several binaries (theme_xterm writes XTerm*,
     # URxvt* and St* in a single ~/.Xresources block). Resolve aliases and
     # run every writer exactly once.
-    local t fn entry
-    local -a writers=()
-    for t in "${TERMINALS[@]}"; do
-        fn="theme_${t//-/_}"
-        for entry in "${DARKY_TERMINAL_WRITER_ALIASES[@]}"; do
-            [ "${entry%%:*}" = "$t" ] && fn="theme_${entry#*:}"
-        done
-        case " ${writers[*]} " in
-            *" $fn "*) continue ;;
-        esac
-        writers+=("$fn")
-    done
-
-    for fn in "${writers[@]}"; do
-        if declare -F "$fn" >/dev/null; then
-            run_step "${fn#theme_} theme" "$fn"
-        else
-            warn "No theme writer for '${fn#theme_}'. Skipping."
-        fi
-    done
+    run_terminal_writers
 
     # Konsole only shows the colour scheme when the Darky profile is the one it
     # opens with, so wiring the default profile is part of the same step.
@@ -1908,6 +2608,10 @@ install_terminal_theme() {
     if [[ "$CHOSEN_SHELL" == "fish" ]]; then
         run_step "fish setup" setup_fish
     fi
+    # Remember the active theme so `darky theme light|dark|auto` knows which
+    # base colour to keep.
+    darky_write_current_theme "$DARKY_THEME" || warn "Could not record the active theme."
+    DARKY_TERMINAL_THEMED=1
     success "Terminal theming done (${DARKY_THEME_NAME})."
 }
 
@@ -1958,14 +2662,15 @@ install_fastfetch() {
     if ask "  Copy fastfetch configs to ~/.config/fastfetch/?"; then
         mkdir -p ~/.config/fastfetch
 
-        # Back up an existing config.jsonc (e.g. ml4w dotfiles) before touching it
-        if [ -f ~/.config/fastfetch/config.jsonc ]; then
-            cp ~/.config/fastfetch/config.jsonc \
-               ~/.config/fastfetch/config.jsonc.darky-backup 2>/dev/null || true
-            info "Existing config.jsonc backed up to config.jsonc.darky-backup"
-        fi
-
         local f
+        # Snapshot each file we are about to overwrite once (ml4w users get
+        # their config.jsonc back on uninstall). First snapshot wins.
+        for f in config.jsonc config-startup.jsonc bat.txt; do
+            if [ -f "$HOME/.config/fastfetch/$f" ]; then
+                backup_once "$HOME/.config/fastfetch/$f"
+            fi
+        done
+
         for f in config.jsonc config-startup.jsonc bat.txt; do
             if [ -f "$TMP_DIR/$f" ]; then
                 cp "$TMP_DIR/$f" ~/.config/fastfetch/ 2>/dev/null \
@@ -1986,16 +2691,24 @@ install_fastfetch() {
         # the config template, so the logo must be enforced last.
         run_step "fastfetch logo" apply_fastfetch_logo
 
-        STARTUP_LINE="fastfetch --config $HOME/.config/fastfetch/config-startup.jsonc"
+        STARTUP_LINE="fastfetch --config $HOME/.config/fastfetch/config-startup.jsonc  # Darky"
 
-        # Fish gets its startup line from setup_fish() in a fish-compatible file
+        # Fish gets its startup line from setup_fish() in a fish-compatible file.
+        # Never add a line that would fail on every new shell: the binary and
+        # the config file must both exist.
         if [[ "$CHOSEN_SHELL" == "fish" ]]; then
             run_step "fish setup" setup_fish
+        elif ! command -v fastfetch &>/dev/null; then
+            warn "fastfetch is not on PATH yet — startup line not added."
+        elif [ ! -f "$HOME/.config/fastfetch/config-startup.jsonc" ]; then
+            warn "config-startup.jsonc is missing — startup line not added."
         elif grep -qF "config-startup.jsonc" "$SHELL_RC" 2>/dev/null; then
             success "Fastfetch startup already present in $SHELL_RC."
         else
-            echo "$STARTUP_LINE" >> "$SHELL_RC"
-            success "Fastfetch startup added to $SHELL_RC."
+            ensure_trailing_newline "$SHELL_RC"
+            echo "$STARTUP_LINE" >> "$SHELL_RC" 2>/dev/null \
+                && success "Fastfetch startup added to $SHELL_RC." \
+                || warn "Could not write to $SHELL_RC."
         fi
     else
         warn "Skipped fastfetch config."
@@ -2011,8 +2724,6 @@ apply_fastfetch_logo() {
     # config keeps working if $HOME ever changes. shellcheck SC2088 is expected.
     # shellcheck disable=SC2088  # literal ~ is intentional: fastfetch expands it
     local logo='~/.config/fastfetch/bat.txt'
-    # Escape for use inside a sed replacement (| is our delimiter).
-    local logo_sed="${logo//|/\\|}"
 
     [ -f "$cfg" ] || return 0
 
@@ -2021,26 +2732,77 @@ apply_fastfetch_logo() {
         return 0
     fi
 
-    # Replace the logo source line, whatever path it currently uses.
-    # Matches:  "source": "~/.config/ml4w/assets/ml4w.png",
+    local tmp="$cfg.darky-tmp"
     if grep -qE '"source"[[:space:]]*:' "$cfg"; then
-        sed -i -E "s|\"source\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"source\": \"${logo_sed}\"|" "$cfg"
-        success "Fastfetch logo replaced with bat.txt in config.jsonc."
-    else
-        # No source key at all — inject one into the logo block. JSON has no
-        # duplicate keys, so the existing "type" (usually "auto") is switched
-        # to "file" instead of adding a second "type" entry.
-        if grep -qE '"logo"[[:space:]]*:' "$cfg"; then
-            if grep -qE '"type"[[:space:]]*:' "$cfg"; then
-                sed -i -E "s|(\"logo\"[[:space:]]*:[[:space:]]*\{)|\1 \"source\": \"${logo_sed}\",|" "$cfg"
-                sed -i -E '0,/"type"[[:space:]]*:[[:space:]]*"[^"]*"/s//"type": "file"/' "$cfg"
-            else
-                sed -i -E "s|(\"logo\"[[:space:]]*:[[:space:]]*\{)|\1 \"source\": \"${logo_sed}\", \"type\": \"file\",|" "$cfg"
-            fi
-            success "Fastfetch logo source injected into config.jsonc."
+        # Replace the source key *inside the logo object only*: a user config
+        # can have other "source" keys (modules, imports) that must stay put.
+        awk -v logo="$logo" '
+            {
+                line = $0
+                if (!inlogo && line ~ /"logo"[[:space:]]*:/) { inlogo = 1; depth = 0 }
+                if (inlogo && !donesrc && line ~ /"source"[[:space:]]*:/) {
+                    sub(/"source"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"source\": \"" logo "\"", line)
+                    donesrc = 1
+                }
+                print line
+                if (inlogo) {
+                    t = line; opens  = gsub(/\{/, "{", t)
+                    t = line; closes = gsub(/\}/, "}", t)
+                    depth += opens - closes
+                    if (depth <= 0) { inlogo = 0; depth = 0 }
+                }
+            }
+        ' "$cfg" > "$tmp" 2>/dev/null && mv "$tmp" "$cfg" \
+            && success "Fastfetch logo replaced with bat.txt in config.jsonc." \
+            && return 0
+        rm -f "$tmp" 2>/dev/null || true
+        warn "Could not rewrite the fastfetch logo source."
+        return 0
+    fi
+
+    # No source key at all — inject one into the logo block. JSON has no
+    # duplicate keys, so the existing "type" (usually "auto") is switched
+    # to "file" instead of adding a second "type" entry. Type edits are
+    # scoped to the logo object: a module's "type" must never be touched.
+    local start first_line end
+    start="$(grep -nE '"logo"[[:space:]]*:' "$cfg" 2>/dev/null | head -n1 | cut -d: -f1)"
+    if [ -z "$start" ]; then
+        warn "Could not find a logo block in config.jsonc. Skipping logo override."
+        return 0
+    fi
+
+    first_line="$(sed -n "${start}p" "$cfg" 2>/dev/null)"
+    if [[ "$first_line" == *"}"* ]]; then
+        # Single-line logo object.
+        if [[ "$first_line" =~ \{[[:space:]]*\}[[:space:]]*,?[[:space:]]*$ ]]; then
+            sed -i "${start}s|{[[:space:]]*}|{ \"source\": \"${logo}\", \"type\": \"file\" }|" "$cfg" 2>/dev/null || true
         else
-            warn "Could not find a logo block in config.jsonc. Skipping logo override."
+            sed -i "${start}s|\"logo\"[[:space:]]*:[[:space:]]*{|& \"source\": \"${logo}\",|" "$cfg" 2>/dev/null || true
+            sed -i "${start}s|\"type\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"type\": \"file\"|" "$cfg" 2>/dev/null || true
         fi
+    else
+        end="$(awk -v s="$start" '
+            NR >= s {
+                t = $0; o = gsub(/\{/, "{", t)
+                t = $0; c = gsub(/\}/, "}", t)
+                d += o - c
+                if (d <= 0) { print NR; exit }
+            }
+        ' "$cfg" 2>/dev/null)"
+        [ -n "$end" ] || end="$start"
+
+        if sed -n "${start},${end}p" "$cfg" 2>/dev/null | grep -qE '"type"[[:space:]]*:'; then
+            sed -i "${start}s|\"logo\"[[:space:]]*:[[:space:]]*{|& \"source\": \"${logo}\",|" "$cfg" 2>/dev/null || true
+            sed -i "${start},${end}s|\"type\"[[:space:]]*:[[:space:]]*\"[^\"]*\"|\"type\": \"file\"|" "$cfg" 2>/dev/null || true
+        else
+            sed -i "${start}s|\"logo\"[[:space:]]*:[[:space:]]*{|& \"source\": \"${logo}\", \"type\": \"file\",|" "$cfg" 2>/dev/null || true
+        fi
+    fi
+
+    if grep -qF "bat.txt" "$cfg" 2>/dev/null; then
+        success "Fastfetch logo source injected into config.jsonc."
+    else
+        warn "Could not inject the logo source into config.jsonc."
     fi
 }
 
@@ -2139,9 +2901,66 @@ install_starship_from_github() {
     return 1
 }
 
+# Does any installed Nerd Font contain this codepoint? fontconfig can answer
+# that without parsing the font, so an icon is only used when it renders.
+darky_has_glyph() {
+    local cp="$1"
+    command -v fc-list &>/dev/null || return 1
+    fc-list ":charset=${cp}" family 2>/dev/null | grep -qi 'Nerd Font'
+}
+
+# Replace the text language labels with Nerd Font glyphs when the icon font is
+# installed. Each icon is checked on its own: a missing glyph keeps the plain
+# text label instead of showing a tofu box.
+apply_starship_icons() {
+    local cfg="$1"
+    [ -f "$cfg" ] || return 0
+    [ "$DARKY_NERD" -eq 1 ] || return 0
+
+    local py="py " rs="rs " go="go " js="js " br=" "
+    # Classic nerd-fonts codepoints (stable across v2/v3): dev-python,
+    # dev-rust, seti-go, dev-nodejs_small and pl-branch.
+    darky_has_glyph e73c && py=$'\ue73c '
+    darky_has_glyph e7a8 && rs=$'\ue7a8 '
+    darky_has_glyph e626 && go=$'\ue626 '
+    darky_has_glyph e718 && js=$'\ue718 '
+    darky_has_glyph e0a0 && br=$'\ue0a0 '
+
+    sed -i \
+        -e "s|^symbol = \"py \"|symbol = \"${py}\"|" \
+        -e "s|^symbol = \"rs \"|symbol = \"${rs}\"|" \
+        -e "s|^symbol = \"go \"|symbol = \"${go}\"|" \
+        -e "s|^symbol = \"js \"|symbol = \"${js}\"|" \
+        -e "s|^symbol    = \" \"|symbol    = \"${br}\"|" \
+        "$cfg" 2>/dev/null || true
+    success "Starship: prompt icons applied."
+}
+
+# --retheme: switch the palette of a Darky-written starship.toml without
+# touching a prompt config the user wrote themselves.
+apply_starship_palette() {
+    local cfg="$HOME/.config/starship.toml"
+    [ -f "$cfg" ] || return 0
+    grep -qF "STARSHIP PROMPT — Darky Configuration" "$cfg" 2>/dev/null || return 0
+    if grep -q '^palette = ' "$cfg" 2>/dev/null; then
+        sed -i "s/^palette = .*/palette = \"darky-${DARKY_THEME}\"/" "$cfg" 2>/dev/null \
+            && success "Starship: palette set to darky-${DARKY_THEME}." \
+            || warn "Starship: could not update ~/.config/starship.toml."
+    fi
+    return 0
+}
+
 install_starship() {
     echo ""
     echo -e "${BOLD}━━━ Step 5: Starship Prompt ━━━${RESET}"
+
+    # Remember whether the user already had Starship. Uninstall must not remove
+    # a package/binary Darky did not install.
+    if command -v starship &>/dev/null; then
+        mkdir -p "$HOME/.config/darky-backup" 2>/dev/null || true
+        [ -f "$HOME/.config/darky-backup/starship-preexisting" ] \
+            || : > "$HOME/.config/darky-backup/starship-preexisting" 2>/dev/null || true
+    fi
 
     if ! command -v starship &>/dev/null; then
         if ! ask "  Install Starship prompt?"; then
@@ -2211,6 +3030,8 @@ install_starship() {
     if ask "  Copy starship.toml to ~/.config/starship.toml?"; then
         if [ -f "$TMP_DIR/starship.toml" ]; then
             mkdir -p "$HOME/.config"
+            # Keep the user's previous prompt config; uninstall restores it.
+            backup_once "$HOME/.config/starship.toml"
             # The file ships all four palettes; only the active one is selected
             # here, so switching theme later is just a re-run of the installer.
             local st_tmp="$HOME/.config/starship.toml.darky-tmp"
@@ -2218,6 +3039,7 @@ install_starship() {
                    "$TMP_DIR/starship.toml" > "$st_tmp" 2>/dev/null \
                && mv "$st_tmp" "$HOME/.config/starship.toml"; then
                 success "starship.toml copied (${DARKY_THEME_NAME} palette)."
+                apply_starship_icons "$HOME/.config/starship.toml"
             else
                 rm -f "$st_tmp" 2>/dev/null || true
                 warn "Could not copy starship.toml."
@@ -2251,20 +3073,21 @@ install_starship() {
     fi
 
     if [[ "$CHOSEN_SHELL" == "zsh" ]]; then
-        INIT_LINE='eval "$(starship init zsh)"'
+        INIT_LINE='eval "$(starship init zsh)"  # Darky'
     else
-        INIT_LINE='eval "$(starship init bash)"'
+        INIT_LINE='eval "$(starship init bash)"  # Darky'
     fi
 
     if grep -qF "starship init" "$SHELL_RC" 2>/dev/null; then
         success "Starship init already present in $SHELL_RC."
     else
         if ask "  Add Starship init to $SHELL_RC?"; then
-            # Covers every place the installer may have put the binary.
+            # Covers every place the installer may have put the binary. The
+            # `# Darky` tag lets uninstall remove only lines we added.
             grep -qF '.local/bin' "$SHELL_RC" 2>/dev/null \
-                || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$SHELL_RC"
+                || echo 'export PATH="$HOME/.local/bin:$PATH"  # Darky' >> "$SHELL_RC"
             grep -qF '/usr/local/bin' "$SHELL_RC" 2>/dev/null \
-                || echo 'export PATH="/usr/local/bin:$PATH"' >> "$SHELL_RC"
+                || echo 'export PATH="/usr/local/bin:$PATH"  # Darky' >> "$SHELL_RC"
             echo "$INIT_LINE" >> "$SHELL_RC" 2>/dev/null \
                 && success "Starship init added to $SHELL_RC." \
                 || warn "Could not write to $SHELL_RC."
@@ -2347,13 +3170,22 @@ apply_shell_default() {
 
     # Detect the previous shell FIRST — before we touch terminal.sh, otherwise
     # the launcher would already report the new shell and migration would be
-    # skipped as "nothing to move".
-    local prev_shell
-    prev_shell="$(current_shell_name)"
+    # skipped as "nothing to move". install_shell() changed the login shell and
+    # the ml4w launcher already, so its pre-change snapshot is the real answer;
+    # the live detection is only a fallback for an older saved state.
+    local prev_shell="$PREV_SHELL_NAME"
+    [ -n "$prev_shell" ] || prev_shell="$(current_shell_name)"
 
     # 1) Register in /etc/shells and set as login shell
-    #    (on NixOS this prints the configuration.nix equivalent instead)
-    set_login_shell "$CHOSEN_SHELL"
+    #    (on NixOS this prints the configuration.nix equivalent instead).
+    # install_shell() already changed it; only retry when the live passwd entry
+    # still disagrees, otherwise the user would get a second sudo/chsh prompt.
+    local live_login
+    live_login="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)"
+    if [ -z "$live_login" ] \
+       || [ "$(basename "$live_login")" != "$CHOSEN_SHELL" ]; then
+        set_login_shell "$CHOSEN_SHELL"
+    fi
 
     # 2) ml4w / Hyprland: make the terminal launcher use the chosen shell
     local ml4w_term="$HOME/.config/ml4w/settings/terminal.sh"
@@ -2410,14 +3242,16 @@ apply_shell_default() {
         if ! grep -qF "starship init zsh" "$zshrc" 2>/dev/null \
            && command -v starship &>/dev/null; then
             grep -qF '.local/bin' "$zshrc" 2>/dev/null \
-                || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$zshrc"
-            echo 'eval "$(starship init zsh)"' >> "$zshrc" 2>/dev/null \
+                || echo 'export PATH="$HOME/.local/bin:$PATH"  # Darky' >> "$zshrc"
+            echo 'eval "$(starship init zsh)"  # Darky' >> "$zshrc" 2>/dev/null \
                 && success "Starship init added to ~/.zshrc." \
                 || warn "Could not write to $zshrc."
         fi
         if ! grep -qF "config-startup.jsonc" "$zshrc" 2>/dev/null \
-           && command -v fastfetch &>/dev/null; then
-            echo "fastfetch --config \$HOME/.config/fastfetch/config-startup.jsonc" >> "$zshrc" 2>/dev/null \
+           && command -v fastfetch &>/dev/null \
+           && [ -f "$HOME/.config/fastfetch/config-startup.jsonc" ]; then
+            ensure_trailing_newline "$zshrc"
+            echo "fastfetch --config \$HOME/.config/fastfetch/config-startup.jsonc  # Darky" >> "$zshrc" 2>/dev/null \
                 && success "Fastfetch startup added to ~/.zshrc." \
                 || warn "Could not write to $zshrc."
         fi
@@ -2436,6 +3270,14 @@ apply_shell_default() {
         echo -e "${BOLD}━━━ Shell config migration ━━━${RESET}"
         info "Switching from $(shell_display_name "$prev_shell") to $(shell_display_name "$CHOSEN_SHELL")."
         run_step "shell migration" migrate_shell_config "$prev_shell" "$CHOSEN_SHELL"
+    fi
+
+    # A leftover optional-tool init line (zoxide removed months ago, copied
+    # between shells, ...) makes Fedora's PackageKit command-not-found hook
+    # ask to install the package in every new terminal. Guard it in the active
+    # POSIX rc; the check is transparent when the tool is still installed.
+    if [[ "$CHOSEN_SHELL" == "zsh" || "$CHOSEN_SHELL" == "bash" ]]; then
+        guard_stale_zoxide_init "$SHELL_RC"
     fi
     return 0
 }
@@ -2497,6 +3339,7 @@ is_shell_boilerplate() {
         *"Darky —"*)                  return 0 ;;
         *"Darky -"*)                  return 0 ;;
         *"Darky]"*)                   return 0 ;;
+        *"# Darky"*)                  return 0 ;;
         *"fastfetch"*)                return 0 ;;
         "")                           return 0 ;;
     esac
@@ -2509,6 +3352,49 @@ is_plain_comment() {
         \#*) return 0 ;;
         *)   return 1 ;;
     esac
+}
+
+# Multi-line shell definitions (functions and arrays) have to be moved as one
+# unit. Copying them line by line corrupts them: the closing `}` / `)` is
+# already present elsewhere in the destination rc, so a per-line "already
+# there?" check would drop it and leave an unterminated block behind.
+is_block_start() {
+    local line="$1"
+    # `function foo ...`, `function foo() {`
+    [[ "$line" =~ ^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_]* ]] && return 0
+    # `foo() {`
+    [[ "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(\)[[:space:]]*\{[[:space:]]*$ ]] && return 0
+    # `foo=(` opening a multi-line array
+    [[ "$line" =~ ^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\+?=\([[:space:]]*$ ]] && return 0
+    return 1
+}
+
+is_block_end() {
+    local line="$1"
+    [[ "$line" =~ ^[[:space:]]*\}[[:space:]]*(#.*)?$ ]] && return 0
+    [[ "$line" =~ ^[[:space:]]*end[[:space:]]*(#.*)?$ ]] && return 0
+    [[ "$line" =~ ^[[:space:]]*\)[[:space:]]*(#.*)?$ ]] && return 0
+    return 1
+}
+
+block_name_from_line() {
+    local line="$1"
+    if [[ "$line" =~ ^[[:space:]]*function[[:space:]]+([A-Za-z_][A-Za-z0-9_]*) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    if [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*(\(\)|\+?=\() ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 1
+}
+
+# Is a definition with this name already in the destination rc?
+block_defined_in() {
+    local rc="$1" name="$2"
+    grep -qE "^[[:space:]]*(function[[:space:]]+)?${name}[[:space:]]*(\(\)|\+?=\()" "$rc" 2>/dev/null \
+        || grep -qE "^[[:space:]]*function[[:space:]]+${name}([[:space:]]|$)" "$rc" 2>/dev/null
 }
 
 # bash -> fish: rewrite the syntax that actually differs
@@ -2543,11 +3429,31 @@ fish_line_to_posix() {
             local key="${kv%% *}"
             local val="${kv#* }"
             val="$(printf '%s' "$val" | sed 's/(\([^)]*\))/\$(\1)/g')"
+            # A bare value with spaces is one string in fish (a list is joined
+            # for bash); quote it so the exported value keeps its spaces.
+            case "$val" in
+                \"*\"|\'*\') ;;
+                *[[:space:]]*) val="\"$val\"" ;;
+            esac
             printf 'export %s=%s' "$key" "$val"
             ;;
         alias\ *)
-            local kv="${line#alias }"
-            printf 'alias %s=%s' "${kv%% *}" "${kv#* }"
+            # fish: `alias ll 'ls -l'` or `alias ll='ls -l'`
+            # POSIX: `alias ll='ls -l'`
+            local rest="${line#alias }"
+            local name="${rest%%[ =]*}"
+            local val="${rest#"$name"}"
+            val="${val#=}"
+            val="${val# }"
+            case "$val" in
+                \'*\') val="${val#\'}"; val="${val%\'}" ;;
+                \"*\") val="${val#\"}"; val="${val%\"}" ;;
+            esac
+            if [[ "$val" == *"'"* && "$val" != *'"'* ]]; then
+                printf 'alias %s="%s"' "$name" "$val"
+            else
+                printf "alias %s='%s'" "$name" "${val//\'/\'\\\'\'}"
+            fi
             ;;
         *)
             return 1
@@ -2613,8 +3519,10 @@ migrate_shell_config() {
     mkdir -p "$(dirname "$to_rc")"
     [ -f "$to_rc" ] || touch "$to_rc"
 
-    # Back up the destination before touching it
-    cp "$to_rc" "${to_rc}.darky-backup" 2>/dev/null || true
+    # Back up the destination before touching it. First snapshot wins: the
+    # one taken in install_shell() predates the starship/fastfetch lines, so
+    # restoring it on uninstall cannot resurrect Darky's own init lines.
+    backup_once "$to_rc"
 
     local moved=0 skipped=0
     local marker="# ── Migrated from ${from} by Darky ──"
@@ -2624,13 +3532,47 @@ migrate_shell_config() {
         echo "$marker" >> "$to_rc"
     fi
 
+    local in_block=0 block="" block_name=""
     while IFS= read -r line; do
+        # Inside a multi-line definition: collect everything verbatim.
+        if [ "$in_block" -eq 1 ]; then
+            block+="$line"$'\n'
+            if is_block_end "$line"; then
+                in_block=0
+                if [ -n "$block_name" ] && block_defined_in "$to_rc" "$block_name"; then
+                    skipped=$((skipped + 1))
+                elif [[ "$to" == "fish" || "$from" == "fish" ]]; then
+                    # Function bodies and arrays are shell-specific; keep the
+                    # block as a visible hint instead of mangling it line by
+                    # line (which could produce broken syntax).
+                    printf '# [Darky] needs manual port (%s):\n' "${block_name:-block}" >> "$to_rc"
+                    printf '%s' "$block" | sed 's/^/#   /' >> "$to_rc"
+                    moved=$((moved + 1))
+                else
+                    # bash <-> zsh: verbatim is safe.
+                    printf '%s' "$block" >> "$to_rc"
+                    moved=$((moved + 1))
+                fi
+                block=""
+                block_name=""
+            fi
+            continue
+        fi
+
         is_shell_boilerplate "$line" && continue
 
         # Comments are harmless in every shell — carry them over as-is
         if is_plain_comment "$line"; then
             echo "$line" >> "$to_rc"
             moved=$((moved + 1))
+            continue
+        fi
+
+        # Start of a function or multi-line array: handle the whole block.
+        if is_block_start "$line"; then
+            in_block=1
+            block="$line"$'\n'
+            block_name="$(block_name_from_line "$line" 2>/dev/null || true)"
             continue
         fi
 
@@ -2664,11 +3606,54 @@ migrate_shell_config() {
         fi
     done < "$from_rc"
 
+    # A block without a closing line (malformed source rc): keep it rather than
+    # silently dropping the tail of the file.
+    if [ -n "$block" ]; then
+        printf '%s' "$block" | sed 's/^/#   /' >> "$to_rc"
+        warn "Unterminated block in $from_rc — copied as a comment."
+    fi
+
     success "Migrated ${moved} line(s) into $to_rc (${skipped} skipped)."
     info "Backup of the previous file: ${to_rc}.darky-backup"
 
     # ssh/gpg agent: the usual reason fingerprints "disappear"
     ensure_ssh_gpg_agent "$from" "$to" "$to_rc"
+}
+
+# Wrap an unguarded `eval "$(zoxide init zsh)"` (or bash/source variant) in a
+# `command -v zoxide` check. When zoxide is still installed behaviour is
+# unchanged; when it was removed, the line is skipped instead of making the
+# shell's command-not-found handler prompt to install it on every startup.
+# The `# Darky guard` tag lets uninstall.sh put the original line back.
+guard_stale_zoxide_init() {
+    local rc="$1"
+    [ -f "$rc" ] || return 0
+
+    local tmp line out indent rest guarded=0
+    local re='^[[:space:]]*(eval[[:space:]]+"\$\(zoxide[[:space:]]+init[^)]*\)"|source[[:space:]]+<\(zoxide[[:space:]]+init[^)]*\))[[:space:]]*(#.*)?$'
+    tmp="$(mktemp 2>/dev/null)" || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        out="$line"
+        if [[ "$line" =~ $re ]] \
+           && [[ "$line" != *"command -v zoxide"* ]] \
+           && [[ "$line" != *"# Darky guard"* ]]; then
+            indent="${line%%[![:space:]]*}"
+            rest="${line#"$indent"}"
+            out="${indent}command -v zoxide >/dev/null 2>&1 && ${rest}  # Darky guard"
+            guarded=$((guarded + 1))
+        fi
+        printf '%s\n' "$out" >> "$tmp"
+    done < "$rc"
+
+    if [ "$guarded" -gt 0 ]; then
+        if cat "$tmp" > "$rc" 2>/dev/null; then
+            success "Guarded ${guarded} stale zoxide init line(s) in $rc (skipped when zoxide is absent)."
+        else
+            warn "Could not update zoxide init in $rc."
+        fi
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    return 0
 }
 
 # ssh-agent / gpg-agent are per-session, so a new shell starts without them.
@@ -2709,6 +3694,19 @@ ensure_ssh_gpg_agent() {
 }
 
 # ─── Hyprland: font + terminal + gaps tweaks ───
+# Older Hyprland releases spell the rule keyword `windowrulev2`; 0.53+
+# renamed it to `windowrule`. Unknown versions use the current keyword.
+hyprland_uses_legacy_windowrule() {
+    local v major minor
+    v="$(hyprctl version 2>/dev/null | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | tr -d 'v')"
+    [ -n "$v" ] || return 1
+    major="${v%%.*}"
+    minor="${v#*.}"
+    minor="${minor%%.*}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] || return 1
+    (( major == 0 && minor < 53 ))
+}
+
 apply_hyprland_config() {
     local conf_dir="$HOME/.config/hypr"
     local conf="$conf_dir/darky.conf"
@@ -2718,16 +3716,28 @@ apply_hyprland_config() {
     fi
 
     mkdir -p "$conf_dir"
+    local rule_key="windowrule"
+    if hyprland_uses_legacy_windowrule; then
+        rule_key="windowrulev2"
+    fi
     {
         echo "# Darky — generated by Darky installer"
-        echo "# Terminal + font + rounded-corner look for Hyprland"
+        echo "# Terminal + font + rounded-corner + glass look for Hyprland"
         echo "\$terminal = ${TERMINALS[0]:-kitty}"
-        echo "exec-once = ${TERMINALS[0]:-kitty}"
         echo ""
-        echo "# Slightly rounded windows (Hyprland equivalent of KDE rounded corners)"
+        echo "# Slightly rounded windows + blur behind translucent terminals"
         echo "decoration {"
         echo "    rounding = 10"
+        echo "    blur {"
+        echo "        enabled = true"
+        echo "        size = ${DARKY_GLASS_BLUR_STRENGTH}"
+        echo "        passes = 2"
+        echo "    }"
         echo "}"
+        echo ""
+        echo "# Glass look: terminals with native transparency stay at ${DARKY_GLASS_OPACITY};"
+        echo "# these give the same opacity to terminals that have no alpha option."
+        echo "${rule_key} = opacity ${DARKY_GLASS_OPACITY} ${DARKY_GLASS_INACTIVE_OPACITY}, class:^(xterm|XTerm|urxvt|URxvt|st|st-256color|gnome-terminal-server|org\\.gnome\\.Terminal)$"
     } > "$conf"
 
     # Make sure hyprland.conf actually sources it
@@ -2747,15 +3757,45 @@ apply_hyprland_config() {
 
 # ─── Auto-apply: source shell rc ──────────────
 apply_shell_rc() {
-    # Fish syntax cannot be sourced by bash (this script); a new fish will pick
-    # the file up on its own.
+    # Fish syntax cannot be sourced by bash (this script); native check instead.
     if [[ "$CHOSEN_SHELL" == "fish" ]]; then
+        if command -v fish &>/dev/null && [ -f "$SHELL_RC" ]; then
+            if fish -n "$SHELL_RC" 2>/dev/null; then
+                success "Shell config checked ($SHELL_RC)."
+            else
+                warn "Fish config has errors — check $SHELL_RC."
+            fi
+        fi
         return 0
     fi
-    if [ -f "$SHELL_RC" ]; then
-        # shellcheck disable=SC1090
-        source "$SHELL_RC" 2>/dev/null || true
-        success "Shell config sourced ($SHELL_RC)."
+
+    if [ ! -f "$SHELL_RC" ]; then
+        return 0
+    fi
+
+    # zsh: syntax-check with zsh itself. Sourcing a zsh rc in bash would flag
+    # valid zsh code (autoload, setopt…) as an error.
+    if [[ "$CHOSEN_SHELL" == "zsh" ]]; then
+        if command -v zsh &>/dev/null; then
+            if zsh -n "$SHELL_RC" 2>/dev/null; then
+                success "Shell config checked ($SHELL_RC)."
+            else
+                warn "Zsh config has errors — check $SHELL_RC."
+            fi
+        fi
+        return 0
+    fi
+
+    # The rc is read by the parent shell and by the terminal we relaunch, so
+    # this installer does not need its side effects. Still source it once in a
+    # throwaway subshell to catch syntax errors after our edits: a stray
+    # `exit` or an interactive prompt can then never end the installation, and
+    # stdin is closed so nothing can block waiting for input.
+    # shellcheck disable=SC1090
+    if ( source "$SHELL_RC" ) >/dev/null 2>&1 </dev/null; then
+        success "Shell config checked ($SHELL_RC)."
+    else
+        warn "Shell config reported errors — check $SHELL_RC."
     fi
 }
 
@@ -2840,6 +3880,396 @@ relaunch_terminal() {
     fi
 }
 
+# ─── Terminal writers (shared by install and --retheme) ───
+# One writer can cover several binaries (theme_xterm writes XTerm*, URxvt*
+# and St* in a single ~/.Xresources block). Resolve aliases and run every
+# writer exactly once.
+run_terminal_writers() {
+    local t fn entry
+    local -a writers=()
+    for t in "${TERMINALS[@]}"; do
+        fn="theme_${t//-/_}"
+        for entry in "${DARKY_TERMINAL_WRITER_ALIASES[@]}"; do
+            [ "${entry%%:*}" = "$t" ] && fn="theme_${entry#*:}"
+        done
+        case " ${writers[*]} " in
+            *" $fn "*) continue ;;
+        esac
+        writers+=("$fn")
+    done
+
+    for fn in "${writers[@]}"; do
+        if declare -F "$fn" >/dev/null; then
+            run_step "${fn#theme_} theme" "$fn"
+        else
+            warn "No theme writer for '${fn#theme_}'. Skipping."
+        fi
+    done
+}
+
+# ─── --retheme: what the installed `darky` command runs ───
+# Applies the chosen palette to every terminal that is present and updates
+# fastfetch/starship colours. Installs nothing, asks nothing, never touches
+# shell config or backups.
+retheme_main() {
+    if [ -z "$SCRIPT_DIR" ] || [ ! -d "$SCRIPT_DIR/themes" ] \
+       || [ ! -f "$SCRIPT_DIR/Darky.profile" ]; then
+        error "Darky's theme files are missing from ${SCRIPT_DIR:-?}. Re-run ./install.sh to restore them."
+    fi
+    TMP_DIR="$SCRIPT_DIR"
+    detect_desktop
+    detect_font_family
+    detect_terminals
+
+    if [ ${#TERMINALS[@]} -eq 0 ]; then
+        warn "No supported terminal found — nothing to re-theme."
+        return 0
+    fi
+
+    info "Switching to ${DARKY_THEME_NAME}..."
+    run_terminal_writers
+    run_step "desktop glass" apply_desktop_glass
+    if [[ "$DESKTOP" == "hyprland" ]]; then
+        run_step "hyprland config" apply_hyprland_config
+    fi
+    if [[ " ${TERMINALS[*]} " == *" konsole "* ]]; then
+        run_step "konsole profile" apply_konsole_profile
+    fi
+    if [ -f "$HOME/.config/fastfetch/config.jsonc" ]; then
+        run_step "fastfetch theme" apply_fastfetch_theme
+    fi
+    run_step "starship palette" apply_starship_palette
+
+    darky_write_current_theme "$DARKY_THEME" || warn "Could not record the active theme."
+    success "Theme switched to ${DARKY_THEME_NAME}."
+    info "Open a new terminal tab to see it — open windows keep their old colours."
+    return 0
+}
+
+# ─── Step 6: zsh plugins ──────────────────────
+# zsh-autosuggestions + zsh-syntax-highlighting are the two add-ons users
+# recommend the most. Cloned into ~/.local/share/darky/zsh and sourced from
+# ~/.zshrc with tagged lines so uninstall removes them cleanly.
+install_zsh_plugins() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 6: zsh plugins ━━━${RESET}"
+
+    if ! command -v zsh >/dev/null 2>&1; then
+        info "zsh is not installed — skipping zsh plugins."
+        return 0
+    fi
+    if [[ "$CHOSEN_SHELL" != "zsh" && ! -f "$HOME/.zshrc" ]]; then
+        info "zsh is not your shell — skipping zsh plugins."
+        return 0
+    fi
+    if ! ask "  Install zsh-autosuggestions + zsh-syntax-highlighting?"; then
+        info "Skipped zsh plugins."
+        return 0
+    fi
+
+    local base="$HOME/.local/share/darky/zsh"
+    mkdir -p "$base" 2>/dev/null || { warn "Could not create $base."; return 0; }
+
+    local name dir
+    for name in zsh-autosuggestions zsh-syntax-highlighting; do
+        dir="$base/$name"
+        if [ -f "$dir/$name.zsh" ]; then
+            success "zsh: $name already installed."
+            continue
+        fi
+        if ! command -v git >/dev/null 2>&1; then
+            warn "git is missing — cannot install $name."
+            continue
+        fi
+        rm -rf "$dir"
+        if git clone --depth=1 --quiet "https://github.com/zsh-users/${name}.git" "$dir" 2>/dev/null; then
+            success "zsh: $name installed."
+        else
+            rm -rf "$dir"
+            warn "Could not download $name (no network?). Skipping."
+        fi
+    done
+
+    local rc="$HOME/.zshrc" added=0 have_auto=0 have_syn=0
+    [ -f "$base/zsh-autosuggestions/zsh-autosuggestions.zsh" ] && have_auto=1
+    [ -f "$base/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ] && have_syn=1
+    if [ "$have_auto" -eq 0 ] && [ "$have_syn" -eq 0 ]; then
+        warn "zsh plugins could not be installed."
+        return 0
+    fi
+    ensure_trailing_newline "$rc"
+
+    if [ "$have_auto" -eq 1 ] \
+       && ! grep -qF 'darky/zsh/zsh-autosuggestions' "$rc" 2>/dev/null; then
+        echo '[ -r "$HOME/.local/share/darky/zsh/zsh-autosuggestions/zsh-autosuggestions.zsh" ] && source "$HOME/.local/share/darky/zsh/zsh-autosuggestions/zsh-autosuggestions.zsh"  # Darky' >> "$rc"
+        added=1
+    fi
+    # Syntax highlighting must be sourced after the other plugins.
+    if [ "$have_syn" -eq 1 ] \
+       && ! grep -qF 'darky/zsh/zsh-syntax-highlighting' "$rc" 2>/dev/null; then
+        echo '[ -r "$HOME/.local/share/darky/zsh/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh" ] && source "$HOME/.local/share/darky/zsh/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"  # Darky' >> "$rc"
+        added=1
+    fi
+    if [ "$added" -eq 1 ]; then
+        success "zsh: plugin lines added to ~/.zshrc."
+    else
+        success "zsh: plugin lines already present in ~/.zshrc."
+    fi
+    return 0
+}
+
+# ─── Step 7: the `darky` command ──────────────
+# A snapshot of the repo goes to ~/.local/share/darky so `darky theme <name>`
+# keeps working even if the checkout is deleted; ~/.local/bin/darky is a thin
+# wrapper around `install.sh --retheme`.
+write_darky_cli() {
+    local bin="$1"
+    cat > "$bin" <<'DARKY_EOF'
+#!/usr/bin/env bash
+# darky — switch the Darky terminal theme. Generated by the Darky installer.
+set -u
+
+LIB="$HOME/.local/share/darky"
+INSTALLER="$LIB/install.sh"
+STATE="$HOME/.config/darky-backup/current-theme"
+AUTOSTART="$HOME/.config/autostart/darky-lightdark.desktop"
+THEMES="blue orange purple green blue-light orange-light purple-light green-light"
+
+usage() {
+    cat <<'EOT'
+darky — switch the Darky terminal theme
+
+Usage:
+  darky list              show every theme (the active one is marked *)
+  darky theme <name>      switch to: blue, orange, purple, green or a -light variant
+  darky theme light       switch the current theme to its light variant
+  darky theme dark        switch the current theme to its dark variant
+  darky theme auto        match Plasma's light/dark mode right now
+  darky auto on|off       follow Plasma's light/dark mode automatically
+  darky update            re-apply the active theme (e.g. after editing files)
+  darky help              this text
+EOT
+}
+
+active() {
+    local t=""
+    if [ -f "$STATE" ]; then
+        t="$(head -n1 "$STATE" 2>/dev/null | tr -d '[:space:]')"
+    fi
+    printf '%s' "${t:-blue}"
+}
+
+apply() {
+    local name="${1:-}"
+    case "$name" in
+        auto|light|dark|blue|orange|purple|green|blue-light|orange-light|purple-light|green-light) ;;
+        *)
+            echo "darky: unknown theme '${name}'" >&2
+            echo "Run 'darky list' to see the available themes." >&2
+            return 2
+            ;;
+    esac
+    if [ ! -f "$INSTALLER" ]; then
+        echo "darky: $INSTALLER is missing — run ./install.sh again to restore it." >&2
+        return 1
+    fi
+    bash "$INSTALLER" --retheme --theme "$name"
+}
+
+list() {
+    local cur t
+    cur="$(active)"
+    echo "Darky themes (active: ${cur})"
+    echo ""
+    for t in $THEMES; do
+        if [ "$t" = "$cur" ]; then
+            printf '  * %s\n' "$t"
+        else
+            printf '    %s\n' "$t"
+        fi
+    done
+}
+
+auto_switch() {
+    local want="${1:-status}"
+    local script="$LIB/darky-lightdark.sh"
+    local desktop="$LIB/darky-lightdark.desktop"
+    case "$want" in
+        on)
+            if [ ! -f "$script" ] || [ ! -f "$desktop" ]; then
+                echo "darky: auto-switch files are missing — run ./install.sh again." >&2
+                return 1
+            fi
+            mkdir -p "$(dirname "$AUTOSTART")" || return 1
+            cp "$desktop" "$AUTOSTART" || return 1
+            if ! pgrep -f "darky-lightdark.sh" >/dev/null 2>&1; then
+                nohup bash "$script" >/dev/null 2>&1 &
+            fi
+            echo "Darky now follows Plasma's light/dark mode."
+            ;;
+        off)
+            rm -f "$AUTOSTART"
+            pkill -f "darky-lightdark.sh" 2>/dev/null || true
+            echo "Darky no longer follows Plasma's light/dark mode."
+            ;;
+        status)
+            if [ -f "$AUTOSTART" ]; then
+                echo "auto-switch: on"
+            else
+                echo "auto-switch: off"
+            fi
+            ;;
+        *)
+            echo "Usage: darky auto on|off|status" >&2
+            return 2
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    ""|list|ls) list ;;
+    theme|use)
+        shift
+        if [ $# -eq 0 ]; then
+            usage
+            exit 2
+        fi
+        apply "$1"
+        ;;
+    auto) shift; auto_switch "${1:-status}" ;;
+    update) apply "$(active)" ;;
+    help|-h|--help) usage ;;
+    *)
+        echo "darky: unknown command '$1'" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+DARKY_EOF
+    chmod +x "$bin" 2>/dev/null || true
+}
+
+# Background watcher + autostart entry for following Plasma's light/dark mode.
+# Polls kdeglobals every 10s and calls `darky theme auto` only on a change.
+write_lightdark_watcher() {
+    local lib="$HOME/.local/share/darky"
+    cat > "$lib/darky-lightdark.sh" <<'WATCH_EOF'
+#!/usr/bin/env bash
+# Follow Plasma's light/dark colour scheme — generated by the Darky installer.
+set -u
+
+bin="$HOME/.local/bin/darky"
+[ -x "$bin" ] || exit 0
+
+if command -v kreadconfig6 >/dev/null 2>&1; then
+    read_scheme() { kreadconfig6 --file kdeglobals --group General --key ColorScheme 2>/dev/null; }
+elif command -v kreadconfig5 >/dev/null 2>&1; then
+    read_scheme() { kreadconfig5 --file kdeglobals --group General --key ColorScheme 2>/dev/null; }
+else
+    exit 0
+fi
+
+last=""
+while :; do
+    scheme="$(read_scheme)"
+    if [ -n "$scheme" ] && [ "$scheme" != "$last" ]; then
+        last="$scheme"
+        "$bin" theme auto >/dev/null 2>&1 || true
+    fi
+    sleep 10
+done
+WATCH_EOF
+    chmod +x "$lib/darky-lightdark.sh" 2>/dev/null || true
+
+    cat > "$lib/darky-lightdark.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Darky Light/Dark Sync
+Comment=Keep the Darky terminal theme in sync with Plasma's light/dark mode
+Exec=$HOME/.local/share/darky/darky-lightdark.sh
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+}
+
+install_darky_cli() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 7: darky command ━━━${RESET}"
+
+    local lib="$HOME/.local/share/darky" bin="$HOME/.local/bin"
+    if ! mkdir -p "$lib/themes" "$bin" 2>/dev/null; then
+        warn "Could not create $lib or $bin — skipping the darky command."
+        return 0
+    fi
+
+    local f
+    for f in install.sh uninstall.sh darky-terminal-state.sh Darky.profile \
+             config.jsonc config-startup.jsonc starship.toml bat.txt; do
+        [ -f "$SCRIPT_DIR/$f" ] && cp "$SCRIPT_DIR/$f" "$lib/$f" 2>/dev/null
+    done
+    cp "$SCRIPT_DIR"/themes/*.colorscheme "$lib/themes/" 2>/dev/null || true
+    chmod +x "$lib/install.sh" "$lib/uninstall.sh" 2>/dev/null || true
+
+    write_darky_cli "$bin/darky"
+    write_lightdark_watcher
+
+    # The command lives in ~/.local/bin — make sure the shell finds it.
+    local rc=""
+    case "$CHOSEN_SHELL" in
+        zsh)  rc="$HOME/.zshrc" ;;
+        bash) rc="$HOME/.bashrc" ;;
+    esac
+    if [ -n "$rc" ]; then
+        if ! grep -qF '.local/bin' "$rc" 2>/dev/null; then
+            ensure_trailing_newline "$rc"
+            echo 'export PATH="$HOME/.local/bin:$PATH"  # Darky' >> "$rc" 2>/dev/null || true
+        fi
+    elif [[ "$CHOSEN_SHELL" == "fish" ]]; then
+        local frc="$HOME/.config/fish/config.fish"
+        if [ -f "$frc" ] && ! grep -qF '.local/bin' "$frc" 2>/dev/null; then
+            ensure_trailing_newline "$frc"
+            echo 'fish_add_path "$HOME/.local/bin"  # Darky' >> "$frc" 2>/dev/null || true
+        fi
+    fi
+
+    success "darky command installed to ~/.local/bin/darky."
+    info "Switch themes any time: darky theme purple | darky theme light | darky list"
+    return 0
+}
+
+# ─── Step 8: Plasma light/dark sync ───────────
+install_darky_autoswitch() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 8: Plasma light/dark sync ━━━${RESET}"
+
+    if [ "${DESKTOP:-}" != "kde" ]; then
+        info "Not a Plasma session — skipping automatic light/dark sync."
+        return 0
+    fi
+    if [ ! -f "$HOME/.local/share/darky/darky-lightdark.sh" ]; then
+        warn "darky helper files are missing — skipping light/dark sync."
+        return 0
+    fi
+    if ! ask "  Keep Darky in sync with Plasma's light/dark mode automatically?"; then
+        info "Skipped automatic sync (switch by hand with: darky theme light / dark)."
+        return 0
+    fi
+
+    mkdir -p "$HOME/.config/autostart" 2>/dev/null
+    if cp "$HOME/.local/share/darky/darky-lightdark.desktop" \
+          "$HOME/.config/autostart/darky-lightdark.desktop" 2>/dev/null; then
+        if ! pgrep -f "darky-lightdark.sh" >/dev/null 2>&1; then
+            nohup bash "$HOME/.local/share/darky/darky-lightdark.sh" >/dev/null 2>&1 &
+            disown 2>/dev/null || true
+        fi
+        success "Plasma light/dark sync enabled (turn off with: darky auto off)."
+    else
+        warn "Could not enable Plasma light/dark sync."
+    fi
+    return 0
+}
+
 # ─── Command line ─────────────────────────────
 usage() {
     cat <<'EOF'
@@ -2848,13 +4278,19 @@ Darky installer
 Usage: ./install.sh [options]
 
 Options:
-  --theme <name>   Terminal colour theme: blue (default), orange, purple, green
+  --theme <name>   Terminal colour theme. Dark: blue (default), orange, purple,
+                   green. Light: blue-light, orange-light, purple-light,
+                   green-light. Also: light, dark (variant of the current
+                   theme) and auto (follow Plasma's light/dark mode).
+  --retheme        Re-apply the theme only, without installing or asking
+                   anything. This is what the `darky` command runs.
   -h, --help       Show this help and exit
 
 Examples:
   ./install.sh                       # asks for a theme
   ./install.sh --theme purple        # installs the Dracula purple theme
   ./install.sh --theme=orange        # same, other spelling
+  ./install.sh --theme blue-light    # light variant of the blue theme
 
 Without --theme, the installer asks. A non-interactive run (no TTY, e.g. in a
 script) installs the default blue theme instead of waiting for input.
@@ -2864,16 +4300,25 @@ EOF
 parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
+            --retheme)
+                DARKY_RETHEME=1
+                ;;
             --theme=*)
-                set_theme_palette "${1#*=}" \
-                    || error "Unknown theme '${1#*=}'. Use: blue, orange, purple, green."
+                local _tn
+                _tn="$(resolve_theme_name "${1#*=}")" \
+                    || error "Unknown theme '${1#*=}'. Use: blue, orange, purple, green (or a -light variant)."
+                set_theme_palette "$_tn" \
+                    || error "Unknown theme '${1#*=}'. Use: blue, orange, purple, green (or a -light variant)."
                 DARKY_THEME_CHOSEN=1
                 ;;
             --theme)
                 shift
-                [ $# -gt 0 ] || error "--theme needs a value: blue, orange, purple, green."
-                set_theme_palette "$1" \
-                    || error "Unknown theme '$1'. Use: blue, orange, purple, green."
+                [ $# -gt 0 ] || error "--theme needs a value: blue, orange, purple, green (or a -light variant)."
+                local _tn2
+                _tn2="$(resolve_theme_name "$1")" \
+                    || error "Unknown theme '$1'. Use: blue, orange, purple, green (or a -light variant)."
+                set_theme_palette "$_tn2" \
+                    || error "Unknown theme '$1'. Use: blue, orange, purple, green (or a -light variant)."
                 DARKY_THEME_CHOSEN=1
                 ;;
             -h|--help)
@@ -2890,6 +4335,11 @@ parse_args() {
 
 # ─── Main ─────────────────────────────────────
 main() {
+    if [ "$DARKY_RETHEME" -eq 1 ]; then
+        retheme_main
+        return $?
+    fi
+
     echo ""
     echo -e "${BOLD}${CYAN}╔════════════════════════════════╗${RESET}"
     echo -e "${BOLD}${CYAN}║     Darky-Plasma Installer     ║${RESET}"
@@ -2908,26 +4358,37 @@ main() {
 
     # Everything below is optional: a failing step warns and the run continues.
     run_step "shell"            install_shell            # Step 0
-    run_step "font"             install_font             # Step 1
+    run_step "font"             install_fonts            # Step 1 + 1b — Mono + Nerd Font
     run_step "rounded corners"  install_rounded_corners  # Step 2 — KDE/Hyprland only
     run_step "terminal theme"   install_terminal_theme   # Step 3 — any terminal
+    run_step "desktop glass"    apply_desktop_glass      # KDE/KWin blur + opacity rules
     run_step "fastfetch"        install_fastfetch        # Step 4
     run_step "starship"         install_starship         # Step 5
+    run_step "zsh plugins"      install_zsh_plugins      # Step 6 — zsh only
+    run_step "darky command"    install_darky_cli        # Step 7 — ~/.local/bin/darky
+    run_step "light/dark sync"  install_darky_autoswitch # Step 8 — Plasma only
 
     cleanup
+
+    run_step "hyprland config"  apply_hyprland_config
+    run_step "shell default"    apply_shell_default   # chsh + ml4w terminal launcher + rc wiring + migration
+    run_step "shell rc"         apply_shell_rc        # validate the rc after all wiring is in place
 
     echo ""
     echo -e "${GREEN}${BOLD}✔ Installation complete!${RESET}  (${DARKY_THEME_NAME} theme)"
     echo ""
 
-    run_step "hyprland config"  apply_hyprland_config
-    run_step "shell rc"         apply_shell_rc
-    run_step "shell default"    apply_shell_default   # chsh + ml4w terminal launcher + rc wiring + migration
-
-    echo ""
-    info "Relaunching terminal with ${DARKY_THEME_NAME} in 3 seconds..."
-    sleep 3
-    run_step "terminal relaunch" relaunch_terminal
+    # Only open a new window when there is a display and something was themed.
+    # Piped/headless runs (CI, ssh, `</dev/null`) must not spawn terminals or
+    # stall for three seconds pretending a window appeared.
+    if [ "$DARKY_TERMINAL_THEMED" -eq 1 ] \
+       && [ -t 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        info "Relaunching terminal with ${DARKY_THEME_NAME} in 3 seconds..."
+        sleep 3
+        run_step "terminal relaunch" relaunch_terminal
+    else
+        info "Open a new terminal to see the ${DARKY_THEME_NAME} theme."
+    fi
 
     # NixOS: one copy-paste block for every package this run could not install.
     print_nixos_hint

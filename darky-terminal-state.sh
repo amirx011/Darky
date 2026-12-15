@@ -77,11 +77,12 @@ darky_save_terminal_state() {
 
     if [ -f "$state" ]; then
         _darky_info "Terminal state already saved ($state) — keeping the original."
-        # Still refresh the "current" terminal, which may differ this run.
+        # Still refresh the "current" terminal when the first run could not
+        # detect one (the key exists but is empty), which may differ this run.
         local cur
         cur="$(darky_detect_current_terminal)"
-        if [ -n "$cur" ] && ! grep -q "^CURRENT_TERMINAL=" "$state" 2>/dev/null; then
-            echo "CURRENT_TERMINAL=$cur" >> "$state"
+        if [ -n "$cur" ] && grep -q '^CURRENT_TERMINAL=$' "$state" 2>/dev/null; then
+            sed -i "s|^CURRENT_TERMINAL=.*|CURRENT_TERMINAL=${cur}|" "$state" 2>/dev/null || true
         fi
         return 0
     fi
@@ -255,6 +256,30 @@ darky_restore_theme_only() {
             || _darky_warn "Could not restore $(basename "$cs")."
     done
 
+    # Konsole colours only take effect through the default profile, so point
+    # DefaultProfile back at what the user had (or drop ours when there was
+    # none). Without this, "colours only" left the Darky profile selected.
+    local saved_profile konsolerc
+    saved_profile="$(darky_state_get KONSOLE_DEFAULT_PROFILE)"
+    konsolerc="$HOME/.config/konsolerc"
+    if [ -f "$konsolerc" ] && grep -q '^DefaultProfile=Darky\.profile' "$konsolerc" 2>/dev/null; then
+        if [ -n "$saved_profile" ]; then
+            if command -v kwriteconfig6 >/dev/null 2>&1; then
+                kwriteconfig6 --file "$konsolerc" --group "Desktop Entry" \
+                    --key "DefaultProfile" "$saved_profile" 2>/dev/null || true
+            elif command -v kwriteconfig5 >/dev/null 2>&1; then
+                kwriteconfig5 --file "$konsolerc" --group "Desktop Entry" \
+                    --key "DefaultProfile" "$saved_profile" 2>/dev/null || true
+            else
+                sed -i "s|^DefaultProfile=.*|DefaultProfile=${saved_profile}|" "$konsolerc" 2>/dev/null || true
+            fi
+            did=1
+        else
+            sed -i '/^DefaultProfile=Darky\.profile/d' "$konsolerc" 2>/dev/null || true
+            did=1
+        fi
+    fi
+
     # kitty / alacritty / foot / xterm: restore the saved config snapshot
     local pair orig target
     for pair in \
@@ -270,7 +295,7 @@ darky_restore_theme_only() {
     done
 
     # gsettings/dconf/xfconf colours (BlackBox, Tilix, GNOME, XFCE).
-    darky_restore_extras
+    darky_restore_extras && did=1
 
     if [ "$did" -eq 1 ]; then
         _darky_success "Colour themes restored (rest of the config kept)."
@@ -336,6 +361,10 @@ darky_restore_extras() {
         if [ -n "$prev" ] && "${gs[@]}" set com.raggesilver.BlackBox theme-light "$prev" 2>/dev/null; then
             did=1
         fi
+        prev="$(darky_extra_get BLACKBOX_PREV_OPACITY)"
+        if [ -n "$prev" ] && "${gs[@]}" set com.raggesilver.BlackBox opacity "$prev" 2>/dev/null; then
+            did=1
+        fi
     fi
 
     # Tilix: colours live in the active profile
@@ -352,6 +381,8 @@ darky_restore_extras() {
         [ -n "$prev" ] && gsettings set "$path" palette "$prev" 2>/dev/null && did=1
         prev="$(darky_extra_get TILIX_PREV_USE_THEME)"
         [ -n "$prev" ] && gsettings set "$path" use-theme-colors "$prev" 2>/dev/null && did=1
+        prev="$(darky_extra_get TILIX_PREV_TRANSPARENCY)"
+        [ -n "$prev" ] && gsettings set "$path" background-transparency-percent "$prev" 2>/dev/null && did=1
     fi
 
     # GNOME Terminal: put the previous default profile back (the Darky profile
@@ -361,11 +392,14 @@ darky_restore_extras() {
         dconf write "/org/gnome/terminal/legacy/profiles:/default" "$prev" 2>/dev/null && did=1
     fi
 
-    # Terminator: whole file snapshot
+    # Terminator: whole file snapshot; if Darky created the file from scratch
+    # (no pre-existing config) remove it again instead of leaving our keys.
     if [ -f "$DARKY_STATE_DIR/terminator-config.darky-orig" ]; then
         mkdir -p "$HOME/.config/terminator" 2>/dev/null || true
         cp "$DARKY_STATE_DIR/terminator-config.darky-orig" \
            "$HOME/.config/terminator/config" 2>/dev/null && did=1
+    elif [ "$(darky_extra_get TERMINATOR_CREATED)" = "yes" ]; then
+        rm -f "$HOME/.config/terminator/config" 2>/dev/null && did=1
     fi
 
     # XFCE4-terminal: xfconf values
@@ -395,13 +429,37 @@ darky_restore_extras() {
                 xfconf-query -c xfce4-terminal -p /color-palette -t string -s "$val" 2>/dev/null && did=1
             fi
         fi
+        # Glass transparency properties: restore previous values, or reset
+        # properties that did not exist before Darky (saved as a sentinel).
+        val="$(darky_extra_get XFCE_PREV_background_mode)"
+        if [ "$val" = "__DARKY_UNSET__" ]; then
+            xfconf-query -c xfce4-terminal -p /background-mode -r 2>/dev/null && did=1
+        elif [ -n "$val" ]; then
+            if xfconf-query -c xfce4-terminal -p /background-mode >/dev/null 2>&1; then
+                xfconf-query -c xfce4-terminal -p /background-mode -s "$val" 2>/dev/null && did=1
+            else
+                xfconf-query -c xfce4-terminal -p /background-mode -n -t string \
+                    -s "$val" 2>/dev/null && did=1
+            fi
+        fi
+        val="$(darky_extra_get XFCE_PREV_background_darkness)"
+        if [ "$val" = "__DARKY_UNSET__" ]; then
+            xfconf-query -c xfce4-terminal -p /background-darkness -r 2>/dev/null && did=1
+        elif [ -n "$val" ]; then
+            if xfconf-query -c xfce4-terminal -p /background-darkness >/dev/null 2>&1; then
+                xfconf-query -c xfce4-terminal -p /background-darkness -s "$val" 2>/dev/null && did=1
+            else
+                xfconf-query -c xfce4-terminal -p /background-darkness -n -t double \
+                    -s "$val" 2>/dev/null && did=1
+            fi
+        fi
     fi
 
     if [ "$did" -eq 1 ]; then
-        _darky_success "BlackBox/Tilix/GNOME/XFCE/Terminator colours restored."
+        _darky_success "BlackBox/Tilix/GNOME/XFCE/Terminator settings restored."
         return 0
     fi
-    return 0
+    return 1
 }
 
 
@@ -441,15 +499,25 @@ darky_restore_terminal_state() {
     # 2) Konsole default profile
     local profile
     profile="$(darky_state_get KONSOLE_DEFAULT_PROFILE)"
-    if [ -n "$profile" ] && command -v konsole >/dev/null 2>&1; then
-        if command -v kwriteconfig6 >/dev/null 2>&1; then
-            kwriteconfig6 --file "$HOME/.config/konsolerc" \
-                --group "Desktop Entry" --key "DefaultProfile" "$profile" 2>/dev/null \
-                && _darky_success "Konsole default profile restored: $profile"
-        elif command -v kwriteconfig5 >/dev/null 2>&1; then
-            kwriteconfig5 --file "$HOME/.config/konsolerc" \
-                --group "Desktop Entry" --key "DefaultProfile" "$profile" 2>/dev/null \
-                && _darky_success "Konsole default profile restored: $profile"
+    if [ -f "$HOME/.config/konsolerc" ]; then
+        if [ -n "$profile" ]; then
+            if command -v kwriteconfig6 >/dev/null 2>&1; then
+                kwriteconfig6 --file "$HOME/.config/konsolerc" \
+                    --group "Desktop Entry" --key "DefaultProfile" "$profile" 2>/dev/null \
+                    && _darky_success "Konsole default profile restored: $profile"
+            elif command -v kwriteconfig5 >/dev/null 2>&1; then
+                kwriteconfig5 --file "$HOME/.config/konsolerc" \
+                    --group "Desktop Entry" --key "DefaultProfile" "$profile" 2>/dev/null \
+                    && _darky_success "Konsole default profile restored: $profile"
+            else
+                sed -i "s|^DefaultProfile=.*|DefaultProfile=${profile}|" \
+                    "$HOME/.config/konsolerc" 2>/dev/null \
+                    && _darky_success "Konsole default profile restored: $profile"
+            fi
+        else
+            # No explicit default before Darky — drop the Darky one, otherwise
+            # Konsole keeps opening with a profile whose scheme is gone.
+            sed -i '/^DefaultProfile=Darky\.profile/d' "$HOME/.config/konsolerc" 2>/dev/null || true
         fi
     fi
 
@@ -479,6 +547,11 @@ darky_restore_terminal_state() {
             _darky_warn "'$term' is no longer installed. Open your terminal manually."
             return 0
         fi
+    fi
+
+    if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        _darky_info "No graphical session detected — open your terminal manually."
+        return 0
     fi
 
     _darky_info "Reopening your previous terminal ($term)..."

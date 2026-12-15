@@ -118,6 +118,101 @@ remove_pkg() {
     esac
 }
 
+# ─── Desktop glass (KDE / KWin) cleanup helpers ─
+# Read one key from a KConfig file when kreadconfig is unavailable.
+uninstall_kwin_cfg_get() {
+    local file="$1" group="$2" key="$3" kr=""
+    if command -v kreadconfig6 >/dev/null 2>&1; then
+        kr="kreadconfig6"
+    elif command -v kreadconfig5 >/dev/null 2>&1; then
+        kr="kreadconfig5"
+    fi
+    if [ -n "$kr" ]; then
+        "$kr" --file "$file" --group "$group" --key "$key" 2>/dev/null || true
+        return 0
+    fi
+    [ -f "$file" ] || return 0
+    awk -v g="$group" -v k="$key" '
+        /^\[/ {
+            cur = $0
+            sub(/^\[/, "", cur)
+            sub(/\]$/, "", cur)
+            next
+        }
+        cur == g {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (index(line, k "=") == 1) {
+                print substr(line, length(k) + 2)
+                exit
+            }
+        }
+    ' "$file" 2>/dev/null
+}
+
+# Remove only Darky's fixed glass rule groups and their [General] Order ids.
+uninstall_kwin_strip_glass_rules() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    local ids="9cc4209d-5d83-49c7-ae6e-85aed8132fb4 a29bfe55-2f89-4cfa-a803-6a7557ff0a20 f6ff8154-690a-4d09-9298-f28ec90f0f33 4cab248e-09ba-4a4c-a1b0-4bc16e23e110"
+    awk -v idlist="$ids" '
+        BEGIN {
+            n = split(idlist, ids, " ")
+            for (i = 1; i <= n; i++) drop[ids[i]] = 1
+        }
+        /^\[/ {
+            g = $0
+            sub(/^\[/, "", g)
+            sub(/\]$/, "", g)
+            skip = (g in drop)
+        }
+        skip { next }
+        /^Order=/ {
+            line = substr($0, 7)
+            cnt = split(line, arr, ",")
+            out = ""
+            for (i = 1; i <= cnt; i++) {
+                if (arr[i] != "" && !(arr[i] in drop)) {
+                    out = (out == "" ? arr[i] : out "," arr[i])
+                }
+            }
+            if (out != "") print "Order=" out
+            next
+        }
+        { print }
+    ' "$file" > "$file.darky-tmp" 2>/dev/null \
+        && mv "$file.darky-tmp" "$file" 2>/dev/null \
+        || rm -f "$file.darky-tmp" 2>/dev/null || true
+}
+
+remove_kwin_glass() {
+    local kwc=""
+    if command -v kwriteconfig6 &>/dev/null; then
+        kwc="kwriteconfig6"
+    elif command -v kwriteconfig5 &>/dev/null; then
+        kwc="kwriteconfig5"
+    fi
+    [ -n "$kwc" ] || return 0
+
+    local rc="$HOME/.config/kwinrc"
+    local rules="$HOME/.config/kwinrulesrc"
+    local prev
+    prev="$(darky_extra_get KWIN_BLUR_PREV 2>/dev/null)"
+    if [ "$prev" = "__DARKY_UNSET__" ]; then
+        "$kwc" --file "$rc" --group Plugins --key blurEnabled --delete 2>/dev/null || true
+        success "KWin: blur effect restored (previous default kept)."
+    elif [ -n "$prev" ]; then
+        "$kwc" --file "$rc" --group Plugins --key blurEnabled "$prev" 2>/dev/null || true
+        success "KWin: blur effect restored to previous setting (${prev})."
+    fi
+
+    if [ -f "$rules" ] && grep -qE '9cc4209d-5d83-49c7-ae6e-85aed8132fb4|a29bfe55-2f89-4cfa-a803-6a7557ff0a20|f6ff8154-690a-4d09-9298-f28ec90f0f33|4cab248e-09ba-4a4c-a1b0-4bc16e23e110' "$rules" 2>/dev/null; then
+        uninstall_kwin_strip_glass_rules "$rules"
+        success "KWin: Darky glass opacity rules removed."
+    fi
+    return 0
+}
+
 # ─── Step 1: KDE Rounded Corners ──────────────
 # The installer no longer adds a COPR repo for this, but older runs may have
 # left the package behind — so clean it up if it is there.
@@ -140,12 +235,20 @@ remove_rounded_corners() {
     # Restore the built-in Breeze rounding we enabled
     if [ -n "$kwc" ]; then
         $kwc --file kwinrc --group Effect-Breeze --key RoundedCorners --delete 2>/dev/null || true
-        $kwc --file kwinrc --group Plugins --key roundcornersEnabled "false" 2>/dev/null || true
+        # The Plugins/roundcornersEnabled key belongs to the old COPR effect,
+        # not to Breeze. Only touch it when that effect is actually installed.
+        if pkg_installed "kwin-effect-roundcorners" 2>/dev/null; then
+            $kwc --file kwinrc --group Plugins --key roundcornersEnabled "false" 2>/dev/null || true
+        fi
         $kwc --file breezerc \
             --group "Windeco Exception 0" \
             --key OutlineIntensity --delete 2>/dev/null || true
         success "KWin rounded-corner config restored."
     fi
+
+    # Restore the blur plugin state + drop Darky's glass opacity rules before
+    # the reconfigure below applies everything in one go.
+    remove_kwin_glass
 
     # Leftover COPR package from an older version of this installer
     if [[ "$PKG_MANAGER" == "dnf" ]] && pkg_installed "kwin-effect-roundcorners"; then
@@ -192,7 +295,12 @@ remove_terminal_theme() {
     ls "$HOME/.local/share/tilix/schemes"/Darky*.json >/dev/null 2>&1 && found=1
     ls "$HOME/.config/xfce4/terminal/colorschemes"/Darky*.desktop >/dev/null 2>&1 && found=1
     [ -f "$HOME/.config/darky-backup/terminator-config.darky-orig" ] && found=1
+    [ "$(darky_extra_get TERMINATOR_CREATED 2>/dev/null)" = "yes" ] && [ -f "$HOME/.config/terminator/config" ] && found=1
     [ -n "$(darky_extra_get GNOME_TERMINAL_UUID 2>/dev/null)" ] && found=1
+    [ -n "$(darky_extra_get BLACKBOX_PREV_OPACITY 2>/dev/null)" ] && found=1
+    [ -n "$(darky_extra_get TILIX_PREV_TRANSPARENCY 2>/dev/null)" ] && found=1
+    [ -n "$(darky_extra_get XFCE_PREV_background_mode 2>/dev/null)" ] && found=1
+    [ -n "$(darky_extra_get XFCE_PREV_background_darkness 2>/dev/null)" ] && found=1
 
     if [ "$found" -eq 0 ]; then
         info "No Darky terminal theme found. Skipping."
@@ -242,8 +350,14 @@ remove_terminal_theme() {
     # WezTerm: drop the hook line, the hook file and the theme file
     if [ -f "$HOME/.config/wezterm/darky.lua" ] || [ -f "$HOME/.config/wezterm/darky-hook.lua" ]; then
         rm -f "$HOME/.config/wezterm/darky.lua" "$HOME/.config/wezterm/darky-hook.lua" 2>/dev/null || true
-        sed -i '/darky-hook\.lua/d' "$HOME/.config/wezterm/wezterm.lua" 2>/dev/null || true
-        sed -i "/require('darky')/d" "$HOME/.config/wezterm/wezterm.lua" 2>/dev/null || true
+        local wcfg="$HOME/.config/wezterm/wezterm.lua"
+        sed -i '/darky-hook\.lua/d' "$wcfg" 2>/dev/null || true
+        sed -i "/require('darky')/d" "$wcfg" 2>/dev/null || true
+        # The installer creates this stub when no wezterm.lua existed; once the
+        # darky require is gone it is dead weight, so remove it if it is empty.
+        if [ -f "$wcfg" ] && ! grep -qvE '^[[:space:]]*(--.*)?$|^local wezterm[[:space:]]*=[[:space:]]*require\(.wezterm.\)[[:space:]]*$' "$wcfg" 2>/dev/null; then
+            rm -f "$wcfg" 2>/dev/null || true
+        fi
         success "WezTerm: theme removed."
     fi
 
@@ -264,13 +378,27 @@ remove_terminal_theme() {
 
     # Xterm / urxvt / st (one shared Xresources block)
     if grep -qF "Darky theme" "$HOME/.Xresources" 2>/dev/null; then
-        awk '
-            $0 == "! Darky theme — generated by Darky installer" { drop = 1; next }
-            drop && /^(XTerm|URxvt|St)[*.]/ { next }
-            { drop = 0; print }
-        ' "$HOME/.Xresources" > "$HOME/.Xresources.darky-tmp" 2>/dev/null \
-            && mv "$HOME/.Xresources.darky-tmp" "$HOME/.Xresources" \
-            || rm -f "$HOME/.Xresources.darky-tmp" 2>/dev/null || true
+        if grep -qF "! Darky theme end" "$HOME/.Xresources" 2>/dev/null; then
+            awk '
+                $0 == "! Darky theme — generated by Darky installer" { drop = 1; next }
+                $0 == "! Darky theme end" { drop = 0; next }
+                !drop { print }
+            ' "$HOME/.Xresources" > "$HOME/.Xresources.darky-tmp" 2>/dev/null \
+                && mv "$HOME/.Xresources.darky-tmp" "$HOME/.Xresources" \
+                || rm -f "$HOME/.Xresources.darky-tmp" 2>/dev/null || true
+        else
+            # Legacy block (no end marker). Every old block ended with the
+            # URxvt font line, so stop dropping there and keep user lines.
+            awk '
+                $0 == "! Darky theme — generated by Darky installer" { drop = 1; next }
+                drop && /^URxvt[*]font:[[:space:]]*xft:JetBrains Mono/ { drop = 0; next }
+                drop && /^(XTerm|URxvt|St)[*.]/ { next }
+                drop { drop = 0 }
+                { print }
+            ' "$HOME/.Xresources" > "$HOME/.Xresources.darky-tmp" 2>/dev/null \
+                && mv "$HOME/.Xresources.darky-tmp" "$HOME/.Xresources" \
+                || rm -f "$HOME/.Xresources.darky-tmp" 2>/dev/null || true
+        fi
         command -v xrdb &>/dev/null && xrdb -merge "$HOME/.Xresources" 2>/dev/null || true
         success "Xterm/urxvt/st: theme removed from ~/.Xresources."
     fi
@@ -314,6 +442,7 @@ remove_terminal_theme() {
     if [ -n "$gnome_uuid" ] && command -v dconf &>/dev/null; then
         local glist gnew
         glist="$(dconf read "${gnome_base}/list" 2>/dev/null)"
+        gnew="$glist"
         if [[ "$glist" == *"$gnome_uuid"* ]]; then
             gnew="${glist//\'$gnome_uuid\'/}"
             gnew="$(printf '%s' "$gnew" | sed -e 's/\[[[:space:]]*,/[/' \
@@ -321,6 +450,19 @@ remove_terminal_theme() {
                                                  -e 's/,[[:space:]]*,/,/g' \
                                                  -e 's/\[[[:space:]]*\]/[]/')"
             dconf write "${gnome_base}/list" "$gnew" 2>/dev/null || true
+        fi
+        # If Darky's profile was the default, point at whatever remains (or
+        # drop the key) so the terminal does not open with a missing profile.
+        if [[ "$(dconf read "${gnome_base}/default" 2>/dev/null)" == *"$gnome_uuid"* ]]; then
+            local new_default
+            new_default="$(printf '%s' "$gnew" \
+                | grep -oE '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' \
+                | head -n1)"
+            if [ -n "$new_default" ]; then
+                dconf write "${gnome_base}/default" "'${new_default}'" 2>/dev/null || true
+            else
+                dconf reset "${gnome_base}/default" 2>/dev/null || true
+            fi
         fi
         dconf reset -r "${gnome_base}/:${gnome_uuid}/" 2>/dev/null || true
         success "GNOME Terminal: Darky profile removed."
@@ -334,7 +476,9 @@ remove_terminal_theme() {
 
     # Reset Konsole default profile — the saved pre-Darky profile is put back
     # later by restore_terminal_setup(), so here we only drop the Darky one.
-    if [ -f "$konsolerc" ]; then
+    # Never touch a different default the user chose after installing Darky.
+    if [ -f "$konsolerc" ] \
+       && grep -q '^DefaultProfile=Darky\.profile' "$konsolerc" 2>/dev/null; then
         if command -v kwriteconfig6 &>/dev/null; then
             kwriteconfig6 --file "$konsolerc" \
                 --group "Desktop Entry" \
@@ -344,7 +488,7 @@ remove_terminal_theme() {
                 --group "Desktop Entry" \
                 --key "DefaultProfile" --delete 2>/dev/null || true
         else
-            sed -i '/^DefaultProfile=Darky/d' "$konsolerc" 2>/dev/null || true
+            sed -i '/^DefaultProfile=Darky\.profile/d' "$konsolerc" 2>/dev/null || true
         fi
         success "Default terminal profile reset."
     fi
@@ -385,6 +529,7 @@ remove_starship() {
         [ -e "$bin" ] && present=1
     done
     grep -qs "starship init" "$HOME/.bashrc" "$HOME/.zshrc" "$fish_rc" 2>/dev/null && present=1
+    [ -f "$HOME/.config/starship.toml.darky-backup" ] && present=1
 
     if [ "$present" -eq 0 ]; then
         info "Starship is not installed. Skipping."
@@ -396,7 +541,12 @@ remove_starship() {
         return 0
     fi
 
-    if [[ "$PKG_MANAGER" == "nix" ]]; then
+    local preexisting=0
+    [ -f "$HOME/.config/darky-backup/starship-preexisting" ] && preexisting=1
+
+    if [ "$preexisting" -eq 1 ]; then
+        info "Starship was already installed before Darky — keeping the package/binary."
+    elif [[ "$PKG_MANAGER" == "nix" ]]; then
         info "NixOS: if you added pkgs.starship to configuration.nix, remove it there."
     elif pkg_installed "starship" 2>/dev/null; then
         remove_pkg "starship" \
@@ -406,45 +556,112 @@ remove_starship() {
 
     # Covers script-installed binaries (official installer / cargo / user-local)
     local bin
-    for bin in /usr/local/bin/starship "$HOME/.local/bin/starship" "$HOME/.cargo/bin/starship"; do
-        if [ -e "$bin" ]; then
-            # Try without sudo first: user-local installs (~/.local/bin) don't need it.
-            if rm -f "$bin" 2>/dev/null || sudo rm -f "$bin" 2>/dev/null; then
-                success "Removed binary: $bin"
-            else
-                warn "Could not remove $bin"
+    if [ "$preexisting" -eq 0 ]; then
+        for bin in /usr/local/bin/starship "$HOME/.local/bin/starship" "$HOME/.cargo/bin/starship"; do
+            if [ -e "$bin" ]; then
+                # Try without sudo first: user-local installs (~/.local/bin) don't need it.
+                if rm -f "$bin" 2>/dev/null || sudo rm -f "$bin" 2>/dev/null; then
+                    success "Removed binary: $bin"
+                else
+                    warn "Could not remove $bin"
+                fi
             fi
-        fi
-    done
+        done
+    fi
 
-    # bash, zsh and fish — the init line lives in a different file for fish
+    # bash, zsh and fish — the init line lives in a different file for fish.
+    # `# Darky`-tagged lines are definitely ours. Untagged ones are removed too
+    # unless Starship existed before Darky: then the user's own init line must
+    # survive, because uninstall keeps the binary in that case.
     local rc
     for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$fish_rc"; do
         if [ -f "$rc" ]; then
-            sed -i '/starship init/d' "$rc" 2>/dev/null || true
-            sed -i '\|export PATH="/usr/local/bin|d' "$rc" 2>/dev/null || true
-            sed -i '\|export PATH="$HOME/.local/bin|d' "$rc" 2>/dev/null || true
+            sed -i '/starship init.*# Darky/d' "$rc" 2>/dev/null || true
+            sed -i '/^export PATH=".*".*# Darky$/d' "$rc" 2>/dev/null || true
+            if [ "$preexisting" -eq 0 ]; then
+                sed -i '/starship init/d' "$rc" 2>/dev/null || true
+            fi
             success "Starship init removed from $(basename "$rc")."
         fi
     done
 
-    rm -f "$HOME/.config/starship.toml" 2>/dev/null || true
-    success "starship.toml removed."
+    # Give back the prompt config that existed before Darky, if there was one.
+    if [ -f "$HOME/.config/starship.toml.darky-backup" ]; then
+        mv "$HOME/.config/starship.toml.darky-backup" "$HOME/.config/starship.toml" 2>/dev/null \
+            && success "Previous starship.toml restored."
+    elif [ -f "$HOME/.config/starship.toml" ] \
+         && grep -q 'Darky Configuration' "$HOME/.config/starship.toml" 2>/dev/null; then
+        rm -f "$HOME/.config/starship.toml" 2>/dev/null || true
+        success "Darky starship.toml removed."
+    elif [ -f "$HOME/.config/starship.toml" ]; then
+        info "Keeping your own starship.toml (it was not written by Darky)."
+    fi
     return 0
 }
 
 # ─── Step 4: Darky fastfetch configs ──────────
+remove_darky_cli() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 4b: darky command ━━━${RESET}"
+
+    local lib="$HOME/.local/share/darky"
+    local bin="$HOME/.local/bin/darky"
+    local autostart="$HOME/.config/autostart/darky-lightdark.desktop"
+
+    # Stop the Plasma light/dark watcher and drop its autostart entry.
+    if [ -f "$autostart" ] && grep -qF 'darky-lightdark.sh' "$autostart" 2>/dev/null; then
+        rm -f "$autostart" 2>/dev/null || true
+    fi
+    pkill -f "darky-lightdark.sh" 2>/dev/null || true
+
+    local found=0
+    if [ -f "$bin" ] && grep -qF 'Darky installer' "$bin" 2>/dev/null; then found=1; fi
+    if [ -f "$lib/install.sh" ] && grep -qF 'Darky-Plasma Installer' "$lib/install.sh" 2>/dev/null; then found=1; fi
+    if [ -d "$lib/themes" ] || [ -d "$lib/zsh" ]; then found=1; fi
+
+    if [ "$found" -eq 0 ]; then
+        info "No Darky command found. Skipping."
+        return 0
+    fi
+
+    if ! ask "  Remove the darky command and its ~/.local/share/darky files?"; then
+        warn "Skipped darky command removal."
+        return 0
+    fi
+
+    if [ -f "$bin" ] && grep -qF 'Darky installer' "$bin" 2>/dev/null; then
+        rm -f "$bin" 2>/dev/null || true
+        success "Removed ~/.local/bin/darky."
+    fi
+    if [ -d "$lib" ] && { [ -d "$lib/themes" ] || [ -d "$lib/zsh" ] \
+       || { [ -f "$lib/install.sh" ] && grep -qF 'Darky-Plasma Installer' "$lib/install.sh" 2>/dev/null; }; }; then
+        rm -rf "$lib" 2>/dev/null || true
+        success "Removed ~/.local/share/darky (theme snapshot and zsh plugins)."
+    fi
+    return 0
+}
+
 remove_darky_configs() {
     echo ""
     echo -e "${BOLD}━━━ Step 4: Darky Config Files ━━━${RESET}"
 
+    local ffdir="$HOME/.config/fastfetch"
     local has_files=0
     local f
-    for f in "$HOME/.config/fastfetch/config.jsonc" \
-             "$HOME/.config/fastfetch/config-startup.jsonc" \
-             "$HOME/.config/fastfetch/bat.txt"; do
-        if [ -f "$f" ]; then has_files=1; break; fi
+
+    # Only claim files that are actually Darky's. A user config.jsonc that
+    # never referenced the Darky bat (because the copy step was declined)
+    # must survive the uninstall.
+    for f in config.jsonc config-startup.jsonc; do
+        [ -f "$ffdir/$f" ] || continue
+        grep -qF 'bat.txt' "$ffdir/$f" 2>/dev/null && has_files=1
     done
+    if [ -f "$ffdir/bat.txt" ]; then
+        if [ ! -f "$SCRIPT_DIR/bat.txt" ] \
+           || cmp -s "$ffdir/bat.txt" "$SCRIPT_DIR/bat.txt" 2>/dev/null; then
+            has_files=1
+        fi
+    fi
 
     if [[ "$has_files" == "0" ]]; then
         info "No Darky fastfetch config files found. Skipping."
@@ -456,17 +673,28 @@ remove_darky_configs() {
         return 0
     fi
 
-    rm -f "$HOME/.config/fastfetch/config.jsonc" \
-          "$HOME/.config/fastfetch/config-startup.jsonc" \
-          "$HOME/.config/fastfetch/bat.txt" 2>/dev/null || true
+    # Remove only the Darky-owned files (see ownership check above).
+    for f in config.jsonc config-startup.jsonc; do
+        if [ -f "$ffdir/$f" ] && grep -qF 'bat.txt' "$ffdir/$f" 2>/dev/null; then
+            rm -f "$ffdir/$f" 2>/dev/null || true
+        fi
+    done
+    if [ -f "$ffdir/bat.txt" ] \
+       && { [ ! -f "$SCRIPT_DIR/bat.txt" ] \
+            || cmp -s "$ffdir/bat.txt" "$SCRIPT_DIR/bat.txt" 2>/dev/null; }; then
+        rm -f "$ffdir/bat.txt" 2>/dev/null || true
+    fi
     success "Darky fastfetch configs removed."
 
-    # Restore the config.jsonc that belonged to another dotfile setup (e.g. ml4w)
-    if [ -f "$HOME/.config/fastfetch/config.jsonc.darky-backup" ]; then
-        mv "$HOME/.config/fastfetch/config.jsonc.darky-backup" \
-           "$HOME/.config/fastfetch/config.jsonc" 2>/dev/null \
-            && success "Previous config.jsonc restored (ml4w or other setup)."
-    fi
+    # Give back whatever belonged to another dotfile setup (e.g. ml4w). The
+    # installer snapshots each file it overwrites, so restore all three.
+    local base
+    for base in config.jsonc config-startup.jsonc bat.txt; do
+        if [ -f "$ffdir/${base}.darky-backup" ]; then
+            mv "$ffdir/${base}.darky-backup" "$ffdir/${base}" 2>/dev/null \
+                && success "Previous ${base} restored (ml4w or other setup)."
+        fi
+    done
 
     # Drop the fastfetch startup line from every shell we may have touched
     local rc
@@ -485,54 +713,55 @@ remove_shell() {
     echo -e "${BOLD}━━━ Step 5: Restore Original Shell ━━━${RESET}"
 
     local backup_file="$HOME/.config/darky-backup/old-shell"
+    local restore_login_shell=1
 
     if [ ! -f "$backup_file" ]; then
-        info "No shell backup found. Skipping."
-        return 0
-    fi
-
-    OLD_SHELL="$(cat "$backup_file" 2>/dev/null)"
-
-    if [ -z "$OLD_SHELL" ] || [ ! -x "$OLD_SHELL" ]; then
-        warn "Original shell (${OLD_SHELL:-unknown}) not found. Skipping."
-        return 0
-    fi
-
-    CURRENT_SHELL="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)"
-    if [ "$CURRENT_SHELL" = "$OLD_SHELL" ]; then
-        success "Shell is already set to original ($OLD_SHELL)."
-        rm -f "$backup_file" 2>/dev/null || true
-        return 0
-    fi
-
-    if ! ask "  Restore original shell ($OLD_SHELL)?"; then
-        warn "Skipped shell restore."
-        return 0
-    fi
-
-    # Never abort the uninstall just because chsh was refused.
-    # NixOS owns /etc/passwd, so point at configuration.nix instead.
-    if [[ "$PKG_MANAGER" == "nix" ]]; then
-        local old_name
-        old_name="$(basename "$OLD_SHELL")"
-        case "$old_name" in
-            zsh|fish|bash)
-                info "NixOS: set the login shell back in configuration.nix:"
-                info "  users.users.${USER}.shell = pkgs.${old_name};"
-                ;;
-            *)
-                info "NixOS: set your login shell back in configuration.nix."
-                info "Original shell was: $OLD_SHELL"
-                ;;
-        esac
-        info "Then run: sudo nixos-rebuild switch"
-        rm -f "$backup_file" 2>/dev/null || true
-    elif sudo chsh -s "$OLD_SHELL" "$USER" 2>/dev/null; then
-        success "Default shell restored to $OLD_SHELL. Takes effect on next login."
-        rm -f "$backup_file" 2>/dev/null || true
+        info "No shell backup found — leaving your login shell unchanged."
+        restore_login_shell=0
     else
-        warn "Could not restore the shell automatically."
-        warn "Run manually: chsh -s $OLD_SHELL"
+        OLD_SHELL="$(cat "$backup_file" 2>/dev/null)"
+
+        if [ -z "$OLD_SHELL" ] || [ ! -x "$OLD_SHELL" ]; then
+            warn "Original shell (${OLD_SHELL:-unknown}) not found. Leaving your login shell unchanged."
+            restore_login_shell=0
+        else
+            CURRENT_SHELL="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7)"
+            if [ "$CURRENT_SHELL" = "$OLD_SHELL" ]; then
+                success "Shell is already set to original ($OLD_SHELL)."
+                rm -f "$backup_file" 2>/dev/null || true
+                restore_login_shell=0
+            elif ! ask "  Restore original shell ($OLD_SHELL)?"; then
+                warn "Skipped shell restore."
+                restore_login_shell=0
+            fi
+        fi
+    fi
+
+    if [ "$restore_login_shell" -eq 1 ]; then
+        # Never abort the uninstall just because chsh was refused.
+        # NixOS owns /etc/passwd, so point at configuration.nix instead.
+        if [[ "$PKG_MANAGER" == "nix" ]]; then
+            local old_name
+            old_name="$(basename "$OLD_SHELL")"
+            case "$old_name" in
+                zsh|fish|bash)
+                    info "NixOS: set the login shell back in configuration.nix:"
+                    info "  users.users.${USER}.shell = pkgs.${old_name};"
+                    ;;
+                *)
+                    info "NixOS: set your login shell back in configuration.nix."
+                    info "Original shell was: $OLD_SHELL"
+                    ;;
+            esac
+            info "Then run: sudo nixos-rebuild switch"
+            rm -f "$backup_file" 2>/dev/null || true
+        elif sudo chsh -s "$OLD_SHELL" "$USER" 2>/dev/null; then
+            success "Default shell restored to $OLD_SHELL. Takes effect on next login."
+            rm -f "$backup_file" 2>/dev/null || true
+        else
+            warn "Could not restore the shell automatically."
+            warn "Run manually: chsh -s $OLD_SHELL"
+        fi
     fi
 
     # Undo the ml4w terminal launcher override
@@ -549,6 +778,29 @@ remove_shell() {
     rm -f "$HOME/.config/bashrc/99-darky-shell" 2>/dev/null || true
     success "Shell bridge removed."
     return 0
+}
+
+# Remove the shell init lines the installer itself added. Even an old backup
+# can contain them (snapshots taken after install), so run this after every
+# restore before declaring the rc clean.
+strip_darky_shell_lines() {
+    local rc="$1"
+    [ -f "$rc" ] || return 0
+    local preexisting=0
+    [ -f "$HOME/.config/darky-backup/starship-preexisting" ] && preexisting=1
+
+    sed -i '/starship init.*# Darky/d' "$rc" 2>/dev/null || true
+    sed -i '/^export PATH=".*".*# Darky$/d' "$rc" 2>/dev/null || true
+    sed -i '/darky\/zsh\/.*# Darky/d' "$rc" 2>/dev/null || true
+    sed -i '/fish_add_path.*# Darky/d' "$rc" 2>/dev/null || true
+    # Undo the command -v guard the installer added around an existing zoxide
+    # init line, restoring the user's original line verbatim.
+    sed -i -E 's/^([[:space:]]*)command -v zoxide >\/dev\/null 2>&1 && (.*)  # Darky guard$/\1\2/' "$rc" 2>/dev/null || true
+    # Legacy untagged init line: only ours when Starship was not there first.
+    if [ "$preexisting" -eq 0 ]; then
+        sed -i '/starship init/d' "$rc" 2>/dev/null || true
+    fi
+    sed -i '/config-startup\.jsonc/d' "$rc" 2>/dev/null || true
 }
 
 # ─── Undo shell config migration ──────────────
@@ -571,7 +823,11 @@ remove_migrated_config() {
                 sed -i '/Darky — ssh\/gpg agent/,/^fi$/d' "$rc" 2>/dev/null || true
                 success "Removed migrated block from $rc."
             fi
+            rm -f "${rc}.darky-backup" 2>/dev/null || true
         fi
+        # Tagged lines the installer added (fastfetch, starship, PATH, zsh
+        # plugins) belong to Darky even when no shell migration happened.
+        strip_darky_shell_lines "$rc"
     done
 
     if [ "$found" -eq 0 ]; then
@@ -616,10 +872,14 @@ restore_terminal_setup() {
         info "Saved colour theme: ${scheme:-unknown}"
         if ask "  Restore ONLY the old colours (keep the rest of the config)?"; then
             run_step "colour theme restore" darky_restore_theme_only
+            # Colour-only is a partial restore: keep the state directory so the
+            # user can still do the full config restore later.
+            KEEP_STATE=1
             # Colours are back; still reopen the emulator below.
             local term
             term="$(darky_state_get CURRENT_TERMINAL)"
-            if [ -n "$term" ] && command -v "$term" >/dev/null 2>&1; then
+            if [ -n "$term" ] && command -v "$term" >/dev/null 2>&1 \
+               && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
                 info "Reopening your previous terminal ($term)..."
                 nohup "$term" >/dev/null 2>&1 &
                 disown 2>/dev/null || true
@@ -716,6 +976,7 @@ main() {
     run_step "terminal theme"   remove_terminal_theme     # Step 2 — all terminals
     run_step "starship"         remove_starship           # Step 3
     run_step "darky configs"    remove_darky_configs      # Step 4
+    run_step "darky command"    remove_darky_cli          # Step 4b
     run_step "shell restore"    remove_shell              # Step 5
     run_step "hyprland config"  remove_hyprland_config    # Step 6 — Hyprland only
     run_step "terminal restore" restore_terminal_setup    # Step 7 — previous terminal

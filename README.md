@@ -1,9 +1,9 @@
 # Darky
 
-A clean, dark terminal environment for **KDE Plasma**, **Hyprland** and any other
+A clean terminal environment for **KDE Plasma**, **Hyprland** and any other
 desktop. One installer themes every terminal you have, installs a matching
-prompt and fetches a custom fastfetch layout — all in four palettes: **blue**,
-**orange**, **purple** and **green**.
+prompt and fetches a custom fastfetch layout — in eight palettes: **blue**,
+**orange**, **purple** and **green**, each with a dark and a light variant.
 
 **Shells:** Zsh · Bash · Fish  
 **Terminals:** Konsole, Kitty, Alacritty, WezTerm, Foot, Ghostty, BlackBox,
@@ -16,8 +16,24 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 - **One command, everything themed** — the 16 ANSI colours of every installed
   emulator, the Konsole profile, the Starship prompt and fastfetch all switch
   together.
+- **Matte glass everywhere** — every supported terminal gets an 80% translucent,
+  blurred look where the terminal or compositor supports it (Konsole, Kitty,
+  Alacritty, WezTerm, Ghostty, Foot, BlackBox, Tilix, Terminator, XFCE4-terminal,
+  URxvt, plus KWin/Hyprland opacity rules for Xterm, ST and GNOME Terminal).
 - **Four palettes, identical structure** — same contrast and semantics, only
-  the colours change. Switch any time by re-running the installer.
+  the colours change. Each palette has a light variant and the active theme is
+  tracked so light/dark switching keeps your accent colour.
+- **`darky` command** — switch themes any time without re-running the installer:
+  `darky theme purple`, `darky theme light`, `darky list`. The installer keeps
+  a copy in `~/.local/share/darky`, so the command works even if you delete the
+  checkout. On Plasma, `darky auto on` (also offered during install) follows
+  the desktop's light/dark mode automatically.
+- **Prompt icons** — installs JetBrainsMono Nerd Font on request and puts
+  language/git icons into the Starship prompt only when the glyphs are actually
+  available.
+- **zsh plugins** — optionally installs `zsh-autosuggestions` and
+  `zsh-syntax-highlighting` into `~/.local/share/darky/zsh` and sources them
+  from `~/.zshrc` (fish has both built in).
 - **Your setup is safe** — plain-text configs are never overwritten (the theme
   lives in its own `darky.*` file), every touched value is backed up, and
   `uninstall.sh` puts your previous terminal back exactly as it was.
@@ -32,50 +48,27 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 | **Darky Purple** | **Darky Green** |
 | ![Darky Purple](screenshots/fastfetch-purple.png) | ![Darky Green](screenshots/fastfetch-green.png) |
 
-## Structure
-
-```
-Darky/
-├── .gitattributes
-├── .gitignore
-├── bat.txt
-├── config.jsonc
-├── config-startup.jsonc
-├── Darky.profile
-├── darky-terminal-state.sh
-├── install.sh
-├── LICENSE
-├── README.md
-├── screenshots/
-│   ├── fastfetch-blue.png
-│   ├── fastfetch-green.png
-│   ├── fastfetch-orange.png
-│   └── fastfetch-purple.png
-├── starship.toml
-├── themes/
-│   ├── DarkyBlue.colorscheme
-│   ├── DarkyGreen.colorscheme
-│   ├── DarkyOrange.colorscheme
-│   └── DarkyPurple.colorscheme
-└── uninstall.sh
-```
 
 | File | What it is |
 |------|------------|
-| `install.sh` | The installer: detects your distro, desktop, shell and terminals, then installs the font, themes every terminal, and sets up fastfetch + Starship. |
+| `install.sh` | The installer: detects your distro, desktop, shell and terminals, then installs the font, themes every terminal, and sets up fastfetch + Starship + `darky`. |
 | `uninstall.sh` | Reverses everything `install.sh` did and restores your previous terminal. Also supports `--restore-only` and `--help`. |
 | `darky-terminal-state.sh` | Helper module sourced by both scripts. Saves your pre-Darky terminal setup (emulator, Konsole profile, ml4w launcher, colours, and the gsettings/dconf/xfconf values of BlackBox/Tilix/GNOME/XFCE) and restores it. |
 | `Darky.profile` | Konsole profile: JetBrains Mono 11, blur, margins, 50k scrollback. The installer points it at the chosen theme's colour scheme. |
-| `themes/` | One Konsole colour scheme per theme: `DarkyBlue`, `DarkyOrange`, `DarkyPurple`, `DarkyGreen` (80% opaque background). |
+| `themes/` | One Konsole colour scheme per theme: `DarkyBlue`, `DarkyOrange`, `DarkyPurple`, `DarkyGreen` and their `…Light` variants (80% opaque background). |
 | `config.jsonc` | Fastfetch config used when you run `fastfetch` manually — logo is the Darky bat (`~/.config/fastfetch/bat.txt`). Shipped as a neutral colour template; the installer rebuilds its key colours into a pale→vivid ramp for the chosen theme. |
 | `config-startup.jsonc` | Fastfetch config used for the startup line — also shows the Darky bat logo from `bat.txt`. |
 | `bat.txt` | The Darky bat logo (referenced by both fastfetch configs). |
-| `starship.toml` | Starship prompt configuration, with all four palettes included. |
+| `starship.toml` | Starship prompt configuration, with all eight palettes included. With a Nerd Font the language/git symbols are replaced with icons (only glyphs the font really has). |
 | `screenshots/` | Preview images used in this README (one fastfetch shot per theme). |
 
 > The scripts keep their runtime files outside the repo: backups go to
-> `~/.config/darky-backup/` (terminal state, old configs) and themes to each
-> terminal's own `darky.*` file.
+> `~/.config/darky-backup/` (terminal state, old configs, active theme in
+> `current-theme`), themes to each terminal's own `darky.*` file, the `darky`
+> command + its copy of the installer/themes to `~/.local/share/darky` and
+> `~/.local/bin/darky`, and optional zsh plugins to `~/.local/share/darky/zsh`.
+> On Plasma the light/dark watcher (`darky-lightdark.sh`) is started from
+> `~/.config/autostart/darky-lightdark.desktop`.
 
 ## Installation
 
@@ -87,6 +80,9 @@ Scripted install, no questions:
 
 ```bash
 ./install.sh --theme purple              # or --theme=orange, DARKY_THEME=green
+./install.sh --theme blue-light          # light variant (also: orange-light, purple-light, green-light)
+./install.sh --theme light               # light variant of the current/highest theme
+./install.sh --theme auto                # follow Plasma's current light/dark mode
 ```
 
 | | |
@@ -95,20 +91,22 @@ Scripted install, no questions:
 | **Desktops** | KDE Plasma, Hyprland, and anything else — terminal theming is desktop-independent |
 | **Terminals** | Konsole, Kitty, Alacritty, WezTerm, Foot, Ghostty, BlackBox, Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st — every installed one gets themed |
 | **Shells** | Zsh, Bash, Fish |
-| **Themes** | Blue (default), Orange, Purple, Green — asked during install |
+| **Themes** | Blue (default), Orange, Purple, Green, each with a light variant — asked during install |
 
 ### Themes
 
 Four palettes with the same structure — same contrast, same semantics
 (red = errors, green = success, colour 4 = directories/accents) — only the
-colours differ:
+colours differ. Every palette also has a `-light` variant (bright background,
+same accent and semantics) for daytime use:
 
 | Theme | Accent | Look |
 |-------|--------|------|
-| `blue` (default) | `#61afef` / Konsole `#94b9f8` | the original pastel blue |
-| `orange` | `#e95420` / `#eb6637` | Papirus deep orange, warm dark background |
+| `blue` (default) | `#94b9f8` | the original pastel blue |
+| `orange` | `#f08c5f` (folder accent `#e95420`) | Papirus deep orange, warm dark background |
 | `purple` | `#bd93f9` | Dracula palette (`#282a36` background) |
-| `green` | `#8fd694` / `#9dd6a4` | pastel green, same layout as blue |
+| `green` | `#9dd6a4` | pastel green, same layout as blue |
+| `*-light` | same accent | light background (`#F4F7FC` / `#FDF6F0` / `#F8F7FC` / `#F4FBF5`) |
 
 The installer asks before touching anything:
 
@@ -123,16 +121,115 @@ The installer asks before touching anything:
 Pick a theme [1-4 / name, Enter = blue]:
 ```
 
+Light variants are selected with `--theme <colour>-light`, or later with
+`darky theme light`:
+
+```
+  Light variants: --theme blue-light (or run 'darky theme light' later).
+```
+
 One choice applies everywhere at once: the 16 ANSI colours of every installed
 terminal (including BlackBox, Tilix, GNOME Terminal, XFCE4-terminal and
-Terminator), the Konsole scheme + profile, the Starship prompt palette (all four
+Terminator), the Konsole scheme + profile, the Starship prompt palette (all eight
 palettes live in `starship.toml`), and the fastfetch colours — the module keys
 form a pale→vivid ramp that ends at the theme's accent on **Disk**.
 
-To switch later, re-run the installer with another colour — it rewrites its own
-`darky.*` files, the Konsole profile and the fastfetch colour tokens, and never
-touches your other settings. A non-interactive run (no TTY) installs blue unless
-`--theme` is given.
+To switch later, re-run the installer with another colour **or use the `darky`
+command** — it rewrites its own `darky.*` files, the Konsole profile and the
+fastfetch/Starship colours, and never touches your other settings. A
+non-interactive run (no TTY) installs blue unless `--theme` is given.
+
+### Matte glass look (transparent + blur)
+
+Darky gives every supported terminal the same frosted-glass look as the Konsole
+profile: an **80% opaque** background with blur behind it. On KDE Plasma and
+Hyprland the compositor's blur effect is enabled too; `darky theme` re-applies
+the look along with the colours.
+
+| Terminal | How the glass look is applied |
+|----------|-------------------------------|
+| Konsole | `Opacity=0.80` + `[Blur] Enabled=true Strength=8` in the colour scheme, plus `BlurBackground=true` in the Darky profile |
+| Kitty | `background_opacity 0.8` and `background_blur 8` |
+| Alacritty | `[window] opacity = 0.80` and `blur = true` (blur needs 0.13+) |
+| WezTerm | `window_background_opacity = 0.80` in `darky.lua`; the hook forwards it to the config |
+| Ghostty | `background-opacity = 0.80` and `background-blur = true` (blur needs 1.1+) |
+| Foot | `alpha=0.80` and `blur=yes` inside the colours section (blur needs 1.18+ and a compositor with `ext-background-effect-v1`) |
+| BlackBox | `com.raggesilver.BlackBox opacity = 80` |
+| Tilix | `background-transparency-percent = 20` on the Darky profile |
+| XFCE4-terminal | Transparent background mode with `background-darkness = 0.80` |
+| Terminator | `background_type = transparent`, `background_darkness = 0.8`, `background_blur = True` |
+| URxvt | 80% alpha colour prefix in `~/.Xresources` plus `URxvt*depth: 32` |
+| GNOME Terminal | Best-effort legacy transparency keys on the Darky profile; current upstream GNOME Terminal has no transparency option and uses the compositor rule below |
+| Xterm / ST | No native alpha option; they become translucent through the compositor rule below |
+
+On **KDE Plasma**, the installer enables KWin's Blur effect if it was off
+(remembering the previous value) and adds fixed-id KWin window rules (80% active,
+85% inactive) for terminals without native transparency (`gnome-terminal`,
+`xterm`, `urxvt`, `st`). Rules are updated on every run and removed by
+`uninstall.sh`, which also restores the previous blur-plugin state.
+
+On **Hyprland**, `~/.config/hypr/darky.conf` gets a `decoration { blur { ... } }`
+block and an opacity rule for the same terminals (using `windowrule` on 0.53+
+and `windowrulev2` on older builds). Native-transparent terminals are not given
+an extra rule so their opacity is not doubled.
+
+Notes:
+- Blur needs a compositor that actually draws it (KDE KWin, Hyprland, or a
+  compatible Wayland compositor). Without one you still get transparency.
+- On X11, URxvt also needs an ARGB-capable X server/compositor (`URxvt*depth: 32`)
+  and Xterm/ST need a compositing window manager for window opacity.
+- Open a new terminal window after installing for the change to take effect.
+
+### The `darky` command
+
+The installer saves a copy of itself, the uninstaller and the theme files in
+`~/.local/share/darky` and puts a small `darky` wrapper in `~/.local/bin`
+(which is also added to your PATH if needed). It only re-applies the theme
+(`install.sh --retheme`), so it is fast and asks no questions:
+
+```bash
+darky list              # every theme, active one marked with *
+darky theme purple      # switch to any of the eight: blue, orange, purple, green,
+darky theme blue-light  #   blue-light, orange-light, purple-light, green-light
+darky theme light       # switch the current colour to its light variant
+darky theme dark        # switch the current colour back to its dark variant
+darky theme auto        # match Plasma's light/dark mode right now
+darky auto on|off       # follow Plasma's light/dark mode automatically (on/off/status)
+darky update            # re-apply the active theme
+darky help              # usage
+```
+
+The active theme is remembered in `~/.config/darky-backup/current-theme`, so
+`light`/`dark`/`auto` always keep your chosen colour (`purple` → `purple-light`).
+On KDE Plasma, `darky auto on` starts a lightweight watcher
+(`darky-lightdark.sh`) from `~/.config/autostart` that checks the Plasma colour
+scheme every 10 seconds (using its background luminance) and switches Darky
+accordingly; the installer offers to enable it during setup.
+
+### Prompt icons (Nerd Font)
+
+During install, after JetBrains Mono, Darky asks whether to also install
+**JetBrainsMono Nerd Font** user-locally into
+`~/.local/share/fonts/JetBrainsMonoNerdFont`. If a Nerd Font is already
+available (or you accept the download), all terminals are pointed at it and the
+Starship prompt replaces the `py` / `rs` / `go` / `js` / git-branch text labels
+with Nerd Font icons. Each glyph is checked against the installed font
+(`fc-list :charset=<codepoint>`), so missing glyphs fall back to text instead of
+rendering as boxes.
+
+### zsh plugins
+
+If zsh is installed (and is your shell or you already have a `~/.zshrc`), the
+installer offers to install two plugins into `~/.local/share/darky/zsh`:
+
+- `zsh-autosuggestions` (inline suggestions from history), and
+- `zsh-syntax-highlighting` (colours commands while typing — sourced last).
+
+It clones them with `git` and adds two guarded `source ...  # Darky` lines to
+`~/.zshrc`; both lines are removed again by `uninstall.sh`. Fish has similar
+features built in.
+
+### Manual installation
 
 ### Manual installation
 
@@ -235,21 +332,28 @@ restart the emulator, after installation.
 # Konsole (manual, blue theme — swap the file name for another colour)
 cp themes/DarkyBlue.colorscheme ~/.local/share/konsole
 cp Darky.profile ~/.local/share/konsole
+# For another colour, also update the profile's scheme line, e.g.:
+#   sed -i 's/^ColorScheme=.*/ColorScheme=DarkyOrange/' ~/.local/share/konsole/Darky.profile
 # Settings → Manage Profiles → Import, then set Darky as default
 ```
 
 The palette used by the default `blue` theme (every terminal gets these values):
 
 ```
-background #1e2229   foreground #c8d0e0   cursor #5f87af
-normal   #1e2229 #e06c75 #98c379 #e5c07b #61afef #c678dd #56b6c2 #c8d0e0
-bright   #3b4048 #e06c75 #98c379 #e5c07b #61afef #c678dd #56b6c2 #ffffff
+background #151C24   foreground #F3F7FD   cursor #94B9F8
+normal   #151C24 #F08282 #8CD2A0 #E6C88C #94B9F8 #AAA0E4 #76CADE #D8E3F3
+bright   #263241 #FFA0A0 #AAE6B9 #F5DCA5 #B4D0FF #C6BEF8 #96E1F5 #F3F7FD
 ```
 
+The installer copies the `<Theme>.colorscheme` file for **every** theme into
+`~/.local/share/konsole/`, so switching later never needs a file copy.
+
 The other themes keep the same layout and swap the accent (colour 4), cursor and
-background: `orange` uses `#e95420` on `#241b17`, `purple` is the Dracula palette
-on `#282a36`, `green` uses `#8fd694` on the same background as blue. The exact
-values live in `install.sh` (`set_theme_palette`) and `themes/*.colorscheme`.
+background: `orange` uses `#f08c5f` on `#1c1511` (folder-icon accent
+`#e95420`), `purple` is the Dracula palette on `#282a36`, `green` uses
+`#9dd6a4` on the same background as blue; the four `…Light` schemes invert the
+background and keep the accents. The exact values live in `install.sh`
+(`set_theme_palette`) and `themes/*.colorscheme`.
 
 #### 3. Fastfetch
 
@@ -282,11 +386,13 @@ cp bat.txt ~/.config/fastfetch
 > `config-startup.jsonc` points at the same file. The distro logo is never used
 > automatically.
 >
-> The colours follow the theme you pick — for **all four themes**, including
+> The colours follow the theme you pick — for **all eight themes**, including
 > blue. There is one accent colour per theme (`DARKY_ACCENT` in
 > `set_theme_palette`) and the installer derives a 15-step ramp from it:
 >
-> - **Host** (top) is the palest tint — the accent mixed 68% toward white.
+> - **Host** (top) is the palest tint — for dark themes the accent mixed 68%
+>   toward white, for light themes toward black (45% / 25% for the two lighter
+>   steps) so it stays readable on a bright background.
 > - Each following module gets a slightly stronger shade; the order is exactly
 >   the order the modules appear (Host → OS → Kernel → … → Swap → **Disk**).
 > - **Disk** (bottom) is the pure accent itself, the most vivid key.
@@ -312,8 +418,11 @@ sudo pacman -S starship
 
 # Copy config
 cp starship.toml ~/.config/starship.toml
-# All four palettes ship in the file; pick the active one (blue is default):
+# All eight palettes ship in the file; pick the active one (blue is default):
 # sed -i 's/^palette = .*/palette = "darky-purple"/' ~/.config/starship.toml
+# Light variants are named darky-blue-light, darky-orange-light, ...
+# The installer also swaps the text symbols for Nerd Font icons when the font
+# is installed (run it again or edit the `symbol` lines by hand).
 
 # For Zsh
 echo 'eval "$(starship init zsh)"' >> ~/.zshrc
@@ -339,9 +448,11 @@ parts instead of failing on them:
 
 - **Terminal theme**: applied to every installed emulator, independent of the
   desktop (Konsole's default-profile step runs wherever Konsole is installed).
-- **Rounded corners**: Hyprland has them built in. The installer writes
-  `~/.config/hypr/darky.conf` with `decoration { rounding = 10 }` and sources it
-  from `hyprland.conf`. No extra KWin effect or repository is involved.
+- **Rounded corners + glass**: Hyprland has them built in. The installer writes
+  `~/.config/hypr/darky.conf` with `decoration { rounding = 10; blur { enabled =
+  true; size = 8; passes = 2 } }`, an opacity rule for terminals without native
+  transparency, and sources it from `hyprland.conf`. No extra KWin effect or
+  repository is involved.
 - **Font**: JetBrains Mono is installed system-wide via `fc-list`, and each
   terminal's own config gets `font_family JetBrains Mono` / `normal = { family = ... }`.
 - **Fish**: if you pick Fish, `starship init fish` and the fastfetch startup line
@@ -353,7 +464,13 @@ parts instead of failing on them:
 $terminal = kitty
 decoration {
     rounding = 10
+    blur {
+        enabled = true
+        size = 8
+        passes = 2
+    }
 }
+windowrule = opacity 0.80 0.85, class:^(xterm|XTerm|urxvt|URxvt|st|st-256color|gnome-terminal-server|org\.gnome\.Terminal)$
 ```
 
 ### ml4w dotfiles (Hyprland) notes
@@ -399,6 +516,12 @@ whether to carry your personal settings over:
 - **ssh / gpg agent**: a shell switch normally kills `SSH_AUTH_SOCK`, which is why
   GPG/YubiKey fingerprints seem to "disappear". Darky adds a small block that
   re-attaches gpg-agent (or starts ssh-agent) on every new shell.
+- **Stale optional hooks stay quiet**: if the active Zsh/Bash rc contains an
+  unguarded `eval "$(zoxide init zsh)"` (or `bash`/`source <(...)` variant),
+  Darky wraps it in `command -v zoxide >/dev/null 2>&1 && ...`. If zoxide is
+  still installed nothing changes; if it was removed, the line is skipped
+  instead of triggering Fedora's PackageKit "install zoxide?" prompt in every
+  new terminal. `uninstall.sh` restores the original line.
 - **Nothing is overwritten silently**: the target rc is backed up to
   `<rc>.darky-backup`, and `uninstall.sh` restores it.
 
@@ -413,9 +536,11 @@ about to change):
 - the Konsole default profile that was active,
 - the ml4w `terminal.sh` launcher, if you have one,
 - and, for settings-daemon terminals, the pre-Darky values in
-  `~/.config/darky-backup/terminal-extras`: BlackBox `theme-dark`/`theme-light`,
-  the Tilix profile colours, the GNOME Terminal default profile, the
-  XFCE4-terminal `xfconf` colours and a copy of Terminator's config.
+  `~/.config/darky-backup/terminal-extras`: BlackBox
+  `theme-dark`/`theme-light`/`opacity`, the Tilix profile colours and
+  transparency, the GNOME Terminal default profile, the XFCE4-terminal
+  `xfconf` colours plus background mode/darkness, a copy of Terminator's config
+  (or a note that Darky created it), and KWin's previous blur-plugin state.
 
 `uninstall.sh` puts all of it back — config files, Konsole default profile, the
 ml4w launcher and the gsettings/dconf/xfconf values — and reopens the emulator
@@ -436,6 +561,14 @@ back while the rest of the config stays as it is.
 
 `--restore-only` is handy if you want your old terminal back but keep Darky's
 fastfetch/starship setup. It never deletes anything.
+
+Uninstalling also stops the Plasma light/dark watcher, removes
+`~/.config/autostart/darky-lightdark.desktop`, `~/.local/bin/darky`,
+`~/.local/share/darky` (including the downloaded zsh plugins) and the `# Darky`
+lines from your shell rc files — including the fastfetch/starship/PATH lines
+even when no shell migration happened. System packages and the user-local Nerd
+Font in `~/.local/share/fonts/JetBrainsMonoNerdFont` are kept, so you can delete
+that folder yourself if you don't want the font anymore.
 
 ### Arch notes
 
