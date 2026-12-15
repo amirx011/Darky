@@ -17,7 +17,6 @@ jobs:
       - name: Bash syntax check
         run: |
           bash -n \
-            legacy/install.sh legacy/uninstall.sh legacy/darky-state.sh \
             scripts/install.sh scripts/uninstall.sh scripts/bump-version.sh \
             packaging/build-packages.sh packaging/portable/install.sh \
             packaging/debian/postinst packaging/debian/postrm \
@@ -28,7 +27,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck -S warning -x -f gcc \
-            legacy/install.sh legacy/uninstall.sh legacy/darky-state.sh \
             scripts/install.sh scripts/uninstall.sh scripts/bump-version.sh \
             packaging/build-packages.sh packaging/portable/install.sh
           shellcheck -S error -x -f gcc \
@@ -41,10 +39,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install shells used by tests
         run: |
           sudo apt-get update
           sudo apt-get install -y fish zsh desktop-file-utils
+      - name: Build legacy Rust binary
+        run: cargo build --release --manifest-path crates/darky-legacy/Cargo.toml
       - name: Run tests
         run: bash tests/run.sh
 
@@ -134,12 +135,19 @@ jobs:
             expect_pm: xbps
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build static legacy binary
+        run: cargo build --release --manifest-path crates/darky-legacy/Cargo.toml --target x86_64-unknown-linux-musl
       - name: Run tests inside ${{ matrix.name }}
         env:
           EXPECT_PM: ${{ matrix.expect_pm }}
         run: |
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -v "$GITHUB_WORKSPACE/crates/darky-legacy/target/x86_64-unknown-linux-musl/release/darky-legacy:/usr/local/bin/darky-legacy:ro" \
+            -e DARKY_LEGACY_BIN=/usr/local/bin/darky-legacy \
             -e DARKY_EXPECT_PM="$EXPECT_PM" \
             ${{ matrix.image }} \
-            sh -c '${{ matrix.prep }} && bash -n legacy/install.sh legacy/uninstall.sh legacy/darky-state.sh && bash tests/test-distros.sh'
+            sh -c '${{ matrix.prep }} && bash tests/test-distros.sh'

@@ -1,0 +1,15 @@
+pub mod app;
+pub mod assets;
+pub mod distro;
+pub mod extras;
+pub mod font;
+pub mod hypr;
+pub mod install;
+pub mod kwin;
+pub mod palette;
+pub mod shell;
+pub mod state;
+pub mod theme;
+pub mod test_support;
+pub mod uninstall;
+pub mod writers;

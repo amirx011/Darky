@@ -117,11 +117,8 @@ for desktop in $DESKTOPS; do
             echo "# main" > "$HOME/.config/hypr/hyprland.conf"
         fi
 
-        load_install
-        SCRIPT_DIR="$LEGACY"
-        set_theme_palette blue
         denv="$(desktop_env "$desktop")"
-        out="$(XDG_CURRENT_DESKTOP="$denv" retheme_main 2>&1)"; rc=$?
+        out="$(XDG_CURRENT_DESKTOP="$denv" "$BIN" --retheme --theme blue 2>&1)"; rc=$?
         ck "$label retheme succeeds" '[[ $rc -eq 0 && "$out" == *"Theme switched to Darky Blue."* ]]'
         ck "$label terminal themed" 'check_term_theme "'"$term"'"'
         if [ "$desktop" = "kde" ]; then

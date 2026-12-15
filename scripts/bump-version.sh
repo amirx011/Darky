@@ -43,9 +43,11 @@ update_json("src-tauri/tauri.conf.json", ["version"])
 
 sub("src-tauri/Cargo.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
 sub("crates/darky-core/Cargo.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
+sub("crates/darky-legacy/Cargo.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
 sub("src-tauri/Cargo.lock", r'(name = "darky"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
 sub("src-tauri/Cargo.lock", r'(name = "darky-core"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
 sub("crates/darky-core/Cargo.lock", r'(name = "darky-core"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
+sub("crates/darky-legacy/Cargo.lock", r'(name = "darky-legacy"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
 
 sub("packaging/arch/PKGBUILD", r'^pkgver=.*$', f'pkgver={new}', count=1)
 sub("packaging/arch/PKGBUILD", r'/refs/tags/v[^/]+\.tar\.gz', f'/refs/tags/v{new}.tar.gz')

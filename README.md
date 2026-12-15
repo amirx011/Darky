@@ -161,25 +161,33 @@ bash scripts/uninstall.sh            # same, standalone
 
 ### Legacy Darky theme installer
 
-The original Darky shell/theme installer is preserved in `legacy/` for users
-who want the full theme stack (Starship, Fastfetch, kitty/Alacritty/WezTerm/
+The original Darky shell/theme installer has been rewritten in Rust in
+`crates/darky-legacy`, while its themes and templates remain under `legacy/`.
+It provides the full theme stack (Starship, Fastfetch, kitty/Alacritty/WezTerm/
 Ghostty/Foot presets, KDE/Hyprland glass and zsh plugins) in addition to the
-Darky app. It writes the same `~/.config/darky/config.json` that Darky reads:
+Darky app, and writes the same `~/.config/darky/config.json` that Darky reads:
 
 ```bash
-bash legacy/install.sh --theme purple --preset glass
-bash legacy/install.sh --retheme       # re-apply theme only
-bash legacy/uninstall.sh               # restore previous terminal configuration
+# build + run directly
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --theme purple --preset glass
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --retheme --theme purple
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- uninstall
+
+# or install the binary on PATH
+cargo install --path crates/darky-legacy
+darky-legacy install --theme purple --preset glass
+darky-legacy uninstall                      # restore previous terminal configuration
 ```
 
 The legacy theme switcher is installed as `darky-theme` (`darky-theme list`,
 `darky-theme theme purple`, `darky-theme theme light`, `darky-theme auto on`),
-so the `darky` command always belongs to the terminal app. Re-running the
-legacy installer migrates away an old theme wrapper at `~/.local/bin/darky`
-without touching the app binary.
+as a copy of the Rust binary, so the `darky` command always belongs to the
+terminal app. Re-running the legacy installer migrates away an old theme
+wrapper at `~/.local/bin/darky` without touching the app binary. The
+light/dark watcher is also part of the same Rust binary (`darky-theme watch`).
 
 The theme installer is intentionally separate from the app: Darky works on its
-own, and the legacy installer no longer lives at the repository root.
+own, and the legacy shell scripts no longer exist.
 
 ## Using Darky
 
@@ -423,8 +431,9 @@ gh release create "v0.2.0" packaging/out/*.deb packaging/out/*.rpm \
 │   ├── uninstall.sh            # remove per-user install
 │   └── bump-version.sh         # sync version metadata
 ├── packaging/                  # deb / rpm / arch / appimage / tarball
-├── legacy/                     # preserved Darky shell theme ecosystem
-├── tests/                      # headless shell + packaging metadata tests
+├── crates/darky-legacy/        # Rust rewrite of the legacy shell-theme stack
+├── legacy/                     # legacy theme assets, templates and colour schemes
+├── tests/                      # headless Rust + shell packaging tests
 ├── docs/screenshots/           # README images
 ├── .github/workflows/          # tests.yml + release.yml
 ├── package.json / vite.config.ts / tsconfig.json
@@ -458,13 +467,17 @@ control surfaces for both dark and light themes. `applyLanguage()` sets
 `spawn_pty`, `write_pty`, `resize_pty`, `close_pty`, `pty_cwd`,
 `load_config` and `save_config`.
 
-### Legacy theme stack (`legacy/`)
+### Legacy theme stack (`crates/darky-legacy/`)
 
-The original theme installer (`install.sh`), uninstaller (`uninstall.sh`),
-state helpers (`darky-state.sh`), colour scheme files for the eight Darky
-themes, Starship, Fastfetch, Hyprland and terminal presets remain available
-under `legacy/`. They are shell-only, tested headlessly by `tests/`, and share
-the `~/.config/darky/config.json` contract with the Darky app. The app's
+The original theme installer, uninstaller, state/backup helpers,
+`darky-theme` CLI and light/dark watcher are now one Rust binary
+(`darky-legacy`) with modules for package-manager detection, terminal writers,
+KWin/Hyprland glass, shell migration, Fastfetch/Starship and state restore.
+The colour scheme files for the eight Darky themes, Starship, Fastfetch,
+bat and terminal templates remain under `legacy/` and are embedded into the
+binary. The legacy stack is tested headlessly with throwaway `$HOME`
+directories and fake desktop/terminal/package-manager binaries, and shares the
+`~/.config/darky/config.json` contract with the Darky app. The app's
 uninstaller and legacy cleanup both remove `darky` app files and restore the
 one-time config backup.
 
@@ -482,12 +495,14 @@ npm run tauri -- dev
 # Rust core tests (PTY streaming, cwd tracking, config save/validation)
 cargo test --manifest-path crates/darky-core/Cargo.toml
 
-# All headless shell, installer and packaging metadata tests (fake $HOME)
+# Rust legacy theme stack tests (installer, uninstaller, writers, matrix)
+cargo test --manifest-path crates/darky-legacy/Cargo.toml
+
+# All headless Rust, installer and packaging metadata tests (fake $HOME)
 bash tests/run.sh
 
 # ShellCheck (matches CI)
 shellcheck -S warning -x -f gcc \
-  legacy/install.sh legacy/uninstall.sh legacy/darky-state.sh \
   scripts/install.sh scripts/uninstall.sh scripts/bump-version.sh \
   packaging/build-packages.sh packaging/portable/install.sh
 shellcheck -S error -x -f gcc \
@@ -510,7 +525,8 @@ Tests never touch your real shell configuration: they run against throwaway
 - **A package will not start on an old distro** — the prebuilt artifacts use
   Ubuntu 24.04's glibc baseline; build from source or run the PKGBUILD/spec
   against your distro's toolchain.
-- **I want the old shell theme setup** — run `bash legacy/install.sh`; the
+- **I want the old shell theme setup** — build `crates/darky-legacy` and run
+  `cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install`; the
   Darky app reads the theme and surface preset it writes.
 
 ## License

@@ -22,9 +22,11 @@ checks = {
   "tauri.conf.json": j("src-tauri/tauri.conf.json", "version"),
   "src-tauri/Cargo.toml": re.search(r"(?m)^version = \"([^\"]+)\"", (root / "src-tauri/Cargo.toml").read_text()).group(1),
   "crates Cargo.toml": re.search(r"(?m)^version = \"([^\"]+)\"", (root / "crates/darky-core/Cargo.toml").read_text()).group(1),
+  "legacy Cargo.toml": re.search(r"(?m)^version = \"([^\"]+)\"", (root / "crates/darky-legacy/Cargo.toml").read_text()).group(1),
   "src-tauri lock darky": cargo("src-tauri/Cargo.lock", "darky"),
   "src-tauri lock darky-core": cargo("src-tauri/Cargo.lock", "darky-core"),
   "core lock darky-core": cargo("crates/darky-core/Cargo.lock", "darky-core"),
+  "legacy lock darky-legacy": cargo("crates/darky-legacy/Cargo.lock", "darky-legacy"),
   "PKGBUILD": re.search(r"(?m)^pkgver=(\S+)$", (root / "packaging/arch/PKGBUILD").read_text()).group(1),
   ".SRCINFO": re.search(r"(?m)^\tpkgver = (\S+)$", (root / "packaging/arch/.SRCINFO").read_text()).group(1),
   "metainfo release": re.search(r"<release version=\"([^\"]+)\"", (root / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()).group(1),
@@ -74,8 +76,9 @@ assert "splashSeen: true" in reset
 PY'
 ck "tabs follow cwd via Rust command" 'grep -q "pty_cwd" "$ROOT/src/main.ts" "$ROOT/src-tauri/src/lib.rs" && grep -q "read_link" "$ROOT/crates/darky-core/src/pty.rs" && grep -q "setDirectory" "$ROOT/src/main.ts" && ! grep -q "onTitleChange" "$ROOT/src/main.ts"'
 ck "select controls force custom dark-safe appearance" 'grep -q "appearance: none" "$ROOT/src/styles.css" && grep -q "select option" "$ROOT/src/styles.css" && grep -q "colorScheme" "$ROOT/src/main.ts" && grep -q "fg-muted" "$ROOT/src/main.ts"'
-ck "config lives under ~/.config/darky with legacy fallback" 'grep -q "join(\"darky\")" "$ROOT/crates/darky-core/src/config.rs" && grep -q "legacy_config_path" "$ROOT/crates/darky-core/src/config.rs" && grep -q "darky/config.json" "$ROOT/legacy/install.sh"'
-ck "legacy installer points at the new layout" '! grep -q "terminal/install.sh" "$ROOT/legacy/install.sh" && grep -q "scripts/install.sh" "$ROOT/legacy/install.sh"'
+ck "config lives under ~/.config/darky with legacy fallback" 'grep -q "join(\"darky\")" "$ROOT/crates/darky-core/src/config.rs" && grep -q "legacy_config_path" "$ROOT/crates/darky-core/src/config.rs" && grep -q "darky/config.json" "$ROOT/crates/darky-legacy/src/app.rs"'
+ck "legacy ecosystem is rewritten in Rust" '[ ! -e "$ROOT/legacy/install.sh" ] && [ ! -e "$ROOT/legacy/uninstall.sh" ] && [ ! -e "$ROOT/legacy/darky-state.sh" ] && [ -f "$ROOT/crates/darky-legacy/Cargo.toml" ] && grep -q "scripts/install.sh" "$ROOT/crates/darky-legacy/src/install.rs"'
+ck "legacy Cargo manifest has no Python/shell wrapper scripts" '! grep -q "\.sh" "$ROOT/crates/darky-legacy/Cargo.toml" && grep -q "darky-theme" "$ROOT/crates/darky-legacy/src/main.rs"'
 
 # ── icons and desktop assets ──────────────────
 ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "linearGradient" "$ROOT/assets/icon.svg" && [ -s "$ROOT/assets/mark.svg" ] && [ -s "$ROOT/public/logo.svg" ]'
@@ -112,9 +115,10 @@ ck "workflow files mention packaging and releases" 'grep -q "packaging/build-pac
 BV="$TEST_TMP/bump-root"
 mkdir -p "$BV/scripts" "$BV/src-tauri" "$BV/crates/darky-core" "$BV/packaging/arch" "$BV/packaging/common"
 cp "$ROOT/scripts/bump-version.sh" "$BV/scripts/"
+mkdir -p "$BV/crates/darky-legacy"
 for f in package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
-    crates/darky-core/Cargo.toml crates/darky-core/Cargo.lock packaging/arch/PKGBUILD \
-    packaging/arch/.SRCINFO packaging/common/dev.darky.Darky.metainfo.xml; do
+    crates/darky-core/Cargo.toml crates/darky-core/Cargo.lock crates/darky-legacy/Cargo.toml crates/darky-legacy/Cargo.lock \
+    packaging/arch/PKGBUILD packaging/arch/.SRCINFO packaging/common/dev.darky.Darky.metainfo.xml; do
     cp "$ROOT/$f" "$BV/$f"
 done
 out="$(bash "$BV/scripts/bump-version.sh" 9.8.7 2>&1)"; rc=$?
@@ -125,10 +129,11 @@ assert json.loads((r / "package.json").read_text())["version"] == v
 assert json.loads((r / "package-lock.json").read_text())["version"] == v
 assert json.loads((r / "package-lock.json").read_text())["packages"][""]["version"] == v
 assert json.loads((r / "src-tauri/tauri.conf.json").read_text())["version"] == v
-for rel in ["src-tauri/Cargo.toml", "crates/darky-core/Cargo.toml"]:
+for rel in ["src-tauri/Cargo.toml", "crates/darky-core/Cargo.toml", "crates/darky-legacy/Cargo.toml"]:
     assert re.search(r"(?m)^version = \"9[.]8[.]7\"", (r / rel).read_text())
 assert "version = \"9.8.7\"" in (r / "src-tauri/Cargo.lock").read_text()
 assert "version = \"9.8.7\"" in (r / "crates/darky-core/Cargo.lock").read_text()
+assert "version = \"9.8.7\"" in (r / "crates/darky-legacy/Cargo.lock").read_text()
 assert "pkgver=9.8.7" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "v9.8.7.tar.gz" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "pkgver = 9.8.7" in (r / "packaging/arch/.SRCINFO").read_text()

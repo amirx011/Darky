@@ -7,6 +7,14 @@ TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/darky-tests.XXXXXX")"
 export TEST_TMP ROOT LEGACY
 trap 'rm -rf "$TEST_TMP"' EXIT
 
+# The legacy ecosystem is a Rust binary. Tests invoke the compiled binary's
+# hidden `__test` helpers (or its user-facing CLI) against throwaway $HOME.
+export BIN="${DARKY_LEGACY_BIN:-$ROOT/crates/darky-legacy/target/release/darky-legacy}"
+if [ ! -x "$BIN" ]; then
+    cargo build --release --manifest-path "$ROOT/crates/darky-legacy/Cargo.toml" --quiet >/dev/null 2>&1 || true
+fi
+export DARKY_LEGACY_BIN="$BIN"
+
 fails=0
 ck() {
     if eval "$2"; then
@@ -24,20 +32,6 @@ newhome() {
     export HOME="$H"
     export DARKY_TEST_LOG="$H/test.log"
     : > "$DARKY_TEST_LOG"
-}
-
-# Source install.sh without running parse_args/main (last two lines).
-load_install() {
-    source <(head -n -2 "$LEGACY/install.sh")
-    source "$LEGACY/darky-state.sh"
-    SCRIPT_DIR="$LEGACY"
-}
-
-# Source uninstall.sh without running main (last line).
-load_uninstall() {
-    source <(head -n -1 "$LEGACY/uninstall.sh")
-    source "$LEGACY/darky-state.sh"
-    SCRIPT_DIR="$LEGACY"
 }
 
 # Build a temp bin dir with only the named terminal/desktop fakes plus common

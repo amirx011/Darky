@@ -1,21 +1,43 @@
-# Legacy Darky shell themes
+# Legacy Darky shell themes (Rust)
 
-This directory preserves the original Darky shell-theme ecosystem: Starship,
+This directory contains the original Darky shell-theme assets: Starship,
 Fastfetch, bat, terminal profiles (kitty, Alacritty, WezTerm, Ghostty, Foot,
-Konsole, GNOME Terminal, XFCE Terminal, …), zsh plugins and desktop light/dark
-helpers.
+Konsole, GNOME Terminal, XFCE Terminal, …), colour schemes and templates.
 
-The product at the repository root is the standalone Darky terminal app. The
-legacy installer is kept separate so both can coexist:
+The legacy installer, uninstaller, state backup module and `darky-theme`
+switcher were originally shell scripts. They are now implemented in Rust in
+[`crates/darky-legacy`](../crates/darky-legacy) while the assets stay here.
+
+## Build
 
 ```bash
-bash legacy/install.sh --theme purple --preset glass
-bash legacy/install.sh --retheme
-bash legacy/uninstall.sh
+cargo build --release --manifest-path crates/darky-legacy/Cargo.toml
+# binary: crates/darky-legacy/target/release/darky-legacy
 ```
 
-It writes `~/.config/darky/config.json`, which the Darky app reads on launch,
-and installs its own theme switcher as **`darky-theme`**:
+Run it directly through Cargo:
+
+```bash
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --theme purple --preset glass
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --retheme --theme purple
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- uninstall
+```
+
+Or install the binary on your `PATH`:
+
+```bash
+cargo install --path crates/darky-legacy
+darky-legacy install --theme purple --preset glass
+darky-legacy uninstall
+```
+
+The product at the repository root is the standalone Darky terminal app. The
+legacy stack is kept separate so both can coexist.
+
+## Installed files and commands
+
+The installer writes `~/.config/darky/config.json`, which the Darky app reads
+on launch, and installs its own Rust binary as **`darky-theme`**:
 
 ```bash
 darky-theme list
@@ -24,13 +46,16 @@ darky-theme theme light
 darky-theme auto on
 ```
 
-`~/.local/bin/darky` stays reserved for the terminal app. If an older legacy
-install left a shell wrapper at that path, re-running `legacy/install.sh`
-removes only that wrapper and preserves the app binary. Likewise,
-`legacy/uninstall.sh` removes `darky-theme` and the legacy snapshot in
-`~/.local/share/darky`; removing the app is handled separately by
-`scripts/uninstall.sh`.
+`darky-theme` is a copy of the compiled `darky-legacy` binary; it dispatches
+on its argv0. The background light/dark watcher also lives in the same binary
+(`darky-theme watch`).
 
-The headless tests under `tests/` exercise the legacy installer with a
-throwaway `$HOME` and fake desktop tools. Never run the legacy scripts against
-a real home directory from tests.
+`~/.local/bin/darky` stays reserved for the terminal app. If an older legacy
+install left a shell wrapper at that path, re-running the installer removes
+only that wrapper and preserves the app binary. Likewise, the uninstaller
+removes `darky-theme` and the legacy theme files while removing the terminal
+app is handled separately by `scripts/uninstall.sh`.
+
+The headless tests under `tests/` exercise the Rust legacy implementation with
+a throwaway `$HOME` and fake desktop tools. Never run the installer or
+uninstaller against a real home directory from tests.
