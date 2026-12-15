@@ -44,29 +44,30 @@
 
   <!-- bat mark -->
   <ellipse cx="256" cy="282" rx="158" ry="112" fill="url(#batGlow)"/>
-  <g transform="translate(256 278) scale(0.68) translate(-256 -244)">
-    <path d="M256 176
-C252 150 236 128 208 110
-C214 142 216 170 222 196
-C188 170 148 154 106 150
-C76 147 48 152 28 164
-C40 202 46 244 58 282
-C82 256 104 254 122 308
-C144 276 162 274 184 296
-C204 290 220 300 232 318
-C228 336 240 356 256 366
-C272 356 284 336 280 318
-C292 300 308 290 328 296
-C350 274 368 276 390 308
-C408 254 430 256 454 282
-C466 244 472 202 484 164
-C464 152 436 147 406 150
-C364 154 324 170 290 196
-C296 170 298 142 304 110
-C276 128 260 150 256 176 Z" fill="url(#batFill)"/>
+  <g transform="translate(256 282) scale(0.65) translate(-256 -236)">
+    <path d="M256 174
+L310 104 L304 198
+L372 170 L494 150
+L452 290 L414 244 L372 316 L334 260 L300 326 L282 274
+L276 330 L256 372
+L236 330 L230 274 L212 326 L178 260 L140 316 L98 244 L60 290
+L18 150 L140 170 L208 198
+L202 104 Z" fill="url(#batFill)"/>
+    <!-- inner ears -->
+    <path d="M288 156 L305 122 L302 184 Z" fill="#12213a" fill-opacity="0.55"/>
+    <path d="M224 156 L207 122 L210 184 Z" fill="#12213a" fill-opacity="0.55"/>
+    <!-- wing membrane folds -->
+    <g fill="none" stroke="#31548a" stroke-opacity="0.42" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M304 198 L452 290 M304 198 L414 244 M304 198 L372 316 M304 198 L334 260 M304 198 L300 326"/>
+      <path d="M208 198 L60 290 M208 198 L98 244 M208 198 L140 316 M208 198 L178 260 M208 198 L212 326"/>
+      <path d="M372 170 L414 244 M140 170 L98 244"/>
+    </g>
+    <!-- head highlight -->
+    <path d="M256 174 L304 198 L286 240 L256 258 L226 240 L208 198 Z" fill="#eaf4ff" fill-opacity="0.30"/>
+    <!-- eyes -->
     <g fill="#0b1424">
-      <ellipse cx="236" cy="222" rx="7" ry="10" transform="rotate(18 236 222)"/>
-      <ellipse cx="276" cy="222" rx="7" ry="10" transform="rotate(-18 276 222)"/>
+      <path d="M224 212 L240 207 L244 223 L228 228 Z"/>
+      <path d="M288 212 L272 207 L268 223 L284 228 Z"/>
     </g>
   </g>
 
