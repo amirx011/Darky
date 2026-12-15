@@ -2,7 +2,10 @@
 # Darky config integration: installer presets, merge/retheme, app install and
 # uninstall cleanup. Uses only throwaway $HOME directories.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-export PATH="$ROOT/tests/fakebin:/usr/bin:/bin"
+# Keep fake binaries first, but retain the directory of the runner's python3
+# (Ubuntu's setup-python and hosted images may keep it outside /usr/bin).
+PYTHON_DIR="$(dirname "$(command -v python3 2>/dev/null || printf '/usr/bin/python3')")"
+export PATH="$ROOT/tests/fakebin:$PYTHON_DIR:/usr/local/bin:/usr/bin:/bin"
 
 cfg_get() {
     python3 - "$1" "$2" <<'PY'

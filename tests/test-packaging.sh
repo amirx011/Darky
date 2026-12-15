@@ -55,7 +55,11 @@ PY'
 
 ck "UI shell removed theme pill and status bar" '! grep -q "theme-pill\|statusbar\|status-hint\|statusHint" "$ROOT/index.html" "$ROOT/src/main.ts" "$ROOT/src/styles.css" "$ROOT/src/i18n.ts"'
 ck "static UI is English LTR with runtime i18n" 'grep -q "<html lang=\"en\" dir=\"ltr\">" "$ROOT/index.html" && grep -q "data-i18n" "$ROOT/index.html" && grep -q "detectSystemLang" "$ROOT/src/i18n.ts" && grep -q "startsWith(\"fa\")" "$ROOT/src/i18n.ts"'
-ck "static HTML has no Persian product strings" '! grep -q "[ا-ی]" "$ROOT/index.html"'
+ck "static HTML has no Persian product strings" 'python3 - "$ROOT/index.html" <<'"'"'PY'"'"'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+assert not re.search(r"[\u0600-\u06ff]", text), "Persian characters found in static HTML"
+PY'
 ck "splash markup and first-run config flag exist" 'grep -q "id=\"splash\"" "$ROOT/index.html" && grep -q "splashSeen" "$ROOT/src/main.ts" && grep -q "splashSeen" "$ROOT/src/presets.json" && grep -q "splash-logo" "$ROOT/src/styles.css"'
 ck "splash is marked seen before finishing" 'python3 - "$ROOT/src/main.ts" <<'"'"'PY'"'"'
 import pathlib, sys

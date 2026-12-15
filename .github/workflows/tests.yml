@@ -122,14 +122,14 @@ jobs:
             expect_pm: pacman
           - name: openSUSE Tumbleweed
             image: opensuse/tumbleweed
-            prep: zypper --non-interactive --gpg-auto-import-keys refresh && zypper --non-interactive --auto-agree-with-licenses install bash coreutils gawk sed grep
+            prep: zypper --non-interactive --gpg-auto-import-keys refresh && zypper --non-interactive install bash coreutils gawk sed grep
             expect_pm: zypper
           - name: Alpine Linux
             image: alpine:3.20
             prep: apk add --no-cache bash coreutils gawk sed grep
             expect_pm: apk
           - name: Void Linux
-            image: voidlinux/voidlinux
+            image: ghcr.io/void-linux/void-glibc-full:latest
             prep: xbps-install -Sy bash coreutils gawk sed grep
             expect_pm: xbps
     steps:
