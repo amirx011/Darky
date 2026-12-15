@@ -58,47 +58,106 @@ if ! declare -F darky_extra_save >/dev/null; then
 fi
 
 # ─── Detect distro ────────────────────────────
+# DARKY_OS_RELEASE lets the test-suite feed fixture files without root; on a
+# real system it is unset and /etc/os-release is used.
 detect_distro() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
+    local osr="${DARKY_OS_RELEASE:-/etc/os-release}"
+    local ID="" ID_LIKE="" PRETTY_NAME="" NAME=""
+    if [ -f "$osr" ]; then
+        # shellcheck disable=SC1090  # intentional: /etc/os-release or a test fixture
+        . "$osr"
         DISTRO_ID="${ID,,}"
         DISTRO_LIKE="${ID_LIKE,,}"
+        DISTRO_PRETTY="${PRETTY_NAME:-${NAME:-$DISTRO_ID}}"
     else
-        error "Could not detect distro. /etc/os-release not found."
+        error "Could not detect distro. $osr not found."
     fi
 
-    # ── NixOS ──
-    # Nothing system-wide belongs to Darky here; the only cleanup left is
-    # per-user files plus a reminder about configuration.nix.
-    if [[ "$DISTRO_ID" == "nixos" ]]; then
+    # Same classification as install.sh so package removal uses the right tool.
+    if [[ "$DISTRO_ID" == "nixos" || "$DISTRO_LIKE" == *"nixos"* ]]; then
         PKG_MANAGER="nix"
-    # ── Arch family (Arch, Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch...) ──
     elif [[ "$DISTRO_ID" == "arch" || "$DISTRO_LIKE" == *"arch"* ]]; then
         PKG_MANAGER="pacman"
-    elif [[ "$DISTRO_ID" == "fedora" || "$DISTRO_LIKE" == *"rhel"* ||
-            "$DISTRO_LIKE" == *"fedora"* || "$DISTRO_ID" == "rhel" ||
-            "$DISTRO_ID" == "centos" || "$DISTRO_ID" == "almalinux" ||
-            "$DISTRO_ID" == "rocky" ]]; then
+    elif [[ "$DISTRO_ID" == "fedora" || "$DISTRO_ID" == "rhel" || \
+            "$DISTRO_ID" == "centos" || "$DISTRO_ID" == "almalinux" || \
+            "$DISTRO_ID" == "rocky" || "$DISTRO_ID" == "ol" || \
+            "$DISTRO_ID" == "oracle" || "$DISTRO_ID" == "mageia" || \
+            "$DISTRO_ID" == "openmandriva" || "$DISTRO_ID" == "amzn" || \
+            "$DISTRO_ID" == "nobara" || "$DISTRO_ID" == "bazzite" || \
+            "$DISTRO_LIKE" == *"rhel"* || "$DISTRO_LIKE" == *"fedora"* || \
+            "$DISTRO_LIKE" == *"centos"* || "$DISTRO_LIKE" == *"mageia"* ]]; then
         PKG_MANAGER="dnf"
     elif [[ "$DISTRO_ID" == "debian" || "$DISTRO_ID" == "ubuntu" || \
             "$DISTRO_ID" == "kali" || "$DISTRO_ID" == "linuxmint" || \
             "$DISTRO_ID" == "pop" || "$DISTRO_ID" == "elementary" || \
+            "$DISTRO_ID" == "zorin" || "$DISTRO_ID" == "deepin" || \
+            "$DISTRO_ID" == "raspbian" || "$DISTRO_ID" == "devuan" || \
+            "$DISTRO_ID" == "parrot" || "$DISTRO_ID" == "neon" || \
             "$DISTRO_LIKE" == *"debian"* || "$DISTRO_LIKE" == *"ubuntu"* ]]; then
         PKG_MANAGER="apt"
+    elif [[ "$DISTRO_ID" == opensuse* || "$DISTRO_ID" == sles* || \
+            "$DISTRO_ID" == sled* || "$DISTRO_ID" == "suse" || \
+            "$DISTRO_LIKE" == *"suse"* || "$DISTRO_LIKE" == *"opensuse"* ]]; then
+        PKG_MANAGER="zypper"
+    elif [[ "$DISTRO_ID" == "alpine" || "$DISTRO_ID" == "postmarketos" || \
+            "$DISTRO_LIKE" == *"alpine"* ]]; then
+        PKG_MANAGER="apk"
+    elif [[ "$DISTRO_ID" == "void" || "$DISTRO_LIKE" == *"void"* ]]; then
+        PKG_MANAGER="xbps"
+    elif [[ "$DISTRO_ID" == "gentoo" || "$DISTRO_ID" == "funtoo" || \
+            "$DISTRO_LIKE" == *"gentoo"* ]]; then
+        PKG_MANAGER="emerge"
+    elif [[ "$DISTRO_ID" == "solus" || "$DISTRO_LIKE" == *"solus"* ]]; then
+        PKG_MANAGER="eopkg"
     else
-        error "Unsupported distro: $PRETTY_NAME"
+        error "Unsupported distro: ${DISTRO_PRETTY:-$DISTRO_ID}"
     fi
 
-    info "Detected distro: ${PRETTY_NAME}"
+    if [[ "$PKG_MANAGER" == "dnf" ]]; then
+        if command -v dnf &>/dev/null; then
+            DNF_CMD="dnf"
+        elif command -v tdnf &>/dev/null; then
+            DNF_CMD="tdnf"
+        elif command -v microdnf &>/dev/null; then
+            DNF_CMD="microdnf"
+        else
+            DNF_CMD="dnf"
+        fi
+    fi
+    info "Detected distro: ${DISTRO_PRETTY}"
+}
+
+# Gentoo atoms are category/name; mirror install.sh's translation.
+uninstall_pkg_name() {
+    local pkg="$1"
+    if [[ "$PKG_MANAGER" == "emerge" ]]; then
+        case "$pkg" in
+            starship) echo "app-misc/starship" ;;
+            fastfetch) echo "app-misc/fastfetch" ;;
+            *) echo "$pkg" ;;
+        esac
+        return 0
+    fi
+    echo "$pkg"
 }
 
 # ─── Helper: check if package installed ───────
 pkg_installed() {
-    local pkg="$1"
+    local pkg
+    pkg="$(uninstall_pkg_name "$1")"
     case "$PKG_MANAGER" in
         pacman) pacman -Qi "$pkg" &>/dev/null ;;
         dnf)    rpm -q "$pkg" &>/dev/null ;;
         apt)    dpkg -l "$pkg" 2>/dev/null | grep -q "^ii" ;;
+        zypper) rpm -q "$pkg" &>/dev/null ;;
+        apk)    apk info -e "$pkg" &>/dev/null ;;
+        xbps)   xbps-query -l 2>/dev/null | awk '{print $2}' | grep -qx "$pkg" ;;
+        emerge)
+            [ -d "/var/db/pkg/${pkg}" ] && return 0
+            command -v qlist &>/dev/null \
+                && qlist -IC 2>/dev/null | grep -qx "$pkg"
+            ;;
+        eopkg)  eopkg list-installed 2>/dev/null | awk '{print $1}' | grep -qx "$pkg" ;;
         # NixOS: packages come from configuration.nix; there is nothing to query
         # and nothing to remove from here.
         nix)    return 1 ;;
@@ -108,11 +167,17 @@ pkg_installed() {
 
 # ─── Helper: remove package ───────────────────
 remove_pkg() {
-    local pkg="$1"
+    local pkg
+    pkg="$(uninstall_pkg_name "$1")"
     case "$PKG_MANAGER" in
         pacman) sudo pacman -Rns --noconfirm "$pkg" ;;
-        dnf)    sudo dnf remove -y "$pkg" ;;
+        dnf)    sudo "${DNF_CMD:-dnf}" remove -y "$pkg" ;;
         apt)    sudo apt remove -y --autoremove "$pkg" ;;
+        zypper) sudo zypper --non-interactive remove "$pkg" ;;
+        apk)    sudo apk del "$pkg" ;;
+        xbps)   sudo xbps-remove -y "$pkg" ;;
+        emerge) sudo emerge --unmerge "$pkg" ;;
+        eopkg)  sudo eopkg remove -y "$pkg" ;;
         nix)    return 1 ;;
         *)      return 1 ;;
     esac
@@ -608,7 +673,7 @@ remove_darky_cli() {
     local bin="$HOME/.local/bin/darky"
     local autostart="$HOME/.config/autostart/darky-lightdark.desktop"
 
-    # Stop the Plasma light/dark watcher and drop its autostart entry.
+    # Stop the light/dark watcher and drop its autostart entry.
     if [ -f "$autostart" ] && grep -qF 'darky-lightdark.sh' "$autostart" 2>/dev/null; then
         rm -f "$autostart" 2>/dev/null || true
     fi
@@ -790,6 +855,7 @@ strip_darky_shell_lines() {
     [ -f "$HOME/.config/darky-backup/starship-preexisting" ] && preexisting=1
 
     sed -i '/starship init.*# Darky/d' "$rc" 2>/dev/null || true
+    sed -i '/fish_greeting.*# Darky/d' "$rc" 2>/dev/null || true
     sed -i '/^export PATH=".*".*# Darky$/d' "$rc" 2>/dev/null || true
     sed -i '/darky\/zsh\/.*# Darky/d' "$rc" 2>/dev/null || true
     sed -i '/fish_add_path.*# Darky/d' "$rc" 2>/dev/null || true

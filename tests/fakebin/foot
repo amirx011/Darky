@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "foot ${FAKE_FOOT_VERSION:-1.18.1}"; fi
+exit 0

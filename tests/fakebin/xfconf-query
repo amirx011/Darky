@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+log="${DARKY_TEST_LOG:-/dev/null}"
+echo "xfconf-query $*" >> "$log"
+state="$HOME/.fake-xfconf"
+mkdir -p "$state"
+channel=""; prop=""; set=0; reset=0; neg=0; new=0; val=""; is_array=0; multi=0
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+  a="${args[$i]}"
+  case "$a" in
+    -c) i=$((i+1)); channel="${args[$i]}" ;;
+    -p) i=$((i+1)); prop="${args[$i]}" ;;
+    -s) i=$((i+1)); set=1; if [ $multi -eq 1 ]; then val="$val"$'\n'"${args[$i]}"; else val="${args[$i]}"; multi=1; fi ;;
+    -t) i=$((i+1)); is_array=1 ;;
+    -r) reset=1 ;;
+    -n) new=1 ;;
+    -l) echo "/color-foreground"; echo "/color-background"; echo "/background-mode"; echo "/background-darkness"; echo "/color-palette"; exit 0 ;;
+  esac
+  i=$((i+1))
+done
+[ -n "$channel" ] || channel="default"
+[ -n "$prop" ] || prop="/"
+f="$state/$(printf '%s_%s' "$channel" "$prop" | tr '/' '_')"
+if [ $reset -eq 1 ]; then rm -f "$f"; exit 0; fi
+if [ $set -eq 1 ]; then printf '%s' "$val" > "$f"; exit 0; fi
+if [ -f "$f" ]; then cat "$f"; exit 0; fi
+exit 1

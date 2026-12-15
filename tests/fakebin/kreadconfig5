@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Minimal kreadconfig6/5 replacement for the headless tests. Reads KConfig
+# files under $HOME/.config the way KDE's tools do.
+file=""; group=""; key=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --file)  file="$2"; shift 2 ;;
+        --file=*) file="${1#*=}"; shift ;;
+        --group) group="$2"; shift 2 ;;
+        --group=*) group="${1#*=}"; shift ;;
+        --key)   key="$2"; shift 2 ;;
+        --key=*) key="${1#*=}"; shift ;;
+        --default) shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ -n "$file" ] || exit 1
+case "$file" in /*) cfg="$file" ;; *) cfg="$HOME/.config/$file" ;; esac
+[ -f "$cfg" ] || exit 0
+DARKY_KR_GRP="[$group]" DARKY_KR_KEY="$key" awk '
+    BEGIN {
+        g = ENVIRON["DARKY_KR_GRP"]; k = ENVIRON["DARKY_KR_KEY"]
+    }
+    /^\[/ { in_grp = ($0 == g); next }
+    in_grp && index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }
+' "$cfg" 2>/dev/null
+exit 0

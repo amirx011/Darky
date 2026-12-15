@@ -2,7 +2,8 @@
 
 # ╔══════════════════════════════════════════════╗
 # ║         Darky-Plasma Installer               ║
-# ║  Supports: Arch, Fedora, RHEL, Debian, NixOS ║
+# ║  Supports: Arch, Fedora, RHEL, Debian, SUSE, ║
+# ║  Alpine, Void, Gentoo, Solus, NixOS          ║
 # ╚══════════════════════════════════════════════╝
 
 # NOTE: `set -e` is deliberately NOT used.
@@ -123,50 +124,151 @@ ensure_trailing_newline() {
 }
 
 # ─── Detect distro ────────────────────────────
+# DARKY_OS_RELEASE lets the test-suite feed fixture files without root; on a
+# real system it is unset and /etc/os-release is used.
 detect_distro() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
+    local osr="${DARKY_OS_RELEASE:-/etc/os-release}"
+    local ID="" ID_LIKE="" PRETTY_NAME="" NAME=""
+    if [ -f "$osr" ]; then
+        # shellcheck disable=SC1090  # intentional: /etc/os-release or a test fixture
+        . "$osr"
         DISTRO_ID="${ID,,}"
         DISTRO_LIKE="${ID_LIKE,,}"
+        DISTRO_PRETTY="${PRETTY_NAME:-${NAME:-$DISTRO_ID}}"
     else
-        error "Could not detect distro. /etc/os-release not found."
+        error "Could not detect distro. $osr not found."
     fi
 
     # ── NixOS ──
     # Declarative by design: the installer only writes under $HOME, and every
     # package it would normally install is reported as a configuration.nix line
     # instead. /etc/passwd and /etc/shells are generated, so chsh is skipped too.
-    if [[ "$DISTRO_ID" == "nixos" ]]; then
+    if [[ "$DISTRO_ID" == "nixos" || "$DISTRO_LIKE" == *"nixos"* ]]; then
         PKG_MANAGER="nix"
         info "Detected distro: NixOS (per-user install, no system packages touched)"
     # ── Arch family (Arch, Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch...) ──
     elif [[ "$DISTRO_ID" == "arch" || "$DISTRO_LIKE" == *"arch"* ]]; then
         PKG_MANAGER="pacman"
-        if command -v pacman &>/dev/null; then
-            info "Detected distro: Arch-based (${PRETTY_NAME:-Arch Linux})"
-        else
+        if ! command -v pacman &>/dev/null; then
             error "Arch-based distro detected but 'pacman' was not found."
         fi
-    elif [[ "$DISTRO_ID" == "fedora" ]]; then
+        info "Detected distro: Arch-based (${DISTRO_PRETTY})"
+    # ── Fedora / RHEL family (Fedora, RHEL, CentOS, Rocky, Alma, Oracle, Mageia, OpenMandriva...) ──
+    elif [[ "$DISTRO_ID" == "fedora" || "$DISTRO_ID" == "rhel" || \
+            "$DISTRO_ID" == "centos" || "$DISTRO_ID" == "almalinux" || \
+            "$DISTRO_ID" == "rocky" || "$DISTRO_ID" == "ol" || \
+            "$DISTRO_ID" == "oracle" || "$DISTRO_ID" == "mageia" || \
+            "$DISTRO_ID" == "openmandriva" || "$DISTRO_ID" == "amzn" || \
+            "$DISTRO_ID" == "nobara" || "$DISTRO_ID" == "bazzite" || \
+            "$DISTRO_LIKE" == *"rhel"* || "$DISTRO_LIKE" == *"fedora"* || \
+            "$DISTRO_LIKE" == *"centos"* || "$DISTRO_LIKE" == *"mageia"* ]]; then
         PKG_MANAGER="dnf"
-        info "Detected distro: Fedora"
-    elif [[ "$DISTRO_LIKE" == *"rhel"* || "$DISTRO_LIKE" == *"fedora"* || \
-            "$DISTRO_ID" == "rhel" || "$DISTRO_ID" == "centos" || \
-            "$DISTRO_ID" == "almalinux" || "$DISTRO_ID" == "rocky" ]]; then
-        PKG_MANAGER="dnf"
-        info "Detected distro: RHEL-based ($PRETTY_NAME)"
-    # ── Debian family (Debian, Ubuntu, Kali, Mint, Pop!_OS, Zorin...) ──
+        if command -v dnf &>/dev/null; then
+            info "Detected distro: Fedora/RHEL-based (${DISTRO_PRETTY})"
+        elif command -v tdnf &>/dev/null; then
+            DNF_CMD="tdnf"
+            info "Detected distro: Fedora/RHEL-based (${DISTRO_PRETTY}, tdnf)"
+        elif command -v microdnf &>/dev/null; then
+            DNF_CMD="microdnf"
+            info "Detected distro: Fedora/RHEL-based (${DISTRO_PRETTY}, microdnf)"
+        else
+            error "RPM-based distro detected but dnf/tdnf/microdnf was not found."
+        fi
+    # ── Debian family (Debian, Ubuntu, Kali, Mint, Pop!_OS, Zorin, Deepin...) ──
     # ID_LIKE covers derivatives (Mint: "ubuntu", Pop: "ubuntu debian",
     # Kali: "debian"), while plain Debian has an empty ID_LIKE.
     elif [[ "$DISTRO_ID" == "debian" || "$DISTRO_ID" == "ubuntu" || \
             "$DISTRO_ID" == "kali" || "$DISTRO_ID" == "linuxmint" || \
             "$DISTRO_ID" == "pop" || "$DISTRO_ID" == "elementary" || \
+            "$DISTRO_ID" == "zorin" || "$DISTRO_ID" == "deepin" || \
+            "$DISTRO_ID" == "raspbian" || "$DISTRO_ID" == "devuan" || \
+            "$DISTRO_ID" == "parrot" || "$DISTRO_ID" == "neon" || \
             "$DISTRO_LIKE" == *"debian"* || "$DISTRO_LIKE" == *"ubuntu"* ]]; then
         PKG_MANAGER="apt"
-        info "Detected distro: Debian-based (${PRETTY_NAME:-Debian})"
+        if ! command -v apt-get &>/dev/null && ! command -v apt &>/dev/null; then
+            error "Debian-based distro detected but 'apt' was not found."
+        fi
+        info "Detected distro: Debian-based (${DISTRO_PRETTY})"
+    # ── openSUSE / SUSE family (Leap, Tumbleweed, SLES, SLED, GeckoLinux...) ──
+    elif [[ "$DISTRO_ID" == opensuse* || "$DISTRO_ID" == sles* || \
+            "$DISTRO_ID" == sled* || "$DISTRO_ID" == "suse" || \
+            "$DISTRO_LIKE" == *"suse"* || "$DISTRO_LIKE" == *"opensuse"* ]]; then
+        PKG_MANAGER="zypper"
+        if ! command -v zypper &>/dev/null; then
+            error "openSUSE/SUSE distro detected but 'zypper' was not found."
+        fi
+        info "Detected distro: openSUSE/SUSE-based (${DISTRO_PRETTY})"
+    # ── Alpine / postmarketOS ──
+    elif [[ "$DISTRO_ID" == "alpine" || "$DISTRO_ID" == "postmarketos" || \
+            "$DISTRO_LIKE" == *"alpine"* ]]; then
+        PKG_MANAGER="apk"
+        if ! command -v apk &>/dev/null; then
+            error "Alpine-based distro detected but 'apk' was not found."
+        fi
+        info "Detected distro: Alpine-based (${DISTRO_PRETTY})"
+    # ── Void Linux / musl derivatives ──
+    elif [[ "$DISTRO_ID" == "void" || "$DISTRO_LIKE" == *"void"* ]]; then
+        PKG_MANAGER="xbps"
+        if ! command -v xbps-install &>/dev/null; then
+            error "Void Linux detected but 'xbps-install' was not found."
+        fi
+        info "Detected distro: Void Linux (${DISTRO_PRETTY})"
+    # ── Gentoo / Funtoo / calculate ──
+    elif [[ "$DISTRO_ID" == "gentoo" || "$DISTRO_ID" == "funtoo" || \
+            "$DISTRO_LIKE" == *"gentoo"* ]]; then
+        PKG_MANAGER="emerge"
+        if ! command -v emerge &>/dev/null; then
+            error "Gentoo-based distro detected but 'emerge' was not found."
+        fi
+        info "Detected distro: Gentoo-based (${DISTRO_PRETTY})"
+    # ── Solus ──
+    elif [[ "$DISTRO_ID" == "solus" || "$DISTRO_LIKE" == *"solus"* ]]; then
+        PKG_MANAGER="eopkg"
+        if ! command -v eopkg &>/dev/null; then
+            error "Solus detected but 'eopkg' was not found."
+        fi
+        info "Detected distro: Solus (${DISTRO_PRETTY})"
     else
-        error "Unsupported distro: $PRETTY_NAME"
+        error "Unsupported distro: ${DISTRO_PRETTY:-$DISTRO_ID}"
     fi
+    [ -n "${DNF_CMD:-}" ] || DNF_CMD="dnf"
+}
+
+# ─── Distro package name translation ──────────
+# Most distros share upstream names; Gentoo needs category/name atoms.
+darky_pkg_name() {
+    local pkg="$1"
+    if [[ "$PKG_MANAGER" == "emerge" ]]; then
+        case "$pkg" in
+            zsh)  echo "app-shells/zsh" ;;
+            fish) echo "app-shells/fish" ;;
+            bash) echo "app-shells/bash" ;;
+            git)  echo "dev-vcs/git" ;;
+            curl) echo "net-misc/curl" ;;
+            unzip) echo "app-arch/unzip" ;;
+            fastfetch) echo "app-misc/fastfetch" ;;
+            starship) echo "app-misc/starship" ;;
+            ttf-jetbrains-mono|jetbrains-mono-fonts-all|jetbrains-mono-fonts)
+                echo "media-fonts/jetbrains-mono" ;;
+            *) echo "$pkg" ;;
+        esac
+        return 0
+    fi
+    echo "$pkg"
+}
+
+# Package name for the JetBrains Mono font, or empty to use the direct ZIP.
+font_package_name() {
+    case "$PKG_MANAGER" in
+        pacman) echo "ttf-jetbrains-mono" ;;
+        dnf)    echo "jetbrains-mono-fonts-all" ;;
+        zypper) echo "jetbrains-mono-fonts" ;;
+        apk)    echo "font-jetbrains-mono" ;;
+        xbps)   echo "font-jetbrains-mono" ;;
+        emerge) echo "media-fonts/jetbrains-mono" ;;
+        eopkg)  echo "font-jetbrains-mono-ttf" ;;
+        *)      echo "" ;;
+    esac
 }
 
 # ─── Install a package (no prompt) ────────────
@@ -180,48 +282,112 @@ install_pkg_silent() {
         return 1
     fi
 
+    pkg="$(darky_pkg_name "$pkg")"
     info "Installing ${pkg}..."
-    if [[ "$PKG_MANAGER" == "pacman" ]]; then
-        # --needed: skip reinstall. On failure refresh the db and retry once.
-        if sudo pacman -S --needed --noconfirm "$pkg"; then
-            success "${pkg} installed."
-            return 0
-        fi
-        warn "Could not install ${pkg} from the local database. Refreshing..."
-        sudo pacman -Sy --noconfirm || true
-        if sudo pacman -S --needed --noconfirm "$pkg"; then
-            success "${pkg} installed."
-            return 0
-        fi
-        warn "Could not install ${pkg}."
-        return 1
-    elif [[ "$PKG_MANAGER" == "dnf" ]]; then
-        if sudo dnf install -y "$pkg"; then
-            success "${pkg} installed."
-            return 0
-        fi
-        warn "Could not install ${pkg} from the enabled repos. Refreshing metadata..."
-        sudo dnf makecache --refresh -y >/dev/null 2>&1 || true
-        if sudo dnf install -y "$pkg"; then
-            success "${pkg} installed."
-            return 0
-        fi
-        warn "Could not install ${pkg}."
-        return 1
-    else
-        if sudo apt install -y "$pkg"; then
-            success "${pkg} installed."
-            return 0
-        fi
-        warn "Could not install ${pkg}. Refreshing package lists..."
-        sudo apt update -y || true
-        if sudo apt install -y "$pkg"; then
-            success "${pkg} installed."
-            return 0
-        fi
-        warn "Could not install ${pkg}."
-        return 1
-    fi
+    case "$PKG_MANAGER" in
+        pacman)
+            # --needed: skip reinstall. On failure refresh the db and retry once.
+            if sudo pacman -S --needed --noconfirm "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg} from the local database. Refreshing..."
+            sudo pacman -Sy --noconfirm || true
+            if sudo pacman -S --needed --noconfirm "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        dnf)
+            if sudo "$DNF_CMD" install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg} from the enabled repos. Refreshing metadata..."
+            sudo "$DNF_CMD" makecache --refresh -y >/dev/null 2>&1 || true
+            if sudo "$DNF_CMD" install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        apt)
+            if sudo apt install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg}. Refreshing package lists..."
+            sudo apt update -y || true
+            if sudo apt install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        zypper)
+            if sudo zypper --non-interactive install --auto-agree-with-licenses "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg}. Refreshing repositories..."
+            sudo zypper --non-interactive refresh >/dev/null 2>&1 || true
+            if sudo zypper --non-interactive install --auto-agree-with-licenses "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        apk)
+            if sudo apk add "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg}. Refreshing package index..."
+            sudo apk update >/dev/null 2>&1 || true
+            if sudo apk add "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        xbps)
+            if sudo xbps-install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg}. Syncing repositories..."
+            if sudo xbps-install -Sy -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        emerge)
+            if sudo emerge --noreplace --quiet "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg}. Syncing the portage tree..."
+            sudo emaint --auto sync >/dev/null 2>&1 || sudo emerge --sync --quiet || true
+            if sudo emerge --noreplace --quiet "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        eopkg)
+            if sudo eopkg install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            warn "Could not install ${pkg}. Refreshing Solus repositories..."
+            sudo eopkg update-repo -y >/dev/null 2>&1 || true
+            if sudo eopkg install -y "$pkg"; then
+                success "${pkg} installed."
+                return 0
+            fi
+            ;;
+        *)
+            warn "No package installer configured for ${PKG_MANAGER}."
+            return 1
+            ;;
+    esac
+    warn "Could not install ${pkg}."
+    return 1
 }
 
 # ─── NixOS: hints instead of installs ─────────
@@ -322,16 +488,39 @@ clone_repo() {
 # ─── Detect desktop environment / compositor ──
 detect_desktop() {
     # XDG_CURRENT_DESKTOP is what the running session reports — trust it
-    # first. `command -v Hyprland` is only a last resort for a plain TTY,
-    # otherwise a *different* compositor installed on the machine (Hyprland
-    # on a KDE box, or the reverse) would be detected instead of the real one.
-    local xdg="${XDG_CURRENT_DESKTOP,,}"
-    if [[ -n "$HYPRLAND_INSTANCE_SIGNATURE" || "$xdg" == *"hyprland"* ]]; then
+    # first. XDG_SESSION_DESKTOP / DESKTOP_SESSION are fallbacks for sessions
+    # that only export one of them. `command -v Hyprland` is only a last
+    # resort for a plain TTY, otherwise a *different* compositor installed on
+    # the machine (Hyprland on a KDE box, or the reverse) would be detected
+    # instead of the real one.
+    local raw="${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-${DESKTOP_SESSION:-}}}"
+    local xdg="${raw,,}"
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" || "$xdg" == *"hyprland"* ]]; then
         DESKTOP="hyprland"
     elif [[ "$xdg" == *"kde"* || "$xdg" == *"plasma"* ]]; then
         DESKTOP="kde"
+    elif [[ "$xdg" == *"gnome"* || "$xdg" == *"unity"* ]]; then
+        DESKTOP="gnome"
+    elif [[ "$xdg" == *"xfce"* ]]; then
+        DESKTOP="xfce"
+    elif [[ "$xdg" == *"cinnamon"* ]]; then
+        DESKTOP="cinnamon"
+    elif [[ "$xdg" == *"mate"* ]]; then
+        DESKTOP="mate"
+    elif [[ "$xdg" == *"lxqt"* ]]; then
+        DESKTOP="lxqt"
+    elif [[ "$xdg" == *"lxde"* ]]; then
+        DESKTOP="lxde"
+    elif [[ "$xdg" == *"sway"* ]]; then
+        DESKTOP="sway"
+    elif [[ "$xdg" == *"cosmic"* ]]; then
+        DESKTOP="cosmic"
+    elif [[ "$xdg" == *"budgie"* ]]; then
+        DESKTOP="budgie"
     elif [[ -n "$xdg" ]]; then
-        DESKTOP="$xdg"
+        DESKTOP="${xdg%%:*}"
+    elif [[ -n "${GNOME_DESKTOP_SESSION_ID:-}" ]]; then
+        DESKTOP="gnome"
     elif command -v Hyprland &>/dev/null; then
         DESKTOP="hyprland"
     else
@@ -806,6 +995,8 @@ install_font() {
         return
     fi
 
+    local font_pkg
+    font_pkg="$(font_package_name)"
     if [[ "$PKG_MANAGER" == "nix" ]]; then
         # A user-local font needs no rebuild: fontconfig reads
         # ~/.local/share/fonts on NixOS too.
@@ -817,25 +1008,18 @@ install_font() {
         else
             warn "Skipped JetBrains Mono."
         fi
-    elif [[ "$PKG_MANAGER" == "pacman" ]]; then
-        if ask "  Install JetBrains Mono (ttf-jetbrains-mono)?"; then
-            if ! install_pkg_silent "ttf-jetbrains-mono"; then
-                warn "pacman install failed. Falling back to direct download..."
-                install_font_from_zip || warn "JetBrains Mono could not be installed. Continuing."
-            fi
-        else
-            warn "Skipped JetBrains Mono."
-        fi
-    elif [[ "$PKG_MANAGER" == "apt" ]]; then
-        if ask "  Install JetBrains Mono font?"; then
+    elif [ -z "$font_pkg" ]; then
+        # Distros without a known package name (or Debian/Ubuntu) get the
+        # official user-local archive, which works everywhere.
+        if ask "  Install JetBrains Mono font for this user?"; then
             install_font_from_zip || warn "JetBrains Mono could not be installed. Continuing."
         else
             warn "Skipped JetBrains Mono."
         fi
     else
-        if ask "  Install JetBrains Mono (jetbrains-mono-fonts-all)?"; then
-            if ! install_pkg_silent "jetbrains-mono-fonts-all"; then
-                warn "Package not available. Falling back to direct download..."
+        if ask "  Install JetBrains Mono (${font_pkg})?"; then
+            if ! install_pkg_silent "$font_pkg"; then
+                warn "${PKG_MANAGER} install failed. Falling back to direct download..."
                 install_font_from_zip || warn "JetBrains Mono could not be installed. Continuing."
             fi
         else
@@ -1301,6 +1485,13 @@ darky_plasma_is_light() {
         scheme="$("$kc" --file kdeglobals --group General --key ColorScheme 2>/dev/null)"
         [ -n "$scheme" ] && break
     done
+    # Plain-file fallback: minimal installs may not have kreadconfig on PATH.
+    if [ -z "$scheme" ] && [ -f "$HOME/.config/kdeglobals" ]; then
+        scheme="$(awk -F= '
+            /^\[/ { g = $0; next }
+            g == "[General]" && $1 == "ColorScheme" { print $2; exit }
+        ' "$HOME/.config/kdeglobals" 2>/dev/null)"
+    fi
     if [ -n "$scheme" ]; then
         for file in "$HOME/.local/share/color-schemes/${scheme}.colorscheme" \
                     "/usr/share/color-schemes/${scheme}.colorscheme"; do
@@ -1327,6 +1518,98 @@ darky_plasma_is_light() {
     return 1
 }
 
+# Is GNOME (or a GNOME-family session) using the light appearance?
+# Prefers org.gnome.desktop.interface color-scheme; when that is the default
+# value, inspects the GTK theme name (Adwaita-dark, Yaru-dark, ...).
+darky_gnome_is_light() {
+    local scheme="" gtk=""
+    if command -v gsettings >/dev/null 2>&1; then
+        scheme="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null \
+            | tr -d "'\"[:space:]" | tr '[:upper:]' '[:lower:]')"
+        case "$scheme" in
+            *prefer-dark*)  return 1 ;;
+            *prefer-light*) return 0 ;;
+        esac
+        gtk="$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null \
+            | tr -d "'\"[:space:]")"
+        case "$gtk" in
+            *[Dd]ark*) return 1 ;;
+            ?*)        return 0 ;;
+        esac
+    fi
+    # Fallback for sessions where gsettings is unavailable: GTK_THEME or the
+    # GTK3 settings file.
+    if [ -n "${GTK_THEME:-}" ]; then
+        case "$GTK_THEME" in
+            *[Dd]ark*) return 1 ;;
+            *)         return 0 ;;
+        esac
+    fi
+    if [ -f "$HOME/.config/gtk-3.0/settings.ini" ]; then
+        gtk="$(awk -F= '
+            /^\[/ { g = $0; next }
+            g == "[Settings]" && $1 == "gtk-theme-name" { print $2; exit }
+        ' "$HOME/.config/gtk-3.0/settings.ini" 2>/dev/null | tr -d '[:space:]')"
+        case "$gtk" in
+            *[Dd]ark*) return 1 ;;
+            ?*)        return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# Is XFCE using a light GTK theme? xfconf-query exposes the active theme name
+# in xsettings; the convention is the same as GNOME (Adwaita-dark, Greybird-dark).
+darky_xfce_is_light() {
+    local theme=""
+    if command -v xfconf-query >/dev/null 2>&1; then
+        theme="$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)"
+    fi
+    case "$theme" in
+        *[Dd]ark*) return 1 ;;
+        ?*)        return 0 ;;
+    esac
+    return 1
+}
+
+# Which desktop should light/dark detection follow? Uses DESKTOP when set
+# (full install / retheme), otherwise the session environment (parse_args
+# resolves --theme auto before detect_desktop has run).
+darky_mode_desktop() {
+    local d="${DESKTOP:-}" e="${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-${DESKTOP_SESSION:-}}}"
+    if [ -n "$d" ] && [ "$d" != "unknown" ]; then
+        printf '%s' "$d"
+        return 0
+    fi
+    e="${e,,}"
+    case "$e" in
+        *hyprland*) printf 'hyprland' ;;
+        *kde*|*plasma*) printf 'kde' ;;
+        *gnome*|*unity*) printf 'gnome' ;;
+        *xfce*) printf 'xfce' ;;
+        *) printf '%s' "${e%%:*}" ;;
+    esac
+}
+
+# Is the current desktop in light mode? Used by `darky theme auto`.
+darky_system_is_light() {
+    case "$(darky_mode_desktop)" in
+        gnome) darky_gnome_is_light ;;
+        kde)   darky_plasma_is_light ;;
+        xfce)  darky_xfce_is_light ;;
+        *)
+            # Unknown desktop: follow GNOME's settings only when they exist,
+            # otherwise keep the dark default.
+            if command -v gsettings >/dev/null 2>&1 \
+               && gsettings list-schemas 2>/dev/null | grep -q '^org\.gnome\.desktop\.interface$'; then
+                darky_gnome_is_light
+            else
+                return 1
+            fi
+            ;;
+    esac
+}
+
 # Turn a user-facing name (blue, light, dark, auto, blue-light…) into a palette
 # key. Returns non-zero for anything unknown.
 resolve_theme_name() {
@@ -1345,7 +1628,7 @@ resolve_theme_name() {
             cur="$(darky_current_theme)"
             base="$(darky_base_theme "$cur")"
             [ -n "$base" ] || base="blue"
-            if darky_plasma_is_light; then printf '%s-light' "$base"; else printf '%s' "$base"; fi
+            if darky_system_is_light; then printf '%s-light' "$base"; else printf '%s' "$base"; fi
             ;;
         *)
             return 1
@@ -2549,6 +2832,18 @@ setup_fish() {
     local dir="$HOME/.config/fish"
     mkdir -p "$dir"
 
+    # Fish prints "Welcome to fish..." whenever fish_greeting is unset. Define
+    # it empty at the end of config.fish so user lines cannot bring it back;
+    # the tag lets uninstall remove only this line.
+    if ! grep -qF 'fish_greeting ""  # Darky' "$dir/config.fish" 2>/dev/null; then
+        ensure_trailing_newline "$dir/config.fish"
+        if echo 'set -g fish_greeting ""  # Darky' >> "$dir/config.fish" 2>/dev/null; then
+            success "Fish: startup greeting disabled."
+        else
+            warn "Could not write to $dir/config.fish."
+        fi
+    fi
+
     # Fish needs starship init in config.fish (not .bashrc/.zshrc)
     add_fish_starship_init
 
@@ -2975,38 +3270,15 @@ install_starship() {
             # for the rebuild.
             nixos_want_pkg starship
             warn "starship is not installed; add pkgs.starship to configuration.nix."
-        elif [[ "$PKG_MANAGER" == "pacman" ]]; then
-            if sudo pacman -S --needed --noconfirm starship; then
-                success "Starship installed via pacman."
+        elif ! install_pkg_silent starship; then
+            # Distro repos (notably Fedora/Debian stable) sometimes do not ship
+            # starship yet. Fall back to the official install script, then the
+            # GitHub release below.
+            info "starship not available via ${PKG_MANAGER}. Using official install script..."
+            if curl -fsSL --connect-timeout 20 https://starship.rs/install.sh | sh -s -- -y; then
+                success "Starship installed via install script."
             else
-                info "starship not in pacman repos. Using official install script..."
-                if curl -fsSL --connect-timeout 20 https://starship.rs/install.sh | sh -s -- -y; then
-                    success "Starship installed via install script."
-                else
-                    warn "The official install script failed."
-                fi
-            fi
-        elif [[ "$PKG_MANAGER" == "dnf" ]]; then
-            if sudo dnf info starship &>/dev/null && sudo dnf install -y starship; then
-                success "Starship installed via dnf."
-            else
-                info "starship not available via dnf. Using official install script..."
-                if curl -fsSL --connect-timeout 20 https://starship.rs/install.sh | sh -s -- -y; then
-                    success "Starship installed via install script."
-                else
-                    warn "The official install script failed."
-                fi
-            fi
-        elif [[ "$PKG_MANAGER" == "apt" ]]; then
-            if sudo apt install -y starship 2>/dev/null; then
-                success "Starship installed via apt."
-            else
-                warn "Not found in apt repos. Falling back to official install script..."
-                if curl -fsSL --connect-timeout 20 https://starship.rs/install.sh | sh -s -- -y; then
-                    success "Starship installed via install script."
-                else
-                    warn "The official install script failed."
-                fi
+                warn "The official install script failed."
             fi
         fi
     else
@@ -4024,6 +4296,7 @@ install_zsh_plugins() {
 # wrapper around `install.sh --retheme`.
 write_darky_cli() {
     local bin="$1"
+    mkdir -p "$(dirname "$bin")" 2>/dev/null || true
     cat > "$bin" <<'DARKY_EOF'
 #!/usr/bin/env bash
 # darky — switch the Darky terminal theme. Generated by the Darky installer.
@@ -4044,8 +4317,8 @@ Usage:
   darky theme <name>      switch to: blue, orange, purple, green or a -light variant
   darky theme light       switch the current theme to its light variant
   darky theme dark        switch the current theme to its dark variant
-  darky theme auto        match Plasma's light/dark mode right now
-  darky auto on|off       follow Plasma's light/dark mode automatically
+  darky theme auto        match the desktop's light/dark mode right now
+  darky auto on|off       follow the desktop's light/dark mode automatically
   darky update            re-apply the active theme (e.g. after editing files)
   darky help              this text
 EOT
@@ -4105,12 +4378,12 @@ auto_switch() {
             if ! pgrep -f "darky-lightdark.sh" >/dev/null 2>&1; then
                 nohup bash "$script" >/dev/null 2>&1 &
             fi
-            echo "Darky now follows Plasma's light/dark mode."
+            echo "Darky now follows your desktop's light/dark mode."
             ;;
         off)
             rm -f "$AUTOSTART"
             pkill -f "darky-lightdark.sh" 2>/dev/null || true
-            echo "Darky no longer follows Plasma's light/dark mode."
+            echo "Darky no longer follows your desktop's light/dark mode."
             ;;
         status)
             if [ -f "$AUTOSTART" ]; then
@@ -4149,24 +4422,56 @@ DARKY_EOF
     chmod +x "$bin" 2>/dev/null || true
 }
 
-# Background watcher + autostart entry for following Plasma's light/dark mode.
-# Polls kdeglobals every 10s and calls `darky theme auto` only on a change.
+# Background watcher + autostart entry for following the desktop's light/dark
+# mode (KDE Plasma, GNOME, XFCE). Polls the active appearance setting every
+# 10s and calls `darky theme auto` only when it changes.
 write_lightdark_watcher() {
     local lib="$HOME/.local/share/darky"
+    mkdir -p "$lib" 2>/dev/null || true
     cat > "$lib/darky-lightdark.sh" <<'WATCH_EOF'
 #!/usr/bin/env bash
-# Follow Plasma's light/dark colour scheme — generated by the Darky installer.
+# Follow the desktop's light/dark mode — generated by the Darky installer.
 set -u
 
 bin="$HOME/.local/bin/darky"
 [ -x "$bin" ] || exit 0
 
-if command -v kreadconfig6 >/dev/null 2>&1; then
-    read_scheme() { kreadconfig6 --file kdeglobals --group General --key ColorScheme 2>/dev/null; }
-elif command -v kreadconfig5 >/dev/null 2>&1; then
-    read_scheme() { kreadconfig5 --file kdeglobals --group General --key ColorScheme 2>/dev/null; }
+session="${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-${DESKTOP_SESSION:-}}}"
+session="${session,,}"
+mode=""
+case "$session" in
+    *kde*|*plasma*)  mode="kde" ;;
+    *gnome*|*unity*) mode="gnome" ;;
+    *xfce*)          mode="xfce" ;;
+esac
+[ -n "$mode" ] || exit 0
+
+if [ "$mode" = "kde" ]; then
+    if command -v kreadconfig6 >/dev/null 2>&1; then
+        read_scheme() { kreadconfig6 --file kdeglobals --group General --key ColorScheme 2>/dev/null; }
+    elif command -v kreadconfig5 >/dev/null 2>&1; then
+        read_scheme() { kreadconfig5 --file kdeglobals --group General --key ColorScheme 2>/dev/null; }
+    elif [ -f "$HOME/.config/kdeglobals" ]; then
+        read_scheme() {
+            awk -F= '
+                /^\[/ { g = $0; next }
+                g == "[General]" && $1 == "ColorScheme" { print $2; exit }
+            ' "$HOME/.config/kdeglobals" 2>/dev/null
+        }
+    else
+        exit 0
+    fi
+elif [ "$mode" = "gnome" ]; then
+    command -v gsettings >/dev/null 2>&1 || exit 0
+    read_scheme() {
+        gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null
+        gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null
+    }
 else
-    exit 0
+    command -v xfconf-query >/dev/null 2>&1 || exit 0
+    read_scheme() {
+        xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null
+    }
 fi
 
 last=""
@@ -4185,7 +4490,7 @@ WATCH_EOF
 [Desktop Entry]
 Type=Application
 Name=Darky Light/Dark Sync
-Comment=Keep the Darky terminal theme in sync with Plasma's light/dark mode
+Comment=Keep the Darky terminal theme in sync with desktop light/dark mode
 Exec=$HOME/.local/share/darky/darky-lightdark.sh
 Terminal=false
 NoDisplay=true
@@ -4238,20 +4543,26 @@ install_darky_cli() {
     return 0
 }
 
-# ─── Step 8: Plasma light/dark sync ───────────
+# ─── Step 8: Desktop light/dark sync ──────────
 install_darky_autoswitch() {
     echo ""
-    echo -e "${BOLD}━━━ Step 8: Plasma light/dark sync ━━━${RESET}"
+    echo -e "${BOLD}━━━ Step 8: Desktop light/dark sync ━━━${RESET}"
 
-    if [ "${DESKTOP:-}" != "kde" ]; then
-        info "Not a Plasma session — skipping automatic light/dark sync."
-        return 0
-    fi
+    local desktop_name=""
+    case "${DESKTOP:-}" in
+        kde)   desktop_name="KDE Plasma" ;;
+        gnome) desktop_name="GNOME" ;;
+        xfce)  desktop_name="XFCE" ;;
+        *)
+            info "Not a KDE, GNOME or XFCE session — skipping automatic light/dark sync."
+            return 0
+            ;;
+    esac
     if [ ! -f "$HOME/.local/share/darky/darky-lightdark.sh" ]; then
         warn "darky helper files are missing — skipping light/dark sync."
         return 0
     fi
-    if ! ask "  Keep Darky in sync with Plasma's light/dark mode automatically?"; then
+    if ! ask "  Keep Darky in sync with ${desktop_name}'s light/dark mode automatically?"; then
         info "Skipped automatic sync (switch by hand with: darky theme light / dark)."
         return 0
     fi
@@ -4263,9 +4574,9 @@ install_darky_autoswitch() {
             nohup bash "$HOME/.local/share/darky/darky-lightdark.sh" >/dev/null 2>&1 &
             disown 2>/dev/null || true
         fi
-        success "Plasma light/dark sync enabled (turn off with: darky auto off)."
+        success "${desktop_name} light/dark sync enabled (turn off with: darky auto off)."
     else
-        warn "Could not enable Plasma light/dark sync."
+        warn "Could not enable ${desktop_name} light/dark sync."
     fi
     return 0
 }
@@ -4281,7 +4592,7 @@ Options:
   --theme <name>   Terminal colour theme. Dark: blue (default), orange, purple,
                    green. Light: blue-light, orange-light, purple-light,
                    green-light. Also: light, dark (variant of the current
-                   theme) and auto (follow Plasma's light/dark mode).
+                   theme) and auto (follow the desktop's light/dark mode).
   --retheme        Re-apply the theme only, without installing or asking
                    anything. This is what the `darky` command runs.
   -h, --help       Show this help and exit

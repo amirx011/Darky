@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Minimal kwriteconfig6/5 replacement for the headless tests. Supports
+# --file/--group/--key/--delete and writes KConfig-style files under
+# $HOME/.config. Group replacement keeps the user's other groups untouched.
+file=""; group=""; key=""; delete=0; val=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --file)  file="$2"; shift 2 ;;
+        --file=*) file="${1#*=}"; shift ;;
+        --group) group="$2"; shift 2 ;;
+        --group=*) group="${1#*=}"; shift ;;
+        --key)   key="$2"; shift 2 ;;
+        --key=*) key="${1#*=}"; shift ;;
+        --delete) delete=1; shift ;;
+        *) val="${val:+$val }$1"; shift ;;
+    esac
+done
+[ -n "$file" ] && [ -n "$group" ] && [ -n "$key" ] || exit 1
+mkdir -p "$HOME/.config"
+case "$file" in /*) cfg="$file" ;; *) cfg="$HOME/.config/$file" ;; esac
+[ -f "$cfg" ] || : > "$cfg"
+tmp="$cfg.darky-test-tmp"
+DARKY_KW_GRP="[$group]" DARKY_KW_KEY="$key" DARKY_KW_VAL="$val" DARKY_KW_DEL="$delete" \
+awk '
+    BEGIN {
+        grp = ENVIRON["DARKY_KW_GRP"]; k = ENVIRON["DARKY_KW_KEY"]
+        v = ENVIRON["DARKY_KW_VAL"]; del = ENVIRON["DARKY_KW_DEL"]
+    }
+    { lines[NR] = $0 }
+    END {
+        n = NR; start = 0; end = 0; in_grp = 0
+        for (i = 1; i <= n; i++) {
+            if (!start && lines[i] == grp) { start = i; in_grp = 1; continue }
+            if (in_grp && lines[i] ~ /^\[/) { end = i - 1; in_grp = 0 }
+        }
+        if (in_grp) end = n
+        if (!start) {
+            for (i = 1; i <= n; i++) print lines[i]
+            if (!del) {
+                if (n > 0) print ""
+                print grp
+                print k "=" v
+            }
+            exit
+        }
+        for (i = 1; i <= n; i++) {
+            if (i == start) {
+                print lines[i]
+                if (!del) print k "=" v
+                continue
+            }
+            if (end && i > start && i <= end && index(lines[i], k "=") == 1) continue
+            print lines[i]
+        }
+    }
+' "$cfg" > "$tmp" 2>/dev/null && mv "$tmp" "$cfg"
+rm -f "$tmp" 2>/dev/null || true
+exit 0

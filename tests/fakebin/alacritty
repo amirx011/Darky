@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "alacritty ${FAKE_ALACRITTY_VERSION:-0.17.0}"; fi
+exit 0

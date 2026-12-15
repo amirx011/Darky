@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+log="${DARKY_TEST_LOG:-/dev/null}"
+echo "dconf $*" >> "$log"
+state="$HOME/.fake-dconf"
+mkdir -p "$state"
+keyfile() { printf '%s' "$1" | tr '/' '_'; }
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  read)
+    path="$1"
+    f="$state/$(keyfile "$path")"
+    if [ -f "$f" ]; then cat "$f"; else
+      case "$path" in
+        *visible-name) echo "'Default'" ;;
+        */default) echo "'11111111-1111-1111-1111-111111111111'" ;;
+        /org/gnome/terminal/legacy/profiles:/list) echo "['11111111-1111-1111-1111-111111111111']" ;;
+        *) echo "" ;;
+      esac
+    fi
+    ;;
+  write)
+    path="$1"; val="$2"
+    printf '%s' "$val" > "$state/$(keyfile "$path")"
+    ;;
+  reset)
+    if [ "${1:-}" = "-r" ]; then
+      path="${2:-}"; rm -rf "$state/$(keyfile "$path")"
+    else
+      path="${1:-}"; rm -f "$state/$(keyfile "$path")"
+    fi
+    ;;
+  *) exit 0 ;;
+esac

@@ -1,15 +1,22 @@
 # Darky
 
-A clean terminal environment for **KDE Plasma**, **Hyprland** and any other
-desktop. One installer themes every terminal you have, installs a matching
-prompt and fetches a custom fastfetch layout — in eight palettes: **blue**,
-**orange**, **purple** and **green**, each with a dark and a light variant.
+A clean terminal environment for **KDE Plasma**, **GNOME**, **XFCE**,
+**Hyprland** and any other Linux desktop. One installer themes every terminal
+you have, installs a matching prompt and fetches a custom fastfetch layout — in
+eight palettes: **blue**, **orange**, **purple** and **green**, each with a dark
+and a light variant.
 
-**Shells:** Zsh · Bash · Fish  
+It runs on the major Linux distributions — Arch, Fedora/RHEL, Debian/Ubuntu,
+openSUSE/SUSE, Alpine, Void, Gentoo, Solus and NixOS — and works across X11 and
+Wayland.
+
+**Desktops:** KDE Plasma · GNOME · XFCE · Hyprland · Cinnamon · MATE · LXQt ·
+LXDE · Sway · COSMIC · Budgie · others<br>
+**Shells:** Zsh · Bash · Fish (startup greeting suppressed)<br>
 **Terminals:** Konsole, Kitty, Alacritty, WezTerm, Foot, Ghostty, BlackBox,
 Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 
-[![Platform](https://img.shields.io/badge/Platform-KDE_Plasma_%7C_Hyprland-blue)](#hyprland-notes)
+[![Platform](https://img.shields.io/badge/Platform-Linux_%7C_KDE_%7C_GNOME_%7C_XFCE_%7C_Hyprland-blue)](#desktop-integration)
 
 ## Highlights
 
@@ -26,8 +33,15 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 - **`darky` command** — switch themes any time without re-running the installer:
   `darky theme purple`, `darky theme light`, `darky list`. The installer keeps
   a copy in `~/.local/share/darky`, so the command works even if you delete the
-  checkout. On Plasma, `darky auto on` (also offered during install) follows
-  the desktop's light/dark mode automatically.
+  checkout. On KDE Plasma, GNOME and XFCE, `darky auto on` (also offered during
+  install) follows the desktop's light/dark mode automatically.
+- **Works across distros** — packages are installed with the native manager on
+  Arch, Fedora/RHEL, Debian/Ubuntu, openSUSE/SUSE, Alpine, Void, Gentoo and
+  Solus, with an automatic retry after refreshing package metadata. On NixOS
+  nothing system-wide is touched: missing packages are collected into a
+  ready-to-paste `configuration.nix` block.
+- **Quiet Fish** — if you choose Fish, the "Welcome to fish…" banner is
+  suppressed in `~/.config/fish/config.fish` (tagged so uninstall removes it).
 - **Prompt icons** — installs JetBrainsMono Nerd Font on request and puts
   language/git icons into the Starship prompt only when the glyphs are actually
   available.
@@ -48,12 +62,15 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 | **Darky Purple** | **Darky Green** |
 | ![Darky Purple](screenshots/fastfetch-purple.png) | ![Darky Green](screenshots/fastfetch-green.png) |
 
+## Repository contents
 
 | File | What it is |
 |------|------------|
 | `install.sh` | The installer: detects your distro, desktop, shell and terminals, then installs the font, themes every terminal, and sets up fastfetch + Starship + `darky`. |
 | `uninstall.sh` | Reverses everything `install.sh` did and restores your previous terminal. Also supports `--restore-only` and `--help`. |
 | `darky-terminal-state.sh` | Helper module sourced by both scripts. Saves your pre-Darky terminal setup (emulator, Konsole profile, ml4w launcher, colours, and the gsettings/dconf/xfconf values of BlackBox/Tilix/GNOME/XFCE) and restores it. |
+| `tests/` | Headless test suite (`tests/run.sh`) with fake desktop/terminal/package-manager binaries and `os-release` fixtures — runs in throwaway `$HOME`s, never the real system. |
+| `.github/workflows/tests.yml` | CI: syntax + ShellCheck, headless suite, desktop × terminal matrix, and distro-container checks across Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and Void. |
 | `Darky.profile` | Konsole profile: JetBrains Mono 11, blur, margins, 50k scrollback. The installer points it at the chosen theme's colour scheme. |
 | `themes/` | One Konsole colour scheme per theme: `DarkyBlue`, `DarkyOrange`, `DarkyPurple`, `DarkyGreen` and their `…Light` variants (80% opaque background). |
 | `config.jsonc` | Fastfetch config used when you run `fastfetch` manually — logo is the Darky bat (`~/.config/fastfetch/bat.txt`). Shipped as a neutral colour template; the installer rebuilds its key colours into a pale→vivid ramp for the chosen theme. |
@@ -67,8 +84,9 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 > `current-theme`), themes to each terminal's own `darky.*` file, the `darky`
 > command + its copy of the installer/themes to `~/.local/share/darky` and
 > `~/.local/bin/darky`, and optional zsh plugins to `~/.local/share/darky/zsh`.
-> On Plasma the light/dark watcher (`darky-lightdark.sh`) is started from
-> `~/.config/autostart/darky-lightdark.desktop`.
+> On KDE Plasma, GNOME and XFCE the light/dark watcher (`darky-lightdark.sh`)
+> is started from `~/.config/autostart/darky-lightdark.desktop`. Fish's
+> greeting line is tagged `# Darky` in `~/.config/fish/config.fish`.
 
 ## Installation
 
@@ -82,16 +100,30 @@ Scripted install, no questions:
 ./install.sh --theme purple              # or --theme=orange, DARKY_THEME=green
 ./install.sh --theme blue-light          # light variant (also: orange-light, purple-light, green-light)
 ./install.sh --theme light               # light variant of the current/highest theme
-./install.sh --theme auto                # follow Plasma's current light/dark mode
+./install.sh --theme auto                # follow the desktop's current light/dark mode
 ```
 
 | | |
 |---|---|
-| **Distros** | Arch & Arch-based (Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch), Fedora, RHEL-based, Debian/Ubuntu/Kali (+ Mint, Pop!_OS, Elementary), NixOS |
-| **Desktops** | KDE Plasma, Hyprland, and anything else — terminal theming is desktop-independent |
+| **Distros** | Arch & Arch-based (Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch…), Fedora/RHEL (CentOS, Rocky, Alma, Oracle, Amazon Linux, Nobara, Bazzite…), Debian/Ubuntu (Kali, Mint, Pop!_OS, Elementary, Zorin, Deepin, Devuan…), openSUSE/SUSE (Leap, Tumbleweed, SLES), Alpine (postmarketOS), Void, Gentoo/Funtoo, Solus, NixOS |
+| **Desktops** | KDE Plasma, GNOME, XFCE, Hyprland, Cinnamon, MATE, LXQt, LXDE, Sway, COSMIC, Budgie and others — terminal theming is desktop-independent; light/dark auto-sync is supported on KDE Plasma, GNOME and XFCE |
 | **Terminals** | Konsole, Kitty, Alacritty, WezTerm, Foot, Ghostty, BlackBox, Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st — every installed one gets themed |
-| **Shells** | Zsh, Bash, Fish |
+| **Shells** | Zsh, Bash, Fish — Fish's default "Welcome to fish…" greeting is disabled |
 | **Themes** | Blue (default), Orange, Purple, Green, each with a light variant — asked during install |
+
+#### Supported distributions and package managers
+
+| Family | Package manager | Install / refresh command | Notes |
+|--------|-----------------|---------------------------|-------|
+| Arch & derivatives | `pacman` | `pacman -S --needed`, retry `pacman -Sy` | Manjaro, EndeavourOS, Garuda, CachyOS, Artix, Parch… detected via `ID_LIKE=arch` |
+| Fedora / RHEL | `dnf` (`tdnf`, `microdnf` fallback) | `dnf install -y`, retry `dnf makecache --refresh` | Rocky, Alma, CentOS, Oracle, Amazon Linux, Mageia, OpenMandriva, Nobara, Bazzite… |
+| Debian / Ubuntu | `apt` | `apt install -y`, retry `apt update` | Kali, Mint, Pop!_OS, Elementary, Zorin, Deepin, Raspbian, Devuan, Parrot, Neon… |
+| openSUSE / SUSE | `zypper` | `zypper --non-interactive install --auto-agree-with-licenses`, retry `zypper refresh` | Leap, Tumbleweed, SLES, SLED, GeckoLinux… |
+| Alpine | `apk` | `apk add`, retry `apk update` | postmarketOS detected via `ID_LIKE=alpine` |
+| Void Linux | `xbps` | `xbps-install -y`, retry `xbps-install -Sy` | |
+| Gentoo / Funtoo | `emerge` | `emerge --noreplace --quiet`, retry `emaint --auto sync` | package names translated to Gentoo atoms (`app-misc/fastfetch`, `media-fonts/jetbrains-mono`, …) |
+| Solus | `eopkg` | `eopkg install -y`, retry `eopkg update-repo` | |
+| NixOS | declarative | — | packages are collected into a `configuration.nix` snippet instead of installed |
 
 ### Themes
 
@@ -139,6 +171,18 @@ command** — it rewrites its own `darky.*` files, the Konsole profile and the
 fastfetch/Starship colours, and never touches your other settings. A
 non-interactive run (no TTY) installs blue unless `--theme` is given.
 
+### Desktop integration
+
+The same command adapts to whichever desktop is running:
+
+| Desktop | Light/dark detection | Notes |
+|---------|----------------------|-------|
+| KDE Plasma | `ColorScheme` from `kdeglobals`, comparing the active scheme's background luminance (works with `kreadconfig6/5`, or reads the file directly) | KWin blur + window rules for terminals without native transparency; Breeze rounded corners |
+| GNOME | `org.gnome.desktop.interface color-scheme` (`prefer-light`/`prefer-dark`), then `gtk-theme` name; falls back to `GTK_THEME` and `~/.config/gtk-3.0/settings.ini` | Creates a dedicated `Darky` GNOME Terminal profile and makes it the default |
+| XFCE | `xfconf-query -c xsettings -p /Net/ThemeName` (dark theme names like `Greybird-dark`) | Writes the XFCE4-terminal preset and applies colours/glass through `xfconf` |
+| Hyprland | — | Writes `~/.config/hypr/darky.conf` with rounding, blur and opacity rules; sources it from `hyprland.conf` |
+| Cinnamon, MATE, LXQt, LXDE, Sway, COSMIC, Budgie, other | falls back to GNOME's `gsettings` settings when present, otherwise stays dark | terminal theming and fonts work regardless of desktop |
+
 ### Matte glass look (transparent + blur)
 
 Darky gives every supported terminal the same frosted-glass look as the Konsole
@@ -166,7 +210,10 @@ On **KDE Plasma**, the installer enables KWin's Blur effect if it was off
 (remembering the previous value) and adds fixed-id KWin window rules (80% active,
 85% inactive) for terminals without native transparency (`gnome-terminal`,
 `xterm`, `urxvt`, `st`). Rules are updated on every run and removed by
-`uninstall.sh`, which also restores the previous blur-plugin state.
+`uninstall.sh`, which also restores the previous blur-plugin state. On **GNOME**
+and **XFCE** the glass look still comes from each terminal's own transparency
+settings (plus their compositor's blur where available); only KDE and Hyprland
+need installer-written window rules.
 
 On **Hyprland**, `~/.config/hypr/darky.conf` gets a `decoration { blur { ... } }`
 block and an opacity rule for the same terminals (using `windowrule` on 0.53+
@@ -193,18 +240,34 @@ darky theme purple      # switch to any of the eight: blue, orange, purple, gree
 darky theme blue-light  #   blue-light, orange-light, purple-light, green-light
 darky theme light       # switch the current colour to its light variant
 darky theme dark        # switch the current colour back to its dark variant
-darky theme auto        # match Plasma's light/dark mode right now
-darky auto on|off       # follow Plasma's light/dark mode automatically (on/off/status)
+darky theme auto        # match the desktop's light/dark mode right now
+darky auto on|off       # follow the desktop's light/dark mode automatically (on/off/status)
 darky update            # re-apply the active theme
 darky help              # usage
 ```
 
 The active theme is remembered in `~/.config/darky-backup/current-theme`, so
 `light`/`dark`/`auto` always keep your chosen colour (`purple` → `purple-light`).
-On KDE Plasma, `darky auto on` starts a lightweight watcher
-(`darky-lightdark.sh`) from `~/.config/autostart` that checks the Plasma colour
-scheme every 10 seconds (using its background luminance) and switches Darky
-accordingly; the installer offers to enable it during setup.
+On KDE Plasma, GNOME and XFCE, `darky auto on` starts a lightweight watcher
+(`darky-lightdark.sh`) from `~/.config/autostart` that checks the desktop's
+appearance every 10 seconds and switches Darky with `darky theme auto` when it
+changes — KDE reads its colour scheme and luminance, GNOME reads
+`color-scheme`/`gtk-theme`, and XFCE reads its GTK theme name. The installer
+offers to enable it during setup.
+
+### Fish shell
+
+If you choose Fish, Darky writes to `~/.config/fish/config.fish` only the lines
+it needs (Starship init, the fastfetch startup line, `~/.local/bin` on PATH) and
+appends:
+
+```fish
+set -g fish_greeting ""  # Darky
+```
+
+That suppresses the "Welcome to fish, the friendly interactive shell" banner on
+every new shell; the `# Darky` tag lets `uninstall.sh` remove exactly that line.
+Your own fish settings are left untouched.
 
 ### Prompt icons (Nerd Font)
 
@@ -231,8 +294,6 @@ features built in.
 
 ### Manual installation
 
-### Manual installation
-
 #### 1. Font
 
 ```bash
@@ -242,10 +303,25 @@ sudo dnf install jetbrains-mono-fonts-all
 # Arch / Arch-based
 sudo pacman -S ttf-jetbrains-mono
 
+# openSUSE / SUSE
+sudo zypper install jetbrains-mono-fonts
+
+# Alpine
+sudo apk add font-jetbrains-mono
+
+# Void
+sudo xbps-install -y font-jetbrains-mono
+
+# Gentoo
+sudo emerge --noreplace --quiet media-fonts/jetbrains-mono
+
+# Solus
+sudo eopkg install font-jetbrains-mono-ttf
+
 # NixOS (declarative; needs a rebuild)
 #   fonts.packages = with pkgs; [ jetbrains-mono ];
 
-# Ubuntu / Debian / Kali / NixOS (or any distro, no package needed)
+# Ubuntu / Debian / Kali (or any distro, no package needed)
 curl -fsSL https://download.jetbrains.com/fonts/JetBrainsMono-2.304.zip -o /tmp/JetBrainsMono.zip
 unzip -oq /tmp/JetBrainsMono.zip -d /tmp/JetBrainsMono
 mkdir -p ~/.local/share/fonts/JetBrainsMono
@@ -367,6 +443,21 @@ sudo pacman -S fastfetch
 # If it is not in your repos (older mirrors / AUR-only setups):
 #   yay -S fastfetch
 
+# openSUSE / SUSE
+sudo zypper install fastfetch
+
+# Alpine
+sudo apk add fastfetch
+
+# Void
+sudo xbps-install -y fastfetch
+
+# Gentoo
+sudo emerge --noreplace --quiet app-misc/fastfetch
+
+# Solus
+sudo eopkg install fastfetch
+
 # NixOS
 #   environment.systemPackages = with pkgs; [ fastfetch ];
 
@@ -434,12 +525,13 @@ echo 'eval "$(starship init bash)"' >> ~/.bashrc
 echo 'starship init fish | source' >> ~/.config/fish/config.fish
 ```
 
-> `install.sh` installs the prompt in three steps: your distro package, then the
-> official `starship.rs` script, and finally the official GitHub release binary
-> (installed to `~/.local/bin` when no package exists). On NixOS none of that
-> runs — the script only names `pkgs.starship` and copies the config, since
-> packages there are declarative. The init line is added to the right file per
-> shell — `~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`.
+> `install.sh` installs the prompt in three steps: your distro package (through
+> whichever native manager is detected), then the official `starship.rs`
+> script, and finally the official GitHub release binary (installed to
+> `~/.local/bin` when no package exists). On NixOS none of that runs — the
+> script only names `pkgs.starship` and copies the config, since packages there
+> are declarative. The init line is added to the right file per shell —
+> `~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`.
 
 ### Hyprland notes
 
@@ -455,8 +547,9 @@ parts instead of failing on them:
   repository is involved.
 - **Font**: JetBrains Mono is installed system-wide via `fc-list`, and each
   terminal's own config gets `font_family JetBrains Mono` / `normal = { family = ... }`.
-- **Fish**: if you pick Fish, `starship init fish` and the fastfetch startup line
-  are written to `~/.config/fish/config.fish` (not to `.bashrc`).
+- **Fish**: if you pick Fish, `starship init fish`, the fastfetch startup line
+  and the empty `fish_greeting` line are written to
+  `~/.config/fish/config.fish` (not to `.bashrc`).
 - If you use a different compositor, everything except the rounding step still applies.
 
 ```bash
@@ -562,13 +655,15 @@ back while the rest of the config stays as it is.
 `--restore-only` is handy if you want your old terminal back but keep Darky's
 fastfetch/starship setup. It never deletes anything.
 
-Uninstalling also stops the Plasma light/dark watcher, removes
-`~/.config/autostart/darky-lightdark.desktop`, `~/.local/bin/darky`,
-`~/.local/share/darky` (including the downloaded zsh plugins) and the `# Darky`
-lines from your shell rc files — including the fastfetch/starship/PATH lines
+Uninstalling also stops the desktop light/dark watcher (KDE Plasma, GNOME or
+XFCE), removes `~/.config/autostart/darky-lightdark.desktop`,
+`~/.local/bin/darky`, `~/.local/share/darky` (including the downloaded zsh
+plugins) and the `# Darky` lines from your shell rc files — including the
+fastfetch/starship/PATH lines, zsh plugin lines and the Fish greeting line,
 even when no shell migration happened. System packages and the user-local Nerd
 Font in `~/.local/share/fonts/JetBrainsMonoNerdFont` are kept, so you can delete
-that folder yourself if you don't want the font anymore.
+that folder yourself if you don't want the font anymore. On Gentoo package names
+are translated to their atoms when removing packages.
 
 ### Arch notes
 
@@ -621,14 +716,60 @@ wrapped so that a failure only prints a `[WARN]` line and the run continues:
 - a package missing from the repo, a mirror down, no network, `chsh` denied,
   a config file that cannot be written — all warn and move on;
 - each package install retries once after refreshing the package metadata
-  (`pacman -Sy` / `dnf makecache` / `apt update`) before giving up on that package
-  (NixOS installs nothing, so there is nothing to retry there);
+  (`pacman -Sy`, `dnf makecache --refresh`, `apt update`, `zypper refresh`,
+  `apk update`, `xbps-install -Sy`, `emaint --auto sync`, `eopkg update-repo`)
+  before giving up on that package (NixOS installs nothing, so there is nothing
+  to retry there);
 - if your chosen shell cannot be installed, the installer falls back to Bash
   instead of stopping;
-- the only hard stops are an unsupported distro and a failed `git clone`,
+- the only hard stops are an unsupported distro (obscure systems such as Qubes
+  OS are not classified), a failed `git clone`, and a missing `git` binary,
   because nothing else can work without them;
 - no prompt can trap you in a loop: every question accepts `y`/`n`/empty and
   returns to the caller.
+
+## Tests and CI
+
+Everything can be verified headlessly, without root, without touching your real
+`$HOME`, and without a network:
+
+```bash
+bash tests/run.sh
+```
+
+- **`tests/fakebin/`** — fake terminals (Konsole, Kitty, Alacritty, WezTerm,
+  Foot, Ghostty, BlackBox, Tilix, GNOME Terminal, XFCE4-terminal, Terminator,
+  Xterm/urxvt/st) and fake desktop tools (`gsettings`, `dconf`, `xfconf-query`,
+  `hyprctl`, `kwriteconfig`/`kreadconfig`).
+- **`tests/fixtures/`** — `os-release` fixtures for every supported distro
+  family and a package-manager expectation table (`matrix.tsv`).
+- Individual suites: `test-desktop.sh` (desktop detection, GNOME/XFCE/Plasma
+  light/dark, watcher + `darky theme auto`), `test-distros.sh` (detection and
+  install/remove dispatch for pacman, dnf, apt, zypper, apk, xbps, emerge,
+  eopkg and NixOS), `test-fish.sh` (greeting suppression, syntax, uninstall
+  cleanup), `test-matrix.sh` (desktop × terminal matrix), plus
+  `test-install-glass.sh`, `test-kwin.sh`, `test-hypr.sh`, `test-retheme.sh`,
+  `test-uninstall-glass.sh` and `test-zoxide-guard.sh`.
+
+[`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs on every push
+and pull request:
+
+1. `bash -n` and ShellCheck on the scripts;
+2. the full headless suite on Ubuntu;
+3. a desktop × terminal matrix job for KDE, GNOME, XFCE and Hyprland with
+   representative terminals for each;
+4. distro-container checks (Ubuntu 24.04, Debian 12, Fedora, Arch, openSUSE
+   Tumbleweed, Alpine and Void) that run the syntax check and
+   `tests/test-distros.sh`, verifying distro detection against the container's
+   real `/etc/os-release` in addition to the fixture table.
+
+The matrix is easy to run for a single combo while debugging:
+
+```bash
+DARKY_TEST_DESKTOP=gnome DARKY_TEST_TERMINALS="gnome-terminal kitty" \
+  bash tests/test-matrix.sh
+DARKY_EXPECT_PM=apt bash tests/test-distros.sh
+```
 
 ## License
 

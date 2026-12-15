@@ -1,0 +1,15 @@
+arch	arch	pacman	pacman -S --needed --noconfirm fastfetch
+manjaro	manjaro	pacman	pacman -S --needed --noconfirm fastfetch
+fedora	fedora	dnf	dnf install -y fastfetch
+rocky	rocky	dnf	dnf install -y fastfetch
+debian	debian	apt	apt install -y fastfetch
+ubuntu	ubuntu	apt	apt install -y fastfetch
+mint	mint	apt	apt install -y fastfetch
+opensuse	opensuse	zypper	zypper --non-interactive install --auto-agree-with-licenses fastfetch
+sles	sles	zypper	zypper --non-interactive install --auto-agree-with-licenses fastfetch
+alpine	alpine	apk	apk add fastfetch
+postmarketos	postmarketos	apk	apk add fastfetch
+void	void	xbps	xbps-install -y fastfetch
+gentoo	gentoo	emerge	emerge --noreplace --quiet app-misc/fastfetch
+funtoo	funtoo	emerge	emerge --noreplace --quiet app-misc/fastfetch
+solus	solus	eopkg	eopkg install -y fastfetch

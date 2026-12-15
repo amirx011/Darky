@@ -1,0 +1,108 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Syntax & ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax check
+        run: |
+          bash -n install.sh uninstall.sh darky-terminal-state.sh
+          bash -n tests/*.sh tests/fakebin/*
+      - name: ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -S warning -x -f gcc install.sh uninstall.sh darky-terminal-state.sh
+          shellcheck -S error -x -f gcc tests/*.sh tests/fakebin/*
+
+  unit:
+    name: Headless test suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shells used by tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fish zsh
+      - name: Run tests
+        run: bash tests/run.sh
+
+  desktop-terminal-matrix:
+    name: ${{ matrix.desktop }} · ${{ matrix.terminals }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - desktop: kde
+            terminals: konsole,kitty,gnome-terminal,xterm,st
+          - desktop: gnome
+            terminals: gnome-terminal,kitty,tilix,terminator,xterm
+          - desktop: xfce
+            terminals: xfce4-terminal,kitty,urxvt,terminator,xterm
+          - desktop: hyprland
+            terminals: kitty,ghostty,foot,alacritty,wezterm,st
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run desktop/terminal matrix
+        env:
+          DARKY_TEST_DESKTOP: ${{ matrix.desktop }}
+          DARKY_TEST_TERMINALS: ${{ matrix.terminals }}
+        run: bash tests/test-matrix.sh
+
+  distro-containers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+            prep: apt-get update && apt-get install -y bash coreutils gawk sed grep
+            expect_pm: apt
+          - name: Debian 12
+            image: debian:12
+            prep: apt-get update && apt-get install -y bash coreutils gawk sed grep
+            expect_pm: apt
+          - name: Fedora
+            image: fedora:latest
+            prep: dnf install -y bash coreutils gawk sed grep
+            expect_pm: dnf
+          - name: Arch Linux
+            image: archlinux:latest
+            prep: pacman -Sy --noconfirm bash coreutils gawk sed grep
+            expect_pm: pacman
+          - name: openSUSE Tumbleweed
+            image: opensuse/tumbleweed
+            prep: zypper --non-interactive --gpg-auto-import-keys refresh && zypper --non-interactive --auto-agree-with-licenses install bash coreutils gawk sed grep
+            expect_pm: zypper
+          - name: Alpine Linux
+            image: alpine:3.20
+            prep: apk add --no-cache bash coreutils gawk sed grep
+            expect_pm: apk
+          - name: Void Linux
+            image: voidlinux/voidlinux
+            prep: xbps-install -Sy bash coreutils gawk sed grep
+            expect_pm: xbps
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests inside ${{ matrix.name }}
+        env:
+          EXPECT_PM: ${{ matrix.expect_pm }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            -e DARKY_EXPECT_PM="$EXPECT_PM" \
+            ${{ matrix.image }} \
+            sh -c '${{ matrix.prep }} && bash -n install.sh uninstall.sh darky-terminal-state.sh && bash tests/test-distros.sh'

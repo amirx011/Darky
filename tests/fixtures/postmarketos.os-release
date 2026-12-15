@@ -1,0 +1,3 @@
+ID=postmarketos
+ID_LIKE=alpine
+PRETTY_NAME="postmarketOS"
