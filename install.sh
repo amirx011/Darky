@@ -568,6 +568,13 @@ DARKY_GLASS_INACTIVE_OPACITY="0.90"
 DARKY_GLASS_INACTIVE_PERCENT="90"
 DARKY_GLASS_BLUR_STRENGTH="8"
 
+# Darky Terminal (the Tauri app) starts with the same matte glass look. The
+# installer asks for a look preset and writes ~/.config/darky-terminal/config.json,
+# so the app opens with the chosen theme even before it is launched once.
+DARKY_TERMINAL_PRESET="matte"
+DARKY_TERMINAL_OPACITY="0.88"
+DARKY_TERMINAL_PRESET_CHOSEN=0
+
 # Fixed KWin window-rule ids for terminals without native transparency.
 # Kept stable so re-runs update the same rule and uninstall can find it.
 DARKY_KWIN_GLASS_RULES=(
@@ -1674,6 +1681,233 @@ choose_theme() {
         esac
     done
     success "Theme selected: ${DARKY_THEME_NAME}"
+}
+
+# ─── Darky Terminal config (Tauri app) ─────────
+# The app is a standalone terminal (Tauri + xterm.js) that reads the selected
+# theme and look preset from ~/.config/darky-terminal/config.json.
+darky_terminal_config_path() {
+    printf '%s/darky-terminal/config.json' "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
+
+resolve_terminal_preset() {
+    case "${1,,}" in
+        matte|matte-glass|default) printf 'matte' ;;
+        glass|clear)                printf 'glass' ;;
+        solid|opaque)               printf 'solid' ;;
+        *) return 1 ;;
+    esac
+}
+
+terminal_preset_name() {
+    case "${1:-matte}" in
+        glass) printf 'Glass' ;;
+        solid) printf 'Solid' ;;
+        *)     printf 'Matte glass' ;;
+    esac
+}
+
+terminal_preset_opacity() {
+    case "${1:-matte}" in
+        glass) printf '0.80' ;;
+        solid) printf '1.0' ;;
+        *)     printf '0.88' ;;
+    esac
+}
+
+terminal_preset_percent() {
+    case "${1:-matte}" in
+        glass) printf '80' ;;
+        solid) printf '100' ;;
+        *)     printf '88' ;;
+    esac
+}
+
+# Ask which Darky Terminal look to apply. `--terminal-preset <name>` skips it;
+# non-interactive runs keep the matte default (or an existing app config).
+choose_terminal_preset() {
+    if [ "$DARKY_TERMINAL_PRESET_CHOSEN" -eq 1 ]; then
+        DARKY_TERMINAL_OPACITY="$(terminal_preset_opacity "$DARKY_TERMINAL_PRESET")"
+        info "Darky Terminal look: $(terminal_preset_name "$DARKY_TERMINAL_PRESET") ($(terminal_preset_percent "$DARKY_TERMINAL_PRESET")%)."
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        DARKY_TERMINAL_OPACITY="$(terminal_preset_opacity "$DARKY_TERMINAL_PRESET")"
+        info "Non-interactive run — Darky Terminal look: $(terminal_preset_name "$DARKY_TERMINAL_PRESET")."
+        return 0
+    fi
+
+    echo ""
+    echo -e "${BOLD}━━━ Darky Terminal look ━━━${RESET}"
+    echo ""
+    echo "  1) Matte glass  88% opaque — subtle transparency (default)"
+    echo "  2) Glass        80% opaque — more see-through"
+    echo "  3) Solid        100% opaque — no transparency"
+    echo ""
+    local ans
+    while true; do
+        if ! read -rp "$(echo -e "${BOLD}Pick a look [1-3 / matte / glass / solid, Enter = matte]:${RESET} ")" ans; then
+            ans=""
+        fi
+        case "${ans,,}" in
+            ""|1|matte|m)      DARKY_TERMINAL_PRESET="matte" ;;
+            2|glass|clear|g)   DARKY_TERMINAL_PRESET="glass" ;;
+            3|solid|opaque|s)  DARKY_TERMINAL_PRESET="solid" ;;
+            *) echo "Please enter 1-3, or matte / glass / solid."; continue ;;
+        esac
+        break
+    done
+    DARKY_TERMINAL_PRESET_CHOSEN=1
+    DARKY_TERMINAL_OPACITY="$(terminal_preset_opacity "$DARKY_TERMINAL_PRESET")"
+    success "Darky Terminal look: $(terminal_preset_name "$DARKY_TERMINAL_PRESET")"
+}
+
+apply_darky_terminal_config() {
+    local mode="${1:-full}"
+    local cfg
+    cfg="$(darky_terminal_config_path)"
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn "Darky Terminal: python3 is missing — skipping config."
+        return 0
+    fi
+    mkdir -p "$(dirname "$cfg")" 2>/dev/null || {
+        warn "Darky Terminal: could not create $(dirname "$cfg")."
+        return 0
+    }
+    if [ "$mode" = "full" ] && [ -f "$cfg" ]; then
+        backup_once "$cfg"
+    fi
+    DARKY_TC_CFG="$cfg" \
+    DARKY_TC_MODE="$mode" \
+    DARKY_TC_THEME="$DARKY_THEME" \
+    DARKY_TC_PRESET="$DARKY_TERMINAL_PRESET" \
+    DARKY_TC_OPACITY="$DARKY_TERMINAL_OPACITY" \
+    DARKY_TC_PRESET_CHOSEN="$DARKY_TERMINAL_PRESET_CHOSEN" \
+    DARKY_TC_FONT="${DARKY_FONT_FAMILY:-JetBrains Mono}" \
+    python3 - <<'PY' 2>/dev/null
+import json
+import os
+
+path = os.environ["DARKY_TC_CFG"]
+mode = os.environ["DARKY_TC_MODE"]
+existed = False
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+            existed = True
+    except Exception:
+        data = {}
+
+defaults = {
+    "theme": os.environ["DARKY_TC_THEME"],
+    "preset": os.environ["DARKY_TC_PRESET"],
+    "opacity": float(os.environ["DARKY_TC_OPACITY"]),
+    "fontFamily": os.environ["DARKY_TC_FONT"],
+    "fontSize": 13,
+    "lineHeight": 1.2,
+    "padding": 14,
+    "cursorStyle": "block",
+    "cursorBlink": True,
+    "shell": "",
+}
+for key, value in defaults.items():
+    data.setdefault(key, value)
+
+data["theme"] = os.environ["DARKY_TC_THEME"]
+if mode == "full":
+    explicit = os.environ.get("DARKY_TC_PRESET_CHOSEN") == "1"
+    if explicit or not existed:
+        data["preset"] = os.environ["DARKY_TC_PRESET"]
+        data["opacity"] = float(os.environ["DARKY_TC_OPACITY"])
+
+tmp = path + ".darky-tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        warn "Darky Terminal: could not write ${cfg}."
+        return 0
+    fi
+    if [ "$mode" = "full" ]; then
+        success "Darky Terminal config written: ${DARKY_THEME_NAME} · $(terminal_preset_name "$DARKY_TERMINAL_PRESET")."
+    else
+        info "Darky Terminal theme updated: ${DARKY_THEME_NAME}."
+    fi
+    return 0
+}
+
+# ─── Step 7b: build + install the Darky Terminal app ───
+# The Tauri app lives in terminal/ and is optional: prebuilt binaries are
+# installed silently, while an interactive run can ask to build it in place.
+# Never blocks a headless/scripted install.
+install_darky_terminal_app() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 7b: Darky Terminal app ━━━${RESET}"
+
+    local app_installer="$SCRIPT_DIR/terminal/install.sh"
+    local app_bin="$HOME/.local/bin/darky-terminal"
+    local built="$SCRIPT_DIR/terminal/src-tauri/target/release/darky-terminal"
+
+    if [ ! -f "$app_installer" ]; then
+        info "terminal/install.sh not found — skipping Darky Terminal app."
+        return 0
+    fi
+
+    if [ -x "$built" ]; then
+        info "Installing the built Darky Terminal binary..."
+        if bash "$app_installer" --no-build; then
+            success "Darky Terminal installed to ${app_bin}."
+        else
+            warn "Could not install the built Darky Terminal binary."
+        fi
+        return 0
+    fi
+
+    if [ -x "$app_bin" ]; then
+        info "Darky Terminal is already installed at ${app_bin}."
+        info "Rebuild/update later with: bash ${app_installer}"
+        return 0
+    fi
+
+    if [ ! -t 0 ]; then
+        info "Darky Terminal app is not built yet — skipping."
+        info "Build it later with: bash ${app_installer}"
+        return 0
+    fi
+
+    local missing=() tool pkg
+    for tool in cargo npm pkg-config; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    if command -v pkg-config >/dev/null 2>&1; then
+        for pkg in webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup-3.0 gtk+-3.0; do
+            pkg-config --exists "$pkg" 2>/dev/null || missing+=("$pkg")
+        done
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        warn "Darky Terminal build tools/libraries are missing: ${missing[*]}"
+        info "Install the Tauri v2 Linux dependencies (see terminal/install.sh --help)."
+        info "Then build it with: bash ${app_installer}"
+        return 0
+    fi
+
+    if ask "  Build and install the Darky Terminal app now? (first build can take a few minutes)"; then
+        if bash "$app_installer"; then
+            success "Darky Terminal installed to ${app_bin}."
+        else
+            warn "Darky Terminal build failed — you can retry later with: bash ${app_installer}"
+        fi
+    else
+        warn "Skipped the Darky Terminal app build (run later: bash ${app_installer})."
+    fi
+    return 0
 }
 
 # Konsole: one colour scheme per theme + a profile that points at it.
@@ -4193,13 +4427,18 @@ retheme_main() {
     detect_font_family
     detect_terminals
 
-    if [ ${#TERMINALS[@]} -eq 0 ]; then
+    local dt_cfg dt_present=0
+    dt_cfg="$(darky_terminal_config_path)"
+    [ -f "$dt_cfg" ] && dt_present=1
+    if [ ${#TERMINALS[@]} -eq 0 ] && [ "$dt_present" -eq 0 ]; then
         warn "No supported terminal found — nothing to re-theme."
         return 0
     fi
 
     info "Switching to ${DARKY_THEME_NAME}..."
-    run_terminal_writers
+    if [ ${#TERMINALS[@]} -gt 0 ]; then
+        run_terminal_writers
+    fi
     run_step "desktop glass" apply_desktop_glass
     if [[ "$DESKTOP" == "hyprland" ]]; then
         run_step "hyprland config" apply_hyprland_config
@@ -4211,6 +4450,9 @@ retheme_main() {
         run_step "fastfetch theme" apply_fastfetch_theme
     fi
     run_step "starship palette" apply_starship_palette
+    if [ "$dt_present" -eq 1 ]; then
+        run_step "darky terminal config" apply_darky_terminal_config theme
+    fi
 
     darky_write_current_theme "$DARKY_THEME" || warn "Could not record the active theme."
     success "Theme switched to ${DARKY_THEME_NAME}."
@@ -4593,6 +4835,10 @@ Options:
                    green. Light: blue-light, orange-light, purple-light,
                    green-light. Also: light, dark (variant of the current
                    theme) and auto (follow the desktop's light/dark mode).
+  --terminal-preset <name>
+                   Darky Terminal surface preset: matte (88%, default), glass
+                   (80%) or solid (100%). Written to
+                   ~/.config/darky-terminal/config.json.
   --retheme        Re-apply the theme only, without installing or asking
                    anything. This is what the `darky` command runs.
   -h, --help       Show this help and exit
@@ -4602,9 +4848,13 @@ Examples:
   ./install.sh --theme purple        # installs the Dracula purple theme
   ./install.sh --theme=orange        # same, other spelling
   ./install.sh --theme blue-light    # light variant of the blue theme
+  ./install.sh --terminal-preset glass  # more see-through Darky Terminal
 
 Without --theme, the installer asks. A non-interactive run (no TTY, e.g. in a
 script) installs the default blue theme instead of waiting for input.
+
+The Tauri-based Darky Terminal app in terminal/ is built and installed on
+request (or later with: bash terminal/install.sh).
 EOF
 }
 
@@ -4631,6 +4881,24 @@ parse_args() {
                 set_theme_palette "$_tn2" \
                     || error "Unknown theme '$1'. Use: blue, orange, purple, green (or a -light variant)."
                 DARKY_THEME_CHOSEN=1
+                ;;
+            --terminal-preset=*)
+                local _tp
+                _tp="$(resolve_terminal_preset "${1#*=}")" \
+                    || error "Unknown terminal preset '${1#*=}'. Use: matte, glass or solid."
+                DARKY_TERMINAL_PRESET="$_tp"
+                DARKY_TERMINAL_OPACITY="$(terminal_preset_opacity "$_tp")"
+                DARKY_TERMINAL_PRESET_CHOSEN=1
+                ;;
+            --terminal-preset)
+                shift
+                [ $# -gt 0 ] || error "--terminal-preset needs a value: matte, glass or solid."
+                local _tp2
+                _tp2="$(resolve_terminal_preset "$1")" \
+                    || error "Unknown terminal preset '$1'. Use: matte, glass or solid."
+                DARKY_TERMINAL_PRESET="$_tp2"
+                DARKY_TERMINAL_OPACITY="$(terminal_preset_opacity "$_tp2")"
+                DARKY_TERMINAL_PRESET_CHOSEN=1
                 ;;
             -h|--help)
                 usage
@@ -4666,17 +4934,20 @@ main() {
 
     # Needs the repo (themes/) but nothing else, so it runs before any writes.
     choose_theme
+    choose_terminal_preset
 
     # Everything below is optional: a failing step warns and the run continues.
     run_step "shell"            install_shell            # Step 0
     run_step "font"             install_fonts            # Step 1 + 1b — Mono + Nerd Font
     run_step "rounded corners"  install_rounded_corners  # Step 2 — KDE/Hyprland only
     run_step "terminal theme"   install_terminal_theme   # Step 3 — any terminal
+    run_step "darky terminal"   apply_darky_terminal_config full  # Tauri app config
     run_step "desktop glass"    apply_desktop_glass      # KDE/KWin blur + opacity rules
     run_step "fastfetch"        install_fastfetch        # Step 4
     run_step "starship"         install_starship         # Step 5
     run_step "zsh plugins"      install_zsh_plugins      # Step 6 — zsh only
     run_step "darky command"    install_darky_cli        # Step 7 — ~/.local/bin/darky
+    run_step "darky terminal app" install_darky_terminal_app # Step 7b — Tauri app
     run_step "light/dark sync"  install_darky_autoswitch # Step 8 — Plasma only
 
     cleanup

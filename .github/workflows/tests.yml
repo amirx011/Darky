@@ -16,13 +16,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Bash syntax check
         run: |
-          bash -n install.sh uninstall.sh darky-terminal-state.sh
+          bash -n install.sh uninstall.sh darky-terminal-state.sh terminal/install.sh
           bash -n tests/*.sh tests/fakebin/*
       - name: ShellCheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck -S warning -x -f gcc install.sh uninstall.sh darky-terminal-state.sh
+          shellcheck -S warning -x -f gcc install.sh uninstall.sh darky-terminal-state.sh terminal/install.sh
           shellcheck -S error -x -f gcc tests/*.sh tests/fakebin/*
 
   unit:
@@ -36,6 +36,33 @@ jobs:
           sudo apt-get install -y fish zsh
       - name: Run tests
         run: bash tests/run.sh
+
+  terminal:
+    name: Darky Terminal (Tauri)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: terminal/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
+            libsoup-3.0-dev libgtk-3-dev librsvg2-dev libxdo-dev \
+            libssl-dev build-essential curl wget file
+      - name: Rust PTY/core tests
+        run: cargo test --manifest-path terminal/core/Cargo.toml --locked
+      - name: Frontend and Tauri build
+        working-directory: terminal
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run tauri -- build --no-bundle
 
   desktop-terminal-matrix:
     name: ${{ matrix.desktop }} · ${{ matrix.terminals }}

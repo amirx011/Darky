@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Darky Terminal</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span class="brand-mark" aria-hidden="true">◢</span>
+          <span class="brand-name">Darky</span>
+          <span id="theme-pill" class="theme-pill">آبی</span>
+        </div>
+        <div id="tabs" class="tabs" role="tablist"></div>
+        <button id="new-tab" class="icon-button" title="تب جدید (Ctrl+Shift+T)" aria-label="تب جدید">+</button>
+        <div class="topbar-spacer" data-tauri-drag-region></div>
+        <button id="settings-toggle" class="icon-button" title="تنظیمات (Ctrl+,)" aria-label="تنظیمات">⚙</button>
+        <div class="window-controls">
+          <button id="win-min" class="win-button" title="کوچک کردن" aria-label="کوچک کردن">─</button>
+          <button id="win-max" class="win-button" title="بزرگ کردن" aria-label="بزرگ کردن">□</button>
+          <button id="win-close" class="win-button close" title="بستن" aria-label="بستن">✕</button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <main id="terminals" class="terminals"></main>
+        <aside id="settings" class="settings" hidden>
+          <div class="settings-head">
+            <div>
+              <h2>ظاهر</h2>
+              <p class="muted">تم، شفافیت و تنظیمات ترمینال</p>
+            </div>
+            <button id="settings-close" class="icon-button" aria-label="بستن تنظیمات">✕</button>
+          </div>
+          <div class="settings-body">
+            <section class="setting-group">
+              <h3>تم رنگی</h3>
+              <div id="theme-grid" class="theme-grid"></div>
+            </section>
+
+            <section class="setting-group">
+              <h3>پس‌زمینه</h3>
+              <div id="look-grid" class="look-grid"></div>
+              <label class="range-row">
+                <span>شفافیت <em id="opacity-value">۸۸٪</em></span>
+                <input id="opacity-input" type="range" min="0.60" max="1" step="0.01" />
+              </label>
+            </section>
+
+            <section class="setting-group">
+              <h3>فونت</h3>
+              <label class="field">
+                <span>خانوادهٔ فونت</span>
+                <select id="font-family">
+                  <option value="JetBrainsMono Nerd Font">JetBrainsMono Nerd Font</option>
+                  <option value="JetBrains Mono">JetBrains Mono</option>
+                  <option value="monospace">مونواسپیس سیستم</option>
+                </select>
+              </label>
+              <label class="range-row">
+                <span>اندازهٔ فونت <em id="font-size-value">۱۳px</em></span>
+                <input id="font-size" type="range" min="10" max="22" step="1" />
+              </label>
+              <label class="range-row">
+                <span>ارتفاع خط <em id="line-height-value">۱٫۲</em></span>
+                <input id="line-height" type="range" min="1" max="1.6" step="0.05" />
+              </label>
+              <label class="range-row">
+                <span>حاشیهٔ داخلی <em id="padding-value">۱۴px</em></span>
+                <input id="padding" type="range" min="0" max="28" step="1" />
+              </label>
+            </section>
+
+            <section class="setting-group">
+              <h3>ترمینال</h3>
+              <label class="field">
+                <span>نشانگر</span>
+                <select id="cursor-style">
+                  <option value="block">بلوکی</option>
+                  <option value="bar">خطی</option>
+                  <option value="underline">زیرخط</option>
+                </select>
+              </label>
+              <label class="check-row">
+                <input id="cursor-blink" type="checkbox" />
+                <span>چشمک‌زدن نشانگر</span>
+              </label>
+              <label class="field">
+                <span>شل سفارشی <small>(خالی = ‎$SHELL)</small></span>
+                <input id="shell" type="text" placeholder="/bin/zsh" spellcheck="false" dir="ltr" />
+              </label>
+            </section>
+
+            <div class="settings-actions">
+              <button id="reset-settings" class="secondary-button">بازگشت به پیش‌فرض‌ها</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <footer class="statusbar">
+        <span id="status-theme">Darky Blue</span>
+        <span class="dot">·</span>
+        <span id="status-look">شیشه‌ای مات ۸۸٪</span>
+        <span class="status-spacer"></span>
+        <span class="hint">Ctrl+Shift+T تب جدید · Ctrl+Shift+W بستن تب · Ctrl+Shift+C/V کپی/جای‌گذاری · Ctrl+, تنظیمات</span>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

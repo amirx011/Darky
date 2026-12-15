@@ -772,6 +772,66 @@ remove_darky_configs() {
     return 0
 }
 
+# ─── Step 4c: Darky Terminal app + config ─────
+remove_darky_terminal() {
+    echo ""
+    echo -e "${BOLD}━━━ Step 4c: Darky Terminal app ━━━${RESET}"
+
+    local cfg_dir cfg backup
+    cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/darky-terminal"
+    cfg="$cfg_dir/config.json"
+    backup="${cfg}.darky-backup"
+    local app_bin="$HOME/.local/bin/darky-terminal"
+    local desktop="$HOME/.local/share/applications/darky-terminal.desktop"
+    local icon_dir="$HOME/.local/share/icons/hicolor"
+
+    local found=0
+    [ -f "$cfg" ] && found=1
+    [ -f "$backup" ] && found=1
+    [ -e "$app_bin" ] && found=1
+    [ -f "$desktop" ] && found=1
+    [ -f "$icon_dir/128x128/apps/darky-terminal.png" ] && found=1
+    [ -f "$icon_dir/512x512/apps/darky-terminal.png" ] && found=1
+
+    if [ "$found" -eq 0 ]; then
+        info "No Darky Terminal app or config found. Skipping."
+        return 0
+    fi
+
+    if ! ask "  Remove Darky Terminal config and installed app files?"; then
+        warn "Skipped Darky Terminal cleanup."
+        return 0
+    fi
+
+    rm -f "$cfg" 2>/dev/null || true
+    if [ -f "$backup" ]; then
+        if mv "$backup" "$cfg" 2>/dev/null; then
+            success "Previous Darky Terminal config restored."
+        else
+            warn "Could not restore ${cfg}.darky-backup."
+        fi
+    else
+        rmdir "$cfg_dir" 2>/dev/null || true
+    fi
+
+    rm -f "$app_bin" 2>/dev/null || true
+    if [ -f "$desktop" ] && grep -qF 'darky-terminal' "$desktop" 2>/dev/null; then
+        rm -f "$desktop" 2>/dev/null || true
+    fi
+    rm -f "$icon_dir/128x128/apps/darky-terminal.png" 2>/dev/null || true
+    rm -f "$icon_dir/512x512/apps/darky-terminal.png" 2>/dev/null || true
+
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t "$icon_dir" >/dev/null 2>&1 || true
+    fi
+
+    success "Darky Terminal config and app files removed."
+    return 0
+}
+
 # ─── Step 5: Restore original shell ───────────
 remove_shell() {
     echo ""
@@ -1043,6 +1103,7 @@ main() {
     run_step "starship"         remove_starship           # Step 3
     run_step "darky configs"    remove_darky_configs      # Step 4
     run_step "darky command"    remove_darky_cli          # Step 4b
+    run_step "darky terminal"   remove_darky_terminal     # Step 4c — Tauri app + config
     run_step "shell restore"    remove_shell              # Step 5
     run_step "hyprland config"  remove_hyprland_config    # Step 6 — Hyprland only
     run_step "terminal restore" restore_terminal_setup    # Step 7 — previous terminal

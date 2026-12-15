@@ -23,6 +23,10 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 - **One command, everything themed** — the 16 ANSI colours of every installed
   emulator, the Konsole profile, the Starship prompt and fastfetch all switch
   together.
+- **Darky Terminal app** — a real terminal emulator built with Tauri v2 +
+  xterm.js and a Rust PTY backend in `terminal/`, with tabs, transparent matte
+  glass, all eight themes, selectable look presets and a Persian RTL settings
+  panel. The installer asks which theme and surface preset it should start with.
 - **Matte glass everywhere** — every supported terminal gets an 88% opaque,
   blurred look where the terminal or compositor supports it (Konsole, Kitty,
   Alacritty, WezTerm, Ghostty, Foot, BlackBox, Tilix, Terminator, XFCE4-terminal,
@@ -82,6 +86,7 @@ colourful wallpaper makes the frosted glass stand out most.
 | `config-startup.jsonc` | Fastfetch config used for the startup line — also shows the Darky bat logo from `bat.txt`. |
 | `bat.txt` | The Darky bat logo (referenced by both fastfetch configs). |
 | `starship.toml` | Starship prompt configuration, with all eight palettes included. With a Nerd Font the language/git symbols are replaced with icons (only glyphs the font really has). |
+| `terminal/` | **Darky Terminal** — the Tauri v2 + xterm.js app (`src/`), Rust PTY/config core (`core/`, `src-tauri/`), presets for all eight palettes and three glass looks, icons, and `install.sh` to build/install it per-user. |
 | `screenshots/` | Preview images used in this README (one fastfetch shot per theme). |
 
 > The scripts keep their runtime files outside the repo: backups go to
@@ -106,7 +111,13 @@ Scripted install, no questions:
 ./install.sh --theme blue-light          # light variant (also: orange-light, purple-light, green-light)
 ./install.sh --theme light               # light variant of the current/highest theme
 ./install.sh --theme auto                # follow the desktop's current light/dark mode
+./install.sh --theme blue --terminal-preset glass  # Darky Terminal look preset
 ```
+
+`--terminal-preset` accepts `matte` (88%, default), `glass` (80%) or `solid`
+(100%). Without it, the interactive installer asks for the Darky Terminal look
+right after the colour theme and writes the result to
+`~/.config/darky-terminal/config.json`:
 
 | | |
 |---|---|
@@ -231,6 +242,64 @@ Notes:
 - On X11, URxvt also needs an ARGB-capable X server/compositor (`URxvt*depth: 32`)
   and Xterm/ST need a compositing window manager for window opacity.
 - Open a new terminal window after installing for the change to take effect.
+
+### Darky Terminal app (Tauri)
+
+`terminal/` contains **Darky Terminal**, a standalone terminal emulator that
+carries the same themes and matte glass look as the rest of the project. It is
+built with **Tauri v2** (Rust + WebKitGTK), **xterm.js** in the frontend and
+**portable-pty** for real shells.
+
+| Feature | Details |
+|---------|---------|
+| Theme presets | All eight Darky themes (`blue`, `orange`, `purple`, `green` and their `-light` variants) switch live from the settings panel |
+| Surface presets | `matte` (88%, default), `glass` (80%) and `solid` (100%), plus a continuous opacity slider |
+| Real shell | Native PTY with tabs, scrollback, resize handling, copy/paste, 256-colour/truecolour output and clickable links |
+| Persian UI | Right-to-left interface with Persian labels, but the terminal grid itself always stays left-to-right |
+| Persisted settings | Theme, look preset, opacity, font family/size/line height, padding, cursor style/blink and optional shell override are saved to `~/.config/darky-terminal/config.json` |
+
+The installer asks for the color theme and look preset and writes
+`~/.config/darky-terminal/config.json`; the app reads it on every launch, and
+`darky theme …` updates only the `theme` key while preserving your other app
+settings. A previous `config.json` is backed up once (`config.json.darky-backup`)
+and restored by `uninstall.sh`.
+
+**Build and install the app** (per-user, no root):
+
+```bash
+bash terminal/install.sh              # build (first time) and install
+bash terminal/install.sh --no-build   # install an existing release binary
+```
+
+`terminal/install.sh` puts the binary in `~/.local/bin/darky-terminal`, adds a
+desktop entry in `~/.local/share/applications/darky-terminal.desktop` and
+icons under `~/.local/share/icons/hicolor`. The root `./install.sh` also offers
+to run this build in an interactive install (or installs an already-built
+binary silently); scripted/headless runs skip it.
+
+**Build dependencies on Linux:** Rust (`cargo`), Node.js (`npm`) and Tauri v2's
+system libraries — on Debian/Ubuntu:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
+  libsoup-3.0-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev \
+  build-essential curl wget file
+```
+
+Fedora, Arch and openSUSE package names are printed by
+`bash terminal/install.sh --help` and when a dependency is missing. The Tauri
+CLI from the project's devDependencies is used by `terminal/install.sh`;
+installing `cargo-tauri` globally is optional.
+
+**Shortcuts:** `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close tab,
+`Ctrl+Shift+C` / `Ctrl+Shift+V` copy/paste, `Ctrl+,` settings,
+`Ctrl+Shift++` / `Ctrl+Shift+-` font size.
+
+The Rust core can be tested without any GUI libraries:
+
+```bash
+cargo test --manifest-path terminal/core/Cargo.toml
+```
 
 ### The `darky` command
 
@@ -662,7 +731,9 @@ fastfetch/starship setup. It never deletes anything.
 
 Uninstalling also stops the desktop light/dark watcher (KDE Plasma, GNOME or
 XFCE), removes `~/.config/autostart/darky-lightdark.desktop`,
-`~/.local/bin/darky`, `~/.local/share/darky` (including the downloaded zsh
+`~/.local/bin/darky`, `~/.local/bin/darky-terminal`, the Darky Terminal desktop
+entry/icons and `~/.config/darky-terminal/config.json` (restoring a previous
+backup if one exists), `~/.local/share/darky` (including the downloaded zsh
 plugins) and the `# Darky` lines from your shell rc files — including the
 fastfetch/starship/PATH lines, zsh plugin lines and the Fish greeting line,
 even when no shell migration happened. System packages and the user-local Nerd
@@ -754,7 +825,9 @@ bash tests/run.sh
   eopkg and NixOS), `test-fish.sh` (greeting suppression, syntax, uninstall
   cleanup), `test-matrix.sh` (desktop × terminal matrix), plus
   `test-install-glass.sh`, `test-kwin.sh`, `test-hypr.sh`, `test-retheme.sh`,
-  `test-uninstall-glass.sh` and `test-zoxide-guard.sh`.
+  `test-uninstall-glass.sh`, `test-zoxide-guard.sh` and
+  `test-terminal-config.sh` (installer presets, config merge/retheme and
+  Darky Terminal app install/uninstall).
 
 [`.github/workflows/tests.yml`](.github/workflows/tests.yml) runs on every push
 and pull request:
@@ -766,7 +839,10 @@ and pull request:
 4. distro-container checks (Ubuntu 24.04, Debian 12, Fedora, Arch, openSUSE
    Tumbleweed, Alpine and Void) that run the syntax check and
    `tests/test-distros.sh`, verifying distro detection against the container's
-   real `/etc/os-release` in addition to the fixture table.
+   real `/etc/os-release` in addition to the fixture table;
+5. a `Darky Terminal` job that installs the Tauri Linux dependencies, runs the
+   Rust core tests, builds the Vite/TypeScript frontend and compiles the Tauri
+   app with `tauri build --no-bundle`.
 
 The matrix is easy to run for a single combo while debugging:
 
