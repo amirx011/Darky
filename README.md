@@ -62,6 +62,11 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 | **Darky Purple** | **Darky Green** |
 | ![Darky Purple](screenshots/fastfetch-purple.png) | ![Darky Green](screenshots/fastfetch-green.png) |
 
+The previews are rendered from fastfetch's real terminal output using the
+installer's palette and the same 80% Kitty opacity/blur (`darky.conf`). Your
+own wallpaper and window decorations come from your desktop — a bright or
+colourful wallpaper makes the frosted glass stand out most.
+
 ## Repository contents
 
 | File | What it is |
