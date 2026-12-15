@@ -1,0 +1,2183 @@
+//! Native terminal emulator: VT parser state, Kitty keyboard/graphics
+//! protocols, scrollback, SGR, cursor and screen modes.
+
+use crate::color::{Cell, Color, Pen, Rgb, UnderlineStyle};
+use crate::grid::{Line, SavedCursor, Screen, Scrollback};
+use crate::kitty_graphics::KittyGraphics;
+use crate::parser::Parser;
+use unicode_width::UnicodeWidthChar;
+
+pub const KITTY_MOD_SHIFT: u8 = 0x01;
+pub const KITTY_MOD_ALT: u8 = 0x02;
+pub const KITTY_MOD_CTRL: u8 = 0x04;
+pub const KITTY_MOD_SUPER: u8 = 0x08;
+pub const KITTY_MOD_HYPER: u8 = 0x10;
+pub const KITTY_MOD_META: u8 = 0x20;
+pub const KITTY_MOD_CAPS_LOCK: u8 = 0x40;
+pub const KITTY_MOD_NUM_LOCK: u8 = 0x80;
+
+pub const KITTY_KB_DISAMBIGUATE: u8 = 0x01;
+pub const KITTY_KB_REPORT_EVENTS: u8 = 0x02;
+pub const KITTY_KB_ALTERNATE_KEYS: u8 = 0x04;
+pub const KITTY_KB_ALL_KEYS: u8 = 0x08;
+pub const KITTY_KB_ASSOCIATED_TEXT: u8 = 0x10;
+
+pub const KITTY_KEY_ESCAPE: u32 = 27;
+pub const KITTY_KEY_ENTER: u32 = 13;
+pub const KITTY_KEY_TAB: u32 = 9;
+pub const KITTY_KEY_BACKSPACE: u32 = 127;
+pub const KITTY_KEY_INSERT: u32 = 57348;
+pub const KITTY_KEY_DELETE: u32 = 57349;
+pub const KITTY_KEY_LEFT: u32 = 57417;
+pub const KITTY_KEY_RIGHT: u32 = 57418;
+pub const KITTY_KEY_UP: u32 = 57419;
+pub const KITTY_KEY_DOWN: u32 = 57420;
+pub const KITTY_KEY_PAGE_UP: u32 = 57421;
+pub const KITTY_KEY_PAGE_DOWN: u32 = 57422;
+pub const KITTY_KEY_HOME: u32 = 57423;
+pub const KITTY_KEY_END: u32 = 57424;
+pub const KITTY_KEY_F1: u32 = 57364;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyEventType {
+    #[default]
+    Press,
+    Repeat,
+    Release,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KeyInput {
+    pub code: u32,
+    pub shifted: Option<u32>,
+    pub base_layout: Option<u32>,
+    pub text: Option<String>,
+    pub mods: u8,
+    pub event_type: KeyEventType,
+    pub keypad: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseMode {
+    Off,
+    Click,
+    Drag,
+    Move,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEncoding {
+    X10,
+    Utf8,
+    Sgr,
+    Urxvt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalEvent {
+    Bell,
+    ClipboardStore,
+    Title,
+    Cwd,
+}
+
+#[derive(Clone, Debug)]
+struct KittyKeyboardState {
+    flags: u8,
+    stack: Vec<u8>,
+}
+
+impl Default for KittyKeyboardState {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            stack: Vec::new(),
+        }
+    }
+}
+
+pub struct Terminal {
+    pub cols: usize,
+    pub rows: usize,
+    primary: Screen,
+    alt: Screen,
+    alt_active: bool,
+    scrollback: Scrollback,
+    pub scroll_offset: usize,
+    parser: Parser,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub hyperlinks: std::collections::HashMap<u32, String>,
+    next_hyperlink: u32,
+    current_hyperlink: Option<u32>,
+    pub responses: Vec<u8>,
+    pub clipboard_requests: Vec<Vec<u8>>,
+    pub bell_pending: bool,
+    pub dirty: bool,
+    pub dirty_rows: Vec<bool>,
+    pub synchronized_output: bool,
+    pub auto_wrap: bool,
+    pub insert_mode: bool,
+    pub newline_mode: bool,
+    pub cursor_visible: bool,
+    pub cursor_blink: bool,
+    pub cursor_shape: CursorShape,
+    pub app_cursor_keys: bool,
+    pub app_keypad: bool,
+    pub bracketed_paste: bool,
+    pub focus_reporting: bool,
+    pub mouse_mode: MouseMode,
+    pub mouse_encoding: MouseEncoding,
+    kitty_keyboard: KittyKeyboardState,
+    pub graphics: KittyGraphics,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor_color: Rgb,
+    base_palette: [Rgb; 256],
+    palette: [Rgb; 256],
+    base_fg: Rgb,
+    base_bg: Rgb,
+    base_cursor: Rgb,
+    tab_stops: Vec<bool>,
+    last_printed: Option<char>,
+    pub light_theme: bool,
+    pub prompt_markers: Vec<usize>,
+    pub key_stack: Vec<Vec<u8>>,
+}
+
+const DEFAULT_FG: Rgb = [243, 247, 253];
+const DEFAULT_BG: Rgb = [21, 28, 36];
+const DEFAULT_CURSOR: Rgb = [148, 185, 248];
+
+impl Terminal {
+    pub fn new(cols: usize, rows: usize, scrollback_limit: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let pen = Pen::default();
+        let palette = default_palette();
+        let mut screen = Screen::new(cols, rows, &pen);
+        screen.pen.hyperlink = None;
+        Self {
+            cols,
+            rows,
+            primary: screen.clone(),
+            alt: Screen::new(cols, rows, &pen),
+            alt_active: false,
+            scrollback: Scrollback::new(scrollback_limit),
+            scroll_offset: 0,
+            parser: Parser::default(),
+            title: String::new(),
+            cwd: None,
+            hyperlinks: Default::default(),
+            next_hyperlink: 1,
+            current_hyperlink: None,
+            responses: Vec::new(),
+            clipboard_requests: Vec::new(),
+            bell_pending: false,
+            dirty: true,
+            dirty_rows: vec![true; rows],
+            synchronized_output: false,
+            auto_wrap: true,
+            insert_mode: false,
+            newline_mode: false,
+            cursor_visible: true,
+            cursor_blink: true,
+            cursor_shape: CursorShape::Block,
+            app_cursor_keys: false,
+            app_keypad: false,
+            bracketed_paste: false,
+            focus_reporting: false,
+            mouse_mode: MouseMode::Off,
+            mouse_encoding: MouseEncoding::X10,
+            kitty_keyboard: KittyKeyboardState::default(),
+            graphics: KittyGraphics::new(),
+            default_fg: DEFAULT_FG,
+            default_bg: DEFAULT_BG,
+            cursor_color: DEFAULT_CURSOR,
+            base_palette: palette,
+            palette,
+            base_fg: DEFAULT_FG,
+            base_bg: DEFAULT_BG,
+            base_cursor: DEFAULT_CURSOR,
+            tab_stops: (0..cols).map(|i| i % 8 == 0).collect(),
+            last_printed: None,
+            light_theme: false,
+            prompt_markers: Vec::new(),
+            key_stack: Vec::new(),
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut parser = std::mem::take(&mut self.parser);
+        parser.advance(self, bytes);
+        self.parser = parser;
+        if !self.responses.is_empty() || !self.graphics.responses.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        let pen = self.active_screen().pen;
+        self.cols = cols;
+        self.rows = rows;
+        self.primary.resize(cols, rows, &pen);
+        self.alt.resize(cols, rows, &pen);
+        self.tab_stops = (0..cols).map(|i| i % 8 == 0).collect();
+        self.dirty_rows = vec![true; rows];
+        self.dirty = true;
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
+    pub fn lines(&self) -> &[Line] {
+        &self.active_screen().lines
+    }
+
+    pub fn alt_active(&self) -> bool {
+        self.alt_active
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.scrollback.len()
+    }
+
+    /// Return a line from the combined scrollback + active screen. `row` is
+    /// 0-based from the top of the visible viewport.
+    pub fn view_line(&self, row: usize, offset: usize) -> Option<&Line> {
+        if self.alt_active {
+            return self.alt.lines.get(row);
+        }
+        let history = self.scrollback.len();
+        let start = history.saturating_sub(offset);
+        let index = start + row;
+        if index < history {
+            self.scrollback.lines.get(index)
+        } else {
+            self.primary.lines.get(index - history)
+        }
+    }
+
+    pub fn max_scroll_offset(&self) -> usize {
+        if self.alt_active {
+            0
+        } else {
+            self.scrollback.len()
+        }
+    }
+
+    pub fn cursor_position(&self) -> (usize, usize) {
+        let s = self.active_screen();
+        (s.cursor_x, s.cursor_y)
+    }
+
+    pub fn cursor(&self) -> (usize, usize) {
+        self.cursor_position()
+    }
+
+    pub fn cursor_pen(&self) -> Pen {
+        let mut p = self.active_screen().pen;
+        p.hyperlink = None;
+        p
+    }
+
+    pub fn active_pen(&self) -> Pen {
+        self.active_screen().pen
+    }
+
+    pub fn screen_lines(&self) -> &[Line] {
+        &self.active_screen().lines
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt_active
+    }
+
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.kitty_keyboard.flags
+    }
+
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        let mut out = std::mem::take(&mut self.responses);
+        for r in self.graphics.responses.drain(..) {
+            out.extend_from_slice(&r);
+        }
+        out
+    }
+
+    pub fn take_clipboard_requests(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.clipboard_requests)
+    }
+
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell_pending)
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+        for row in &mut self.dirty_rows {
+            *row = false;
+        }
+    }
+
+    pub fn drain_input(&mut self) -> Vec<u8> {
+        self.take_responses()
+    }
+
+    /// Install the app theme's base colours. User OSC overrides are preserved
+    /// only when `reset_overrides` is false.
+    pub fn set_theme_colors(&mut self, fg: Rgb, bg: Rgb, cursor: Rgb, palette16: [Rgb; 16], light: bool) {
+        self.base_fg = fg;
+        self.base_bg = bg;
+        self.base_cursor = cursor;
+        self.light_theme = light;
+        self.default_fg = fg;
+        self.default_bg = bg;
+        self.cursor_color = cursor;
+        self.base_palette = default_palette();
+        for (i, rgb) in palette16.into_iter().enumerate() {
+            self.base_palette[i] = rgb;
+        }
+        self.palette = self.base_palette;
+    }
+
+    pub fn set_appearance(&mut self, fg: Rgb, bg: Rgb, cursor: Rgb, palette16: [Rgb; 16], light: bool) {
+        self.set_theme_colors(fg, bg, cursor, palette16, light);
+    }
+
+    pub fn rgb_for(&self, color: Color) -> Rgb {
+        match color {
+            Color::Default => self.default_fg,
+            Color::Indexed(i) => self.palette[i as usize],
+            Color::Rgb(r, g, b) => [r, g, b],
+        }
+    }
+
+    pub fn bg_rgb_for(&self, color: Color) -> Rgb {
+        match color {
+            Color::Default => self.default_bg,
+            other => self.rgb_for(other),
+        }
+    }
+
+    pub fn palette_color(&self, index: usize) -> Rgb {
+        self.palette[index % 256]
+    }
+
+    pub fn theme_default_fg(&self) -> Rgb {
+        self.default_fg
+    }
+
+    pub fn theme_default_bg(&self) -> Rgb {
+        self.default_bg
+    }
+
+    pub fn theme_cursor(&self) -> Rgb {
+        self.cursor_color
+    }
+
+    pub fn theme_light(&self) -> bool {
+        self.light_theme
+    }
+
+    fn active_screen(&self) -> &Screen {
+        if self.alt_active {
+            &self.alt
+        } else {
+            &self.primary
+        }
+    }
+
+    fn active_screen_mut(&mut self) -> &mut Screen {
+        if self.alt_active {
+            &mut self.alt
+        } else {
+            &mut self.primary
+        }
+    }
+
+    fn mark_row(&mut self, row: usize) {
+        self.dirty = true;
+        if row < self.dirty_rows.len() {
+            self.dirty_rows[row] = true;
+        }
+    }
+
+    pub fn print_char(&mut self, ch: char) {
+        let width = ch.width().unwrap_or(0);
+        if width == 0 {
+            // Combining marks attach to the previously printed cell.
+            if matches!(ch, '\u{200d}' | '\u{fe0f}' | '\u{fe0e}' | '\u{20e3}') {
+                self.append_combining(ch);
+                return;
+            }
+            if ch.is_control() {
+                return;
+            }
+            self.append_combining(ch);
+            return;
+        }
+        let ch = self.translate_charset(ch);
+        let width = width.min(2) as usize;
+        if self.wrap_pending(width) {
+            self.do_wrap();
+        }
+        let cols = self.cols;
+        let x = self.active_screen().cursor_x;
+        if width == 2 && x + 2 > cols {
+            if self.auto_wrap {
+                self.do_wrap();
+            } else {
+                let screen = self.active_screen_mut();
+                screen.cursor_x = cols.saturating_sub(2);
+            }
+        }
+        let x = self.active_screen().cursor_x;
+        let y = self.active_screen().cursor_y;
+        if self.insert_mode {
+            self.insert_blanks_at(x, width);
+        }
+        let pen = self.active_screen().pen;
+        let auto_wrap = self.auto_wrap;
+        {
+            let screen = self.active_screen_mut();
+            let line = &mut screen.lines[y];
+            if x < cols {
+                let mut cell = Cell::from_pen(&pen);
+                cell.ch = ch;
+                cell.width = width as u8;
+                line.cells[x] = cell;
+            }
+            if width == 2 && x + 1 < cols {
+                let mut spacer = Cell::from_pen(&pen);
+                spacer.ch = ' ';
+                spacer.width = 0;
+                line.cells[x + 1] = spacer;
+            }
+            // If we overwrote half of an existing wide cell, clean its other half.
+            if x > 0 && line.cells[x].width == 1 && line.cells[x - 1].width == 2 {
+                line.cells[x - 1] = Cell::blank(&pen);
+            }
+            if x + width < cols
+                && line.cells.get(x + width).map(|c| c.is_spacer()).unwrap_or(false)
+            {
+                line.cells[x + width] = Cell::blank(&pen);
+            }
+            screen.cursor_x += width;
+            if screen.cursor_x >= cols {
+                screen.cursor_x = cols.saturating_sub(1);
+                screen.wrap_next = auto_wrap;
+            }
+            line.wrapped = false;
+        }
+        self.last_printed = Some(ch);
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+        self.mark_row(y);
+    }
+
+    fn translate_charset(&self, ch: char) -> char {
+        if self.active_screen().charset == 1 {
+            match ch {
+                '`' => '◆',
+                'a' => '▒',
+                'b' => '␉',
+                'c' => '␌',
+                'd' => '␍',
+                'e' => '␊',
+                'f' => '°',
+                'g' => '±',
+                'h' => '␤',
+                'i' => '␋',
+                'j' => '┘',
+                'k' => '┐',
+                'l' => '┌',
+                'm' => '└',
+                'n' => '┼',
+                'o' => '⎺',
+                'p' => '⎻',
+                'q' => '─',
+                'r' => '⎼',
+                's' => '⎽',
+                't' => '├',
+                'u' => '┤',
+                'v' => '┴',
+                'w' => '┬',
+                'x' => '│',
+                'y' => '≤',
+                'z' => '≥',
+                '{' => 'π',
+                '|' => '≠',
+                '}' => '£',
+                '~' => '·',
+                other => other,
+            }
+        } else {
+            ch
+        }
+    }
+
+    fn append_combining(&mut self, ch: char) {
+        let (x, y) = {
+            let s = self.active_screen();
+            (s.cursor_x, s.cursor_y)
+        };
+        let target_x = if x > 0 {
+            let s = self.active_screen();
+            let candidate = x - 1;
+            if s.lines[y].cells[candidate].is_spacer() && candidate > 0 {
+                candidate - 1
+            } else {
+                candidate
+            }
+        } else {
+            0
+        };
+        let screen = self.active_screen_mut();
+        if let Some(line) = screen.lines.get_mut(y) {
+            if let Some(cell) = line.cells.get_mut(target_x) {
+                cell.append_extra(ch);
+            }
+        }
+    }
+
+    fn wrap_pending(&self, _width: usize) -> bool {
+        self.active_screen().wrap_next
+    }
+
+    fn do_wrap(&mut self) {
+        let y = self.active_screen().cursor_y;
+        {
+            let screen = self.active_screen_mut();
+            screen.wrap_next = false;
+            screen.cursor_x = 0;
+            if let Some(line) = screen.lines.get_mut(y) {
+                line.wrapped = true;
+            }
+        }
+        self.line_feed_index();
+        let y = self.active_screen().cursor_y;
+        self.mark_row(y);
+    }
+
+    fn insert_blanks_at(&mut self, x: usize, count: usize) {
+        let cols = self.cols;
+        let y = self.active_screen().cursor_y;
+        let pen = self.active_screen().pen;
+        let screen = self.active_screen_mut();
+        let line = &mut screen.lines[y];
+        if x >= cols {
+            return;
+        }
+        let count = count.min(cols - x);
+        line.cells.truncate(cols);
+        for cell in line.cells[x..].iter_mut().rev() {
+            // no-op placeholder to keep borrowck clear
+            let _ = cell;
+        }
+        let tail: Vec<Cell> = line.cells[x..cols - count].to_vec();
+        for (i, cell) in tail.into_iter().enumerate() {
+            line.cells[x + count + i] = cell;
+        }
+        for cell in &mut line.cells[x..x + count] {
+            *cell = Cell::blank(&pen);
+        }
+        if cols > 0 {
+            if line.cells[0].is_spacer() {
+                line.cells[0] = Cell::blank(&pen);
+            }
+        }
+    }
+
+    fn line_feed_index(&mut self) {
+        let y = self.active_screen().cursor_y;
+        let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
+        let top = self.active_screen().scroll_top.min(bottom);
+        if y == bottom {
+            self.scroll_up(1);
+        } else if y + 1 < self.rows {
+            self.active_screen_mut().cursor_y = y + 1;
+        } else {
+            let s = self.active_screen_mut();
+            s.cursor_y = bottom;
+        }
+        let _ = top;
+    }
+
+    fn reverse_index(&mut self) {
+        let y = self.active_screen().cursor_y;
+        let top = self.active_screen().scroll_top;
+        if y == top {
+            self.scroll_down(1);
+        } else if y > 0 {
+            self.active_screen_mut().cursor_y = y - 1;
+        }
+    }
+
+    fn scroll_up(&mut self, count: usize) {
+        let rows = self.rows;
+        let alt = self.alt_active;
+        let top = self.active_screen().scroll_top.min(rows - 1);
+        let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let pen = self.active_screen().pen;
+        if alt {
+            scroll_region_up(&mut self.alt.lines, top, bottom, count, &pen);
+        } else {
+            for _ in 0..count {
+                if top == 0 {
+                    if let Some(line) = self.primary.lines.first().cloned() {
+                        self.scrollback.push(line);
+                    }
+                }
+                scroll_region_up(&mut self.primary.lines, top, bottom, 1, &pen);
+            }
+        }
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+        self.dirty = true;
+        for r in &mut self.dirty_rows {
+            *r = true;
+        }
+    }
+
+    fn scroll_down(&mut self, count: usize) {
+        let rows = self.rows;
+        let alt = self.alt_active;
+        let top = self.active_screen().scroll_top.min(rows - 1);
+        let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let pen = self.active_screen().pen;
+        if alt {
+            scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen);
+        } else {
+            for _ in 0..count {
+                scroll_region_down(&mut self.primary.lines, top, bottom, 1, &pen);
+            }
+        }
+        self.dirty = true;
+        for r in &mut self.dirty_rows {
+            *r = true;
+        }
+    }
+
+    pub(crate) fn execute_byte(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.bell_pending = true,
+            0x08 => {
+                let s = self.active_screen_mut();
+                s.wrap_next = false;
+                if s.cursor_x > 0 {
+                    s.cursor_x -= 1;
+                }
+            }
+            0x09 => self.tab_forward(1),
+            0x0a | 0x0b | 0x0c => {
+                if self.newline_mode {
+                    self.active_screen_mut().cursor_x = 0;
+                }
+                self.line_feed_index();
+                let y = self.active_screen().cursor_y;
+                self.mark_row(y);
+            }
+            0x0d => {
+                let s = self.active_screen_mut();
+                s.cursor_x = 0;
+                s.wrap_next = false;
+            }
+            0x0e => {
+                // SO: select G1 charset (we only track G0/G1 as a single slot).
+                self.active_screen_mut().charset = 1;
+            }
+            0x0f => {
+                self.active_screen_mut().charset = 0;
+            }
+            0x18 | 0x1a => {}
+            _ => {}
+        }
+    }
+
+    fn tab_forward(&mut self, count: usize) {
+        let cols = self.cols;
+        let mut x = self.active_screen().cursor_x;
+        for _ in 0..count {
+            let mut next = cols.saturating_sub(1);
+            for i in (x + 1)..cols {
+                if self.tab_stops.get(i).copied().unwrap_or(false) {
+                    next = i;
+                    break;
+                }
+            }
+            if next == x && x >= cols.saturating_sub(1) {
+                break;
+            }
+            x = next;
+        }
+        let s = self.active_screen_mut();
+        s.cursor_x = x;
+        s.wrap_next = false;
+    }
+
+    fn tab_backward(&mut self, count: usize) {
+        let mut x = self.active_screen().cursor_x;
+        for _ in 0..count {
+            let mut prev = 0;
+            for i in (0..x).rev() {
+                if self.tab_stops.get(i).copied().unwrap_or(false) {
+                    prev = i;
+                    break;
+                }
+            }
+            if prev == x {
+                break;
+            }
+            x = prev;
+        }
+        let s = self.active_screen_mut();
+        s.cursor_x = x;
+        s.wrap_next = false;
+    }
+
+    fn set_cursor(&mut self, x: usize, y: usize) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let origin = self.active_screen().origin_mode;
+        let top = self.active_screen().scroll_top;
+        let bottom = self.active_screen().scroll_bottom.min(rows - 1);
+        let (mut x, mut y) = (x.min(cols - 1), y.min(rows - 1));
+        if origin {
+            y = (y + top).min(bottom);
+        }
+        if y < top || y > bottom {
+            y = if origin { top } else { y.min(rows - 1) };
+        }
+        let s = self.active_screen_mut();
+        s.cursor_x = x;
+        s.cursor_y = y;
+        s.wrap_next = false;
+        let _ = &mut x;
+    }
+
+    fn move_cursor_rel(&mut self, dx: i32, dy: i32) {
+        let (x, y) = self.cursor_position();
+        let cols = self.cols;
+        let rows = self.rows;
+        let top = self.active_screen().scroll_top;
+        let bottom = self.active_screen().scroll_bottom.min(rows - 1);
+        let nx = (x as i32 + dx).clamp(0, cols.saturating_sub(1) as i32) as usize;
+        let mut ny = (y as i32 + dy).clamp(0, rows.saturating_sub(1) as i32) as usize;
+        if ny < top {
+            ny = top;
+        }
+        if ny > bottom {
+            ny = bottom;
+        }
+        let s = self.active_screen_mut();
+        s.cursor_x = nx;
+        s.cursor_y = ny;
+        s.wrap_next = false;
+    }
+
+    fn save_cursor(&mut self) {
+        let s = self.active_screen_mut();
+        s.saved_cursor = Some(SavedCursor {
+            x: s.cursor_x,
+            y: s.cursor_y,
+            pen: s.pen,
+            wrap_next: s.wrap_next,
+            origin_mode: s.origin_mode,
+            charset: s.charset,
+        });
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.active_screen().saved_cursor.clone();
+        let cols = self.cols;
+        let rows = self.rows;
+        let s = self.active_screen_mut();
+        if let Some(saved) = saved {
+            s.cursor_x = saved.x.min(cols - 1);
+            s.cursor_y = saved.y.min(rows - 1);
+            s.pen = saved.pen;
+            s.wrap_next = saved.wrap_next;
+            s.origin_mode = saved.origin_mode;
+            s.charset = saved.charset;
+        } else {
+            s.cursor_x = 0;
+            s.cursor_y = 0;
+            s.pen = Pen::default();
+            s.wrap_next = false;
+        }
+    }
+
+    fn erase_cells(&mut self, y: usize, start: usize, end_exclusive: usize) {
+        if y >= self.rows {
+            return;
+        }
+        let cols = self.cols;
+        let start = start.min(cols);
+        let end = end_exclusive.min(cols);
+        let pen = {
+            let mut p = self.active_screen().pen;
+            p.hyperlink = None;
+            p
+        };
+        let screen = self.active_screen_mut();
+        if let Some(line) = screen.lines.get_mut(y) {
+            for cell in &mut line.cells[start..end] {
+                *cell = Cell::blank(&pen);
+            }
+        }
+        self.mark_row(y);
+    }
+
+    fn erase_display(&mut self, mode: u16) {
+        let (x, y) = self.cursor_position();
+        let cols = self.cols;
+        let rows = self.rows;
+        match mode {
+            0 => {
+                self.erase_cells(y, x, cols);
+                for row in (y + 1)..rows {
+                    self.erase_cells(row, 0, cols);
+                }
+            }
+            1 => {
+                for row in 0..y {
+                    self.erase_cells(row, 0, cols);
+                }
+                self.erase_cells(y, 0, x + 1);
+            }
+            2 => {
+                for row in 0..rows {
+                    self.erase_cells(row, 0, cols);
+                }
+            }
+            3 => {
+                // ED 3 erases saved scrollback only; the visible screen stays.
+                self.scrollback.lines.clear();
+                self.scroll_offset = 0;
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn erase_line(&mut self, mode: u16) {
+        let (x, y) = self.cursor_position();
+        let cols = self.cols;
+        match mode {
+            0 => self.erase_cells(y, x, cols),
+            1 => self.erase_cells(y, 0, x + 1),
+            2 => self.erase_cells(y, 0, cols),
+            _ => {}
+        }
+    }
+
+    fn enter_alt_screen(&mut self, save_cursor: bool, clear: bool) {
+        if !self.alt_active {
+            if save_cursor {
+                self.save_cursor();
+            }
+            self.alt_active = true;
+            let pen = Pen::default();
+            if clear {
+                for line in &mut self.alt.lines {
+                    line.clear(&pen);
+                }
+                self.alt.cursor_x = 0;
+                self.alt.cursor_y = 0;
+                self.alt.scroll_top = 0;
+                self.alt.scroll_bottom = self.rows - 1;
+                self.alt.wrap_next = false;
+                self.alt.pen = pen;
+            }
+        } else if clear {
+            let pen = self.active_screen().pen;
+            for line in &mut self.alt.lines {
+                line.clear(&pen);
+            }
+            self.alt.cursor_x = 0;
+            self.alt.cursor_y = 0;
+        }
+        self.dirty = true;
+        for r in &mut self.dirty_rows {
+            *r = true;
+        }
+    }
+
+    fn leave_alt_screen(&mut self, restore_cursor: bool) {
+        if self.alt_active {
+            self.alt_active = false;
+            if restore_cursor {
+                self.restore_cursor();
+            }
+            self.scroll_offset = 0;
+            self.dirty = true;
+            for r in &mut self.dirty_rows {
+                *r = true;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let pen = Pen::default();
+        self.primary = Screen::new(cols, rows, &pen);
+        self.alt = Screen::new(cols, rows, &pen);
+        self.alt_active = false;
+        self.scroll_ooffset_clear();
+        self.auto_wrap = true;
+        self.insert_mode = false;
+        self.newline_mode = false;
+        self.cursor_visible = true;
+        self.cursor_blink = true;
+        self.cursor_shape = CursorShape::Block;
+        self.app_cursor_keys = false;
+        self.app_keypad = false;
+        self.bracketed_paste = false;
+        self.focus_reporting = false;
+        self.mouse_mode = MouseMode::Off;
+        self.mouse_encoding = MouseEncoding::X10;
+        self.kitty_keyboard = KittyKeyboardState::default();
+        self.graphics.clear();
+        self.hyperlinks.clear();
+        self.current_hyperlink = None;
+        self.default_fg = self.base_fg;
+        self.default_bg = self.base_bg;
+        self.cursor_color = self.base_cursor;
+        self.palette = self.base_palette;
+        self.dirty = true;
+        self.dirty_rows = vec![true; rows];
+    }
+
+    fn scroll_ooffset_clear(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    fn soft_reset(&mut self) {
+        self.auto_wrap = true;
+        self.insert_mode = false;
+        self.app_cursor_keys = false;
+        self.app_keypad = false;
+        self.cursor_visible = true;
+        self.cursor_shape = CursorShape::Block;
+        self.kitty_keyboard = KittyKeyboardState::default();
+        self.mouse_mode = MouseMode::Off;
+        self.bracketed_paste = false;
+        self.focus_reporting = false;
+        let pen = Pen::default();
+        self.primary.pen = pen;
+        self.alt.pen = pen;
+        self.active_screen_mut().scroll_top = 0;
+        self.active_screen_mut().scroll_bottom = self.rows - 1;
+        self.active_screen_mut().saved_cursor = None;
+    }
+
+    pub(crate) fn esc_dispatch(&mut self, intermediates: &[u8], final_byte: u8) {
+        if !intermediates.is_empty() {
+            match (intermediates[0], final_byte) {
+                (b'(', b'0') => self.active_screen_mut().charset = 1,
+                (b'(', b'B') | (b'(', b'U') => self.active_screen_mut().charset = 0,
+                (b')', b'0') => {}
+                _ => {}
+            }
+            return;
+        }
+        match final_byte {
+            b'7' => self.save_cursor(),
+            b'8' => self.restore_cursor(),
+            b'D' => {
+                self.line_feed_index();
+                let y = self.active_screen().cursor_y;
+                self.mark_row(y);
+            }
+            b'E' => {
+                let s = self.active_screen_mut();
+                s.cursor_x = 0;
+                self.line_feed_index();
+                let y = self.active_screen().cursor_y;
+                self.mark_row(y);
+            }
+            b'H' => {
+                let x = self.active_screen().cursor_x;
+                if x < self.tab_stops.len() {
+                    self.tab_stops[x] = true;
+                }
+            }
+            b'M' => {
+                self.reverse_index();
+                let y = self.active_screen().cursor_y;
+                self.mark_row(y);
+            }
+            b'c' => self.reset(),
+            b'=' => self.app_keypad = true,
+            b'>' => self.app_keypad = false,
+            b'N' | b'O' => {}
+            b'Z' => {
+                self.responses.extend_from_slice(b"\x1b[?62;c");
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn csi_dispatch(
+        &mut self,
+        prefix: &[u8],
+        raw_params: &[u8],
+        intermediates: &[u8],
+        final_byte: u8,
+    ) {
+        let params = parse_params(raw_params);
+        let raw_first = |idx: usize| -> u16 {
+            params
+                .get(idx)
+                .and_then(|group| group.first().copied())
+                .unwrap_or(0)
+        };
+        let prefix_char = prefix.first().copied();
+
+        if intermediates == b"!" && final_byte == b'p' {
+            self.soft_reset();
+            return;
+        }
+        if intermediates
+            .first()
+            .copied()
+            .map(|c| matches!(c, b'!' | b'"' | b'$' | b'\'' | b'*'))
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        match prefix_char {
+            Some(b'?') => self.csi_private(&params, final_byte),
+            Some(b'>') => self.csi_gt(&params, final_byte),
+            Some(b'<') => self.csi_lt(&params, final_byte),
+            Some(b'=') => self.csi_eq(&params, final_byte),
+            Some(b'!') => {}
+            _ => self.csi_standard(&params, intermediates, final_byte, &raw_first),
+        }
+    }
+
+    fn csi_standard(
+        &mut self,
+        params: &[Vec<u16>],
+        intermediates: &[u8],
+        final_byte: u8,
+        raw_first: &dyn Fn(usize) -> u16,
+    ) {
+        let _ = raw_first;
+        let p = |idx: usize, default: u16| -> usize {
+            params
+                .get(idx)
+                .and_then(|g| g.first().copied())
+                .filter(|v| *v != 0)
+                .unwrap_or(default) as usize
+        };
+        match final_byte {
+            b'@' => {
+                // ICH
+                let count = p(0, 1);
+                let (x, y) = self.cursor_position();
+                let cols = self.cols;
+                let pen = self.active_screen().pen;
+                let screen = self.active_screen_mut();
+                if let Some(line) = screen.lines.get_mut(y) {
+                    for i in (x..cols).rev() {
+                        if i + count < cols {
+                            line.cells[i + count] = line.cells[i].clone();
+                        }
+                    }
+                    for i in x..(x + count).min(cols) {
+                        line.cells[i] = Cell::blank(&pen);
+                    }
+                }
+                self.mark_row(y);
+            }
+            b'A' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(0, -(n as i32));
+            }
+            b'B' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(0, n as i32);
+            }
+            b'C' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(n as i32, 0);
+            }
+            b'D' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(-(n as i32), 0);
+            }
+            b'E' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(0, n as i32);
+                self.active_screen_mut().cursor_x = 0;
+            }
+            b'F' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(0, -(n as i32));
+                self.active_screen_mut().cursor_x = 0;
+            }
+            b'G' | b'`' => {
+                let col = p(0, 1).saturating_sub(1);
+                let y = self.active_screen().cursor_y;
+                self.set_cursor(col, y);
+            }
+            b'H' | b'f' => {
+                let row = p(0, 1).saturating_sub(1);
+                let col = p(1, 1).saturating_sub(1);
+                self.set_cursor(col, row);
+            }
+            b'I' => {
+                self.tab_forward(p(0, 1));
+            }
+            b'J' => self.erase_display(p(0, 0) as u16),
+            b'K' => self.erase_line(p(0, 0) as u16),
+            b'L' => {
+                // IL
+                let count = p(0, 1);
+                let y = self.active_screen().cursor_y;
+                let top = self.active_screen().scroll_top;
+                let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
+                let pen = self.active_screen().pen;
+                let screen = self.active_screen_mut();
+                if y >= top && y <= bottom {
+                    scroll_region_down(&mut screen.lines, y, bottom, count, &pen);
+                }
+                for row in y..=bottom {
+                    self.dirty_rows[row] = true;
+                }
+                self.dirty = true;
+            }
+            b'M' => {
+                // DL
+                let count = p(0, 1);
+                let y = self.active_screen().cursor_y;
+                let top = self.active_screen().scroll_top;
+                let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
+                let pen = self.active_screen().pen;
+                let screen = self.active_screen_mut();
+                if y >= top && y <= bottom {
+                    scroll_region_up(&mut screen.lines, y, bottom, count, &pen);
+                }
+                for row in y..=bottom {
+                    self.dirty_rows[row] = true;
+                }
+                self.dirty = true;
+            }
+            b'P' => {
+                // DCH
+                let count = p(0, 1);
+                let (x, y) = self.cursor_position();
+                let cols = self.cols;
+                let pen = self.active_screen().pen;
+                let screen = self.active_screen_mut();
+                if let Some(line) = screen.lines.get_mut(y) {
+                    for i in x..cols {
+                        line.cells[i] = if i + count < cols {
+                            line.cells[i + count].clone()
+                        } else {
+                            Cell::blank(&pen)
+                        };
+                    }
+                }
+                self.mark_row(y);
+            }
+            b'S' => {
+                let n = p(0, 1);
+                self.scroll_up(n);
+            }
+            b'T' => {
+                let n = p(0, 1);
+                self.scroll_down(n);
+            }
+            b'X' => {
+                let count = p(0, 1);
+                let (x, y) = self.cursor_position();
+                let end = (x + count).min(self.cols);
+                self.erase_cells(y, x, end);
+            }
+            b'Z' => self.tab_backward(p(0, 1)),
+            b'a' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(n as i32, 0);
+            }
+            b'b' => {
+                // REP repeat last printed char
+                let count = p(0, 1);
+                if let Some(ch) = self.last_printed {
+                    for _ in 0..count {
+                        self.print_char(ch);
+                    }
+                }
+            }
+            b'c' => {
+                if params.is_empty() {
+                    self.responses.extend_from_slice(b"\x1b[?62;c");
+                } else {
+                    let arg = params.first().and_then(|g| g.first()).copied().unwrap_or(0);
+                    if arg == 0 {
+                        self.responses.extend_from_slice(b"\x1b[?62;c");
+                    }
+                }
+            }
+            b'd' => {
+                let row = p(0, 1).saturating_sub(1);
+                let x = self.active_screen().cursor_x;
+                self.set_cursor(x, row);
+            }
+            b'e' => {
+                let n = p(0, 1);
+                self.move_cursor_rel(0, n as i32);
+            }
+            b'g' => {
+                let mode = p(0, 0);
+                match mode {
+                    0 => {
+                        let x = self.active_screen().cursor_x;
+                        if x < self.tab_stops.len() {
+                            self.tab_stops[x] = false;
+                        }
+                    }
+                    3 => {
+                        for s in &mut self.tab_stops {
+                            *s = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            b'h' => {
+                let modes: Vec<u16> = params
+                    .iter()
+                    .filter_map(|g| g.first().copied())
+                    .collect();
+                for mode in modes {
+                    self.set_ansi_mode(mode, true);
+                }
+            }
+            b'l' => {
+                let modes: Vec<u16> = params
+                    .iter()
+                    .filter_map(|g| g.first().copied())
+                    .collect();
+                for mode in modes {
+                    self.set_ansi_mode(mode, false);
+                }
+            }
+            b'm' => self.apply_sgr(params),
+            b'n' => {
+                let arg = p(0, 0);
+                match arg {
+                    5 => self.responses.extend_from_slice(b"\x1b[0n"),
+                    6 => {
+                        let (x, y) = self.cursor_position();
+                        let origin = self.active_screen().origin_mode;
+                        let top = self.active_screen().scroll_top;
+                        let y = if origin { y.saturating_sub(top) } else { y };
+                        self.responses
+                            .extend_from_slice(format!("\x1b[{};{}R", y + 1, x + 1).as_bytes());
+                    }
+                    _ => {}
+                }
+            }
+            b'q' => {
+                if !intermediates.is_empty() && intermediates != b" " {
+                    return;
+                }
+                // DECSCUSR
+                let style = p(0, 0);
+                match style {
+                    0 | 1 => {
+                        self.cursor_shape = CursorShape::Block;
+                        self.cursor_blink = true;
+                    }
+                    2 => {
+                        self.cursor_shape = CursorShape::Block;
+                        self.cursor_blink = false;
+                    }
+                    3 => {
+                        self.cursor_shape = CursorShape::Underline;
+                        self.cursor_blink = true;
+                    }
+                    4 => {
+                        self.cursor_shape = CursorShape::Underline;
+                        self.cursor_blink = false;
+                    }
+                    5 => {
+                        self.cursor_shape = CursorShape::Bar;
+                        self.cursor_blink = true;
+                    }
+                    6 => {
+                        self.cursor_shape = CursorShape::Bar;
+                        self.cursor_blink = false;
+                    }
+                    _ => {}
+                }
+            }
+            b'r' => {
+                // DECSTBM
+                let top = p(0, 1).saturating_sub(1).min(self.rows - 1);
+                let bottom = params
+                    .get(1)
+                    .and_then(|g| g.first().copied())
+                    .filter(|v| *v != 0)
+                    .map(|v| (v as usize).saturating_sub(1))
+                    .unwrap_or(self.rows - 1)
+                    .min(self.rows - 1);
+                if top < bottom {
+                    let s = self.active_screen_mut();
+                    s.scroll_top = top;
+                    s.scroll_bottom = bottom;
+                    if s.origin_mode {
+                        s.cursor_x = 0;
+                        s.cursor_y = top;
+                    } else {
+                        s.cursor_x = 0;
+                        s.cursor_y = 0;
+                    }
+                    s.wrap_next = false;
+                }
+            }
+            b's' => {
+                if params.is_empty() && intermediates.is_empty() {
+                    self.save_cursor();
+                }
+            }
+            b't' => {
+                // Window manipulation: report text area size for 18t.
+                let arg = p(0, 0);
+                if arg == 18 {
+                    let rows = self.rows;
+                    let cols = self.cols;
+                    self.responses
+                        .extend_from_slice(format!("\x1b[8;{};{}t", rows, cols).as_bytes());
+                }
+            }
+            b'u' => {
+                if params.is_empty() && intermediates.is_empty() {
+                    self.restore_cursor();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_private(&mut self, params: &[Vec<u16>], final_byte: u8) {
+        let values: Vec<u16> = params.iter().filter_map(|g| g.first().copied()).collect();
+        let first = values.first().copied().unwrap_or(0);
+        let arg = |idx: usize, def: u16| values.get(idx).copied().filter(|v| *v != 0).unwrap_or(def);
+        match final_byte {
+            b'h' => {
+                for mode in values {
+                    self.set_private_mode(mode, true);
+                }
+            }
+            b'l' => {
+                for mode in values {
+                    self.set_private_mode(mode, false);
+                }
+            }
+            b'J' => self.erase_display(arg(0, 0)),
+            b'K' => self.erase_line(arg(0, 0)),
+            b'n' => match first {
+                6 => {
+                    let (x, y) = self.cursor_position();
+                    let origin = self.active_screen().origin_mode;
+                    let top = self.active_screen().scroll_top;
+                    let y = if origin { y.saturating_sub(top) } else { y };
+                    self.responses
+                        .extend_from_slice(format!("\x1b[?{};{}R", y + 1, x + 1).as_bytes());
+                }
+                15 => self.responses.extend_from_slice(b"\x1b[?13n"),
+                25 => self.responses.extend_from_slice(b"\x1b[?20n"),
+                996 => {
+                    let code = if self.light_theme { 2 } else { 1 };
+                    self.responses
+                        .extend_from_slice(format!("\x1b[?996;{code}n").as_bytes());
+                }
+                _ => {}
+            },
+            b'c' => {
+                // DA1
+                self.responses.extend_from_slice(b"\x1b[?62;4;6;22c");
+            }
+            b'u' => {
+                // Kitty keyboard query
+                let flags = self.kitty_keyboard.flags;
+                self.responses
+                    .extend_from_slice(format!("\x1b[?{}u", flags).as_bytes());
+            }
+            b'p' => {
+                if first == 1 {
+                    // DECRQM? ignore
+                }
+            }
+            b's' => {
+                if first == 1 {
+                    // DECSLRM unsupported; ignore
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_gt(&mut self, params: &[Vec<u16>], final_byte: u8) {
+        let values: Vec<u16> = params.iter().filter_map(|g| g.first().copied()).collect();
+        match final_byte {
+            b'u' => {
+                let flags = values.first().copied().unwrap_or(0).min(31) as u8;
+                self.kitty_keyboard.stack.push(self.kitty_keyboard.flags);
+                self.kitty_keyboard.flags = flags;
+            }
+            b'c' => {
+                // DA2
+                self.responses.extend_from_slice(b"\x1b[>0;2;0c");
+            }
+            b'q' => {
+                // XTVERSION
+                self.responses
+                    .extend_from_slice(b"\x1bP>|darky(0.2.0)\x1b\\");
+            }
+            b'm' => {
+                if values.first().copied().unwrap_or(0) == 4 {
+                    // modifyOtherKeys? ignore
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_lt(&mut self, params: &[Vec<u16>], final_byte: u8) {
+        let values: Vec<u16> = params.iter().filter_map(|g| g.first().copied()).collect();
+        if final_byte == b'u' {
+            let count = values.first().copied().unwrap_or(1).max(1) as usize;
+            for _ in 0..count {
+                if let Some(flags) = self.kitty_keyboard.stack.pop() {
+                    self.kitty_keyboard.flags = flags;
+                } else {
+                    self.kitty_keyboard.flags = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn csi_eq(&mut self, params: &[Vec<u16>], final_byte: u8) {
+        let values: Vec<u16> = params.iter().filter_map(|g| g.first().copied()).collect();
+        if final_byte == b'u' {
+            let flags = values.first().copied().unwrap_or(0).min(31) as u8;
+            let mode = values.get(1).copied().unwrap_or(1);
+            match mode {
+                2 => self.kitty_keyboard.flags |= flags,
+                3 => self.kitty_keyboard.flags &= !flags,
+                _ => self.kitty_keyboard.flags = flags,
+            }
+        }
+    }
+
+    fn set_ansi_mode(&mut self, mode: u16, on: bool) {
+        match mode {
+            4 => self.insert_mode = on,
+            20 => self.newline_mode = on,
+            _ => {}
+        }
+    }
+
+    fn set_private_mode(&mut self, mode: u16, on: bool) {
+        match mode {
+            1 => self.app_cursor_keys = on,
+            5 => {
+                // DECSCNM reverse video swaps the default fg/bg colours.
+                if on {
+                    self.default_fg = self.base_bg;
+                    self.default_bg = self.base_fg;
+                } else {
+                    self.default_fg = self.base_fg;
+                    self.default_bg = self.base_bg;
+                }
+            }
+            6 => {
+                let s = self.active_screen_mut();
+                s.origin_mode = on;
+                s.cursor_x = 0;
+                s.cursor_y = if on { s.scroll_top } else { 0 };
+                s.wrap_next = false;
+            }
+            7 => self.auto_wrap = on,
+            12 => self.cursor_blink = on,
+            25 => self.cursor_visible = on,
+            47 => {
+                if on {
+                    self.enter_alt_screen(false, false);
+                } else {
+                    self.leave_alt_screen(false);
+                }
+            }
+            1000 => self.mouse_mode = if on { MouseMode::Click } else { MouseMode::Off },
+            1002 => self.mouse_mode = if on { MouseMode::Drag } else { MouseMode::Off },
+            1003 => self.mouse_mode = if on { MouseMode::Move } else { MouseMode::Off },
+            1004 => self.focus_reporting = on,
+            1005 => self.mouse_encoding = if on { MouseEncoding::Utf8 } else { MouseEncoding::X10 },
+            1006 => self.mouse_encoding = if on { MouseEncoding::Sgr } else { MouseEncoding::X10 },
+            1015 => self.mouse_encoding = if on { MouseEncoding::Urxvt } else { MouseEncoding::X10 },
+            1047 => {
+                if on {
+                    self.enter_alt_screen(false, true);
+                } else {
+                    self.leave_alt_screen(false);
+                }
+            }
+            1048 => {
+                if on {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if on {
+                    self.enter_alt_screen(true, true);
+                } else {
+                    self.leave_alt_screen(true);
+                }
+            }
+            2004 => self.bracketed_paste = on,
+            2026 => {
+                self.synchronized_output = on;
+                if !on {
+                    self.dirty = true;
+                    for r in &mut self.dirty_rows {
+                        *r = true;
+                    }
+                }
+            }
+            2027 => {}
+            8452 => {}
+            _ => {}
+        }
+    }
+
+    fn apply_sgr(&mut self, params: &[Vec<u16>]) {
+        let groups: Vec<Vec<u16>> = if params.is_empty() {
+            vec![vec![0]]
+        } else {
+            params.to_vec()
+        };
+        let mut i = 0;
+        while i < groups.len() {
+            let group = &groups[i];
+            let code = group.first().copied().unwrap_or(0);
+            let mut consumed = 0usize;
+            let pen = self.active_screen_mut();
+            match code {
+                0 => pen.pen.reset(),
+                1 => pen.pen.attrs.bold = true,
+                2 => pen.pen.attrs.dim = true,
+                3 => pen.pen.attrs.italic = true,
+                4 => {
+                    let style = group.get(1).copied().unwrap_or(1);
+                    pen.pen.attrs.underline = match style {
+                        0 => UnderlineStyle::None,
+                        1 => UnderlineStyle::Single,
+                        2 => UnderlineStyle::Double,
+                        3 => UnderlineStyle::Curly,
+                        4 => UnderlineStyle::Dotted,
+                        5 => UnderlineStyle::Dashed,
+                        _ => UnderlineStyle::Single,
+                    };
+                }
+                5 | 6 => pen.pen.attrs.blink = true,
+                7 => pen.pen.attrs.reverse = true,
+                8 => pen.pen.attrs.hidden = true,
+                9 => pen.pen.attrs.strike = true,
+                21 => pen.pen.attrs.underline = UnderlineStyle::Double,
+                22 => {
+                    pen.pen.attrs.bold = false;
+                    pen.pen.attrs.dim = false;
+                }
+                23 => pen.pen.attrs.italic = false,
+                24 => pen.pen.attrs.underline = UnderlineStyle::None,
+                25 => pen.pen.attrs.blink = false,
+                27 => pen.pen.attrs.reverse = false,
+                28 => pen.pen.attrs.hidden = false,
+                29 => pen.pen.attrs.strike = false,
+                30..=37 => pen.pen.fg = Color::Indexed((code - 30) as u8),
+                38 => {
+                    if let Some((color, used)) = parse_extended_color(&groups, i, true) {
+                        pen.pen.fg = color;
+                        consumed = used;
+                    }
+                }
+                39 => pen.pen.fg = Color::Default,
+                40..=47 => pen.pen.bg = Color::Indexed((code - 40) as u8),
+                48 => {
+                    if let Some((color, used)) = parse_extended_color(&groups, i, false) {
+                        pen.pen.bg = color;
+                        consumed = used;
+                    }
+                }
+                49 => pen.pen.bg = Color::Default,
+                53 => pen.pen.attrs.overline = true,
+                55 => pen.pen.attrs.overline = false,
+                58 => {
+                    if let Some((color, used)) = parse_extended_color(&groups, i, true) {
+                        pen.pen.underline_color = color;
+                        consumed = used;
+                    }
+                }
+                59 => pen.pen.underline_color = Color::Default,
+                90..=97 => pen.pen.fg = Color::Indexed((code - 90 + 8) as u8),
+                100..=107 => pen.pen.bg = Color::Indexed((code - 100 + 8) as u8),
+                _ => {}
+            }
+            i += 1 + consumed;
+        }
+    }
+
+    pub(crate) fn osc_dispatch(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        let mut parts = text.splitn(2, ';');
+        let code = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        match code {
+            "0" | "2" => {
+                self.title = rest.to_string();
+            }
+            "7" => {
+                let path = rest.strip_prefix("file://").unwrap_or(rest);
+                // file://hostname/path -> /path
+                let path = if let Some(idx) = path.find('/') {
+                    &path[idx..]
+                } else {
+                    path
+                };
+                self.cwd = Some(percent_decode(path));
+            }
+            "8" => {
+                let mut it = rest.splitn(2, ';');
+                let params = it.next().unwrap_or("");
+                let uri = it.next().unwrap_or("");
+                if uri.is_empty() {
+                    self.current_hyperlink = None;
+                    self.active_screen_mut().pen.hyperlink = None;
+                } else {
+                    let id = params
+                        .split(':')
+                        .find_map(|p| p.strip_prefix("id="))
+                        .and_then(|v| v.parse::<u32>().ok());
+                    let link_id = if let Some(id) = id {
+                        self.hyperlinks.insert(id, uri.to_string());
+                        id
+                    } else {
+                        let id = self.next_hyperlink;
+                        self.next_hyperlink = self.next_hyperlink.wrapping_add(1).max(1);
+                        self.hyperlinks.insert(id, uri.to_string());
+                        id
+                    };
+                    self.current_hyperlink = Some(link_id);
+                    self.active_screen_mut().pen.hyperlink = Some(link_id);
+                }
+            }
+            "10" | "11" | "12" => {
+                self.handle_osc_color(code, rest);
+            }
+            "4" => {
+                self.handle_osc_palette(rest);
+            }
+            "52" => {
+                let mut it = rest.splitn(2, ';');
+                let _selection = it.next().unwrap_or("c");
+                let data = it.next().unwrap_or("");
+                if data != "?" {
+                    use base64::engine::general_purpose::STANDARD;
+                    use base64::Engine as _;
+                    if let Ok(decoded) = STANDARD.decode(data) {
+                        self.clipboard_requests.push(decoded);
+                    }
+                }
+            }
+            "104" => {
+                if rest.is_empty() {
+                    self.palette = self.base_palette;
+                } else {
+                    for idx in rest.split(';').filter_map(|s| s.parse::<usize>().ok()) {
+                        if idx < 256 {
+                            self.palette[idx] = self.base_palette[idx];
+                        }
+                    }
+                }
+            }
+            "110" => self.default_fg = self.base_fg,
+            "111" => self.default_bg = self.base_bg,
+            "112" => self.cursor_color = self.base_cursor,
+            "133" => {
+                // Shell integration markers: mark prompt rows for the UI.
+                let marker = rest.chars().next().unwrap_or(' ');
+                if marker == 'A' || marker == 'D' {
+                    let y = self.cursor_position().1;
+                    self.prompt_markers.push(y);
+                    if self.prompt_markers.len() > 64 {
+                        self.prompt_markers.remove(0);
+                    }
+                }
+            }
+            "633" | "9" | "22" | "777" => {}
+            _ => {}
+        }
+    }
+
+    fn handle_osc_color(&mut self, code: &str, rest: &str) {
+        match code {
+            "10" => {
+                if rest == "?" {
+                    let rgb = self.default_fg;
+                    self.responses.extend_from_slice(
+                        format!("\x1b]10;{}\x1b\\", format_rgb_osc(rgb)).as_bytes(),
+                    );
+                } else if let Some(rgb) = parse_osc_color(rest) {
+                    self.default_fg = rgb;
+                }
+            }
+            "11" => {
+                if rest == "?" {
+                    let rgb = self.default_bg;
+                    self.responses.extend_from_slice(
+                        format!("\x1b]11;{}\x1b\\", format_rgb_osc(rgb)).as_bytes(),
+                    );
+                } else if let Some(rgb) = parse_osc_color(rest) {
+                    self.default_bg = rgb;
+                }
+            }
+            "12" => {
+                if rest == "?" {
+                    let rgb = self.cursor_color;
+                    self.responses.extend_from_slice(
+                        format!("\x1b]12;{}\x1b\\", format_rgb_osc(rgb)).as_bytes(),
+                    );
+                } else if let Some(rgb) = parse_osc_color(rest) {
+                    self.cursor_color = rgb;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_osc_palette(&mut self, rest: &str) {
+        let mut out = String::new();
+        let mut parts = rest.split(';');
+        while let Some(idx_str) = parts.next() {
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(spec) = parts.next() else {
+                break;
+            };
+            if idx >= 256 {
+                continue;
+            }
+            if spec == "?" {
+                out.push_str(&format!(
+                    "\x1b]4;{};{}\x1b\\",
+                    idx,
+                    format_rgb_osc(self.palette[idx])
+                ));
+            } else if let Some(rgb) = parse_osc_color(spec) {
+                self.palette[idx] = rgb;
+            }
+        }
+        if !out.is_empty() {
+            self.responses.extend_from_slice(out.as_bytes());
+        }
+    }
+
+    pub(crate) fn apc_dispatch(&mut self, bytes: &[u8]) {
+        if bytes.first() == Some(&b'G') {
+            let cursor = self.cursor_position();
+            self.graphics.handle_apc(bytes, cursor);
+            if let Some(placement) = self.graphics.placements.last() {
+                if placement.cursor_moved {
+                    let (x, y) = self.cursor_position();
+                    self.set_cursor(x, y);
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn dcs_dispatch(&mut self, bytes: &[u8]) {
+        if bytes.starts_with(b"+q") {
+            // Kitty keyboard protocol query (DCS + q ... ST)
+            let flags = self.kitty_keyboard.flags;
+            self.responses
+                .extend_from_slice(format!("\x1bP1$r{};1m\x1b\\", flags).as_bytes());
+        }
+    }
+
+    /// Encode a key event using the current Kitty keyboard protocol stack,
+    /// falling back to legacy xterm escape sequences when flags are zero.
+    pub fn encode_key(&self, input: &KeyInput) -> Vec<u8> {
+        let flags = self.kitty_keyboard.flags;
+        let special = is_special_key(input.code);
+        let has_mods = input.mods != 0;
+        if flags != 0 && ((flags & KITTY_KB_ALL_KEYS) != 0 || has_mods || special || input.event_type != KeyEventType::Press) {
+            return encode_kitty_key(input, flags);
+        }
+        if let Some(text) = &input.text {
+            if !text.is_empty() && !(input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT) != 0) {
+                return text.as_bytes().to_vec();
+            }
+        }
+        // Legacy encoding.
+        let code = input.code;
+        if let Some(seq) = legacy_special(code, self.app_cursor_keys, input.mods) {
+            return seq;
+        }
+        if let Some(ch) = input.text.as_ref().and_then(|t| t.chars().next()) {
+            if input.mods & KITTY_MOD_CTRL != 0 && ch.is_ascii_alphabetic() {
+                let ctrl = ((ch.to_ascii_lowercase() as u8) - b'a' + 1) as char;
+                if input.mods & KITTY_MOD_ALT != 0 {
+                    return vec![0x1b, ctrl as u8];
+                }
+                return vec![ctrl as u8];
+            }
+            let mut out = Vec::new();
+            if input.mods & KITTY_MOD_ALT != 0 {
+                out.push(0x1b);
+            }
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            return out;
+        }
+        if code >= 32 && input.mods == 0 {
+            if let Some(ch) = char::from_u32(code) {
+                let mut buf = [0u8; 4];
+                return ch.encode_utf8(&mut buf).as_bytes().to_vec();
+            }
+        }
+        if input.mods & KITTY_MOD_ALT != 0 {
+            vec![0x1b]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn scroll_region_up(lines: &mut Vec<Line>, top: usize, bottom: usize, count: usize, pen: &Pen) {
+    let rows = lines.len();
+    if rows == 0 || top >= rows || bottom >= rows || top > bottom {
+        return;
+    }
+    let count = count.min(bottom - top + 1);
+    let cols = lines[top].cells.len();
+    for _ in 0..count {
+        lines.remove(top);
+        lines.insert(bottom, Line::new(cols, pen));
+    }
+}
+
+fn scroll_region_down(lines: &mut Vec<Line>, top: usize, bottom: usize, count: usize, pen: &Pen) {
+    let rows = lines.len();
+    if rows == 0 || top >= rows || bottom >= rows || top > bottom {
+        return;
+    }
+    let count = count.min(bottom - top + 1);
+    let cols = lines[top].cells.len();
+    for _ in 0..count {
+        lines.remove(bottom);
+        lines.insert(top, Line::new(cols, pen));
+    }
+}
+
+fn parse_params(raw: &[u8]) -> Vec<Vec<u16>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let s = String::from_utf8_lossy(raw);
+    let mut out = Vec::new();
+    for group in s.split(';') {
+        let mut vals = Vec::new();
+        for part in group.split(':') {
+            let v = if part.is_empty() {
+                0
+            } else {
+                part.parse::<u32>().unwrap_or(0).min(u16::MAX as u32) as u16
+            };
+            vals.push(v);
+        }
+        out.push(vals);
+    }
+    out
+}
+
+fn parse_extended_color(
+    groups: &[Vec<u16>],
+    index: usize,
+    _fg: bool,
+) -> Option<(Color, usize)> {
+    let group = groups.get(index)?;
+    let mode = group.get(1).copied();
+    if let Some(mode) = mode {
+        match mode {
+            2 => {
+                if group.len() >= 6 {
+                    return Some((
+                        Color::Rgb(group[3] as u8, group[4] as u8, group[5] as u8),
+                        0,
+                    ));
+                }
+                if group.len() >= 5 {
+                    return Some((
+                        Color::Rgb(group[2] as u8, group[3] as u8, group[4] as u8),
+                        0,
+                    ));
+                }
+            }
+            5 => {
+                if let Some(v) = group.get(2) {
+                    return Some((Color::Indexed(*v as u8), 0));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Semicolon form: 38;5;n or 38;2;r;g;b
+    let mode = groups.get(index + 1)?.first().copied()?;
+    match mode {
+        5 => {
+            let idx = groups.get(index + 2)?.first().copied()? as u8;
+            Some((Color::Indexed(idx), 2))
+        }
+        2 => {
+            let r = groups.get(index + 2)?.first().copied()? as u8;
+            let g = groups.get(index + 3)?.first().copied()? as u8;
+            let b = groups.get(index + 4)?.first().copied()? as u8;
+            Some((Color::Rgb(r, g, b), 4))
+        }
+        _ => None,
+    }
+}
+
+fn is_special_key(code: u32) -> bool {
+    matches!(
+        code,
+        KITTY_KEY_ESCAPE
+            | KITTY_KEY_ENTER
+            | KITTY_KEY_TAB
+            | KITTY_KEY_BACKSPACE
+            | KITTY_KEY_INSERT
+            | KITTY_KEY_DELETE
+            | KITTY_KEY_LEFT
+            | KITTY_KEY_RIGHT
+            | KITTY_KEY_UP
+            | KITTY_KEY_DOWN
+            | KITTY_KEY_PAGE_UP
+            | KITTY_KEY_PAGE_DOWN
+            | KITTY_KEY_HOME
+            | KITTY_KEY_END
+    ) || (57364..=57375).contains(&code)
+}
+
+fn encode_kitty_key(input: &KeyInput, flags: u8) -> Vec<u8> {
+    let mut seq = String::from("\x1b[");
+    seq.push_str(&input.code.to_string());
+    if flags & KITTY_KB_ALTERNATE_KEYS != 0
+        && (input.shifted.is_some() || input.base_layout.is_some())
+    {
+        seq.push(':');
+        if let Some(shifted) = input.shifted {
+            seq.push_str(&shifted.to_string());
+        }
+        if let Some(base) = input.base_layout {
+            seq.push(':');
+            seq.push_str(&base.to_string());
+        }
+    }
+    let modifiers = 1u16 + input.mods as u16;
+    let event_type = match input.event_type {
+        KeyEventType::Press => 1,
+        KeyEventType::Repeat => 2,
+        KeyEventType::Release => 3,
+    };
+    let mut wrote_modifiers = false;
+    if flags & KITTY_KB_REPORT_EVENTS != 0 || input.mods != 0 || input.event_type != KeyEventType::Press {
+        seq.push(';');
+        seq.push_str(&modifiers.to_string());
+        if flags & KITTY_KB_REPORT_EVENTS != 0 {
+            seq.push(':');
+            seq.push_str(&event_type.to_string());
+        }
+        wrote_modifiers = true;
+    }
+    if flags & KITTY_KB_ASSOCIATED_TEXT != 0 && input.event_type != KeyEventType::Release {
+        if let Some(text) = &input.text {
+            if !text.is_empty() {
+                if !wrote_modifiers {
+                    seq.push_str(if flags & KITTY_KB_REPORT_EVENTS != 0 { ";1:1" } else { ";1" });
+                }
+                seq.push(';');
+                for (i, ch) in text.chars().enumerate() {
+                    if i > 0 {
+                        seq.push(':');
+                    }
+                    seq.push_str(&(ch as u32).to_string());
+                }
+            }
+        }
+    }
+    seq.push('u');
+    seq.into_bytes()
+}
+
+fn legacy_special(code: u32, app_cursor: bool, mods: u8) -> Option<Vec<u8>> {
+    let modifier = 1 + mods as u16;
+    // Tilde-style keys (Insert/Delete/PageUp/PageDown/F5..F12).
+    let tilde = match code {
+        KITTY_KEY_INSERT => Some(2),
+        KITTY_KEY_DELETE => Some(3),
+        KITTY_KEY_PAGE_UP => Some(5),
+        KITTY_KEY_PAGE_DOWN => Some(6),
+        57368 => Some(15),
+        57369 => Some(17),
+        57370 => Some(18),
+        57371 => Some(19),
+        57372 => Some(20),
+        57373 => Some(21),
+        57374 => Some(23),
+        57375 => Some(24),
+        _ => None,
+    };
+    if let Some(number) = tilde {
+        return Some(if mods == 0 {
+            format!("\x1b[{number}~").into_bytes()
+        } else {
+            format!("\x1b[{number};{modifier}~").into_bytes()
+        });
+    }
+    // SS3-style keys: F1..F4 and cursor/home/end in application mode.
+    let final_byte = match code {
+        57364 => b'P',
+        57365 => b'Q',
+        57366 => b'R',
+        57367 => b'S',
+        KITTY_KEY_UP => b'A',
+        KITTY_KEY_DOWN => b'B',
+        KITTY_KEY_RIGHT => b'C',
+        KITTY_KEY_LEFT => b'D',
+        KITTY_KEY_HOME => b'H',
+        KITTY_KEY_END => b'F',
+        _ => return None,
+    };
+    let is_function_key = (57364..=57367).contains(&code);
+    if mods != 0 {
+        let mut out = format!("\x1b[1;{modifier}").into_bytes();
+        out.push(final_byte);
+        Some(out)
+    } else if app_cursor || is_function_key {
+        Some(vec![0x1b, b'O', final_byte])
+    } else {
+        Some(vec![0x1b, b'[', final_byte])
+    }
+}
+
+fn parse_osc_color(spec: &str) -> Option<Rgb> {
+    let spec = spec.trim();
+    if let Some(hex) = spec.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some([r, g, b]);
+        }
+        if spec == "#?" {
+            return None;
+        }
+    }
+    if let Some(rest) = spec.strip_prefix("rgb:") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 3 {
+            let scale = |s: &str| -> Option<u8> {
+                let value = u32::from_str_radix(s, 16).ok()?;
+                let max = (1u32 << (4 * s.len().min(4))) - 1;
+                Some(((value * 255 + max / 2) / max) as u8)
+            };
+            return Some([scale(parts[0])?, scale(parts[1])?, scale(parts[2])?]);
+        }
+    }
+    None
+}
+
+fn format_rgb_osc(rgb: Rgb) -> String {
+    format!(
+        "rgb:{:04x}/{:04x}/{:04x}",
+        rgb[0] as u16 * 257,
+        rgb[1] as u16 * 257,
+        rgb[2] as u16 * 257
+    )
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn default_palette() -> [Rgb; 256] {
+    let mut pal = [[0u8; 3]; 256];
+    let ansi16: [Rgb; 16] = [
+        [0, 0, 0],
+        [205, 49, 49],
+        [13, 188, 121],
+        [229, 229, 16],
+        [36, 114, 200],
+        [188, 63, 188],
+        [17, 168, 205],
+        [229, 229, 229],
+        [102, 102, 102],
+        [241, 76, 76],
+        [35, 209, 139],
+        [245, 245, 67],
+        [59, 142, 234],
+        [214, 112, 214],
+        [41, 184, 219],
+        [255, 255, 255],
+    ];
+    for (i, rgb) in ansi16.into_iter().enumerate() {
+        pal[i] = rgb;
+    }
+    let levels: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    for i in 16..232 {
+        let idx = i - 16;
+        let r = levels[idx / 36];
+        let g = levels[(idx / 6) % 6];
+        let b = levels[idx % 6];
+        pal[i] = [r, g, b];
+    }
+    for i in 232..256 {
+        let v = (8 + (i - 232) * 10) as u8;
+        pal[i] = [v, v, v];
+    }
+    pal
+}

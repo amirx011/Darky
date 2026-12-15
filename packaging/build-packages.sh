@@ -18,12 +18,13 @@ usage() {
     cat <<'EOF'
 Usage: bash packaging/build-packages.sh [--skip-build] [--only LIST]
 
-  --skip-build   Do not run the Tauri release build; use the existing
-                 src-tauri/target/release/darky binary.
+  --skip-build   Do not run the cargo release build; use the existing
+                 target/release/darky binary.
   --only LIST    Comma-separated formats to build:
                  deb, rpm, arch, appimage, tarball (default: all).
 
-Requires: dpkg-deb, rpmbuild, bsdtar, tar, python3.
+Requires: cargo (unless --skip-build), dpkg-deb, rpmbuild, bsdtar, tar, zstd,
+          python3.
 The AppImage step downloads appimagetool once into packaging/out/.tools
 when it is not already on PATH (set APPIMAGETOOL to override).
 EOF
@@ -56,27 +57,29 @@ need() {
 need python3
 need tar
 
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/package.json")"
+VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 python3 - "$ROOT" "$VERSION" <<'PY'
-import json, pathlib, re, sys
+import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 version = sys.argv[2]
 errors = []
 def check(label, value):
     if value != version:
         errors.append(f"{label}: {value} != {version}")
-check("package.json", json.loads((root / "package.json").read_text())["version"])
-check("package-lock.json", json.loads((root / "package-lock.json").read_text())["version"])
-check("package-lock.json packages root", json.loads((root / "package-lock.json").read_text())["packages"][""]["version"])
-check("src-tauri/tauri.conf.json", json.loads((root / "src-tauri/tauri.conf.json").read_text())["version"])
-for rel in ["src-tauri/Cargo.toml", "crates/darky-core/Cargo.toml"]:
+for rel in [
+    "crates/darky-app/Cargo.toml",
+    "crates/darky-core/Cargo.toml",
+    "crates/darky-term/Cargo.toml",
+    "crates/darky-render/Cargo.toml",
+    "crates/darky-legacy/Cargo.toml",
+]:
     text = (root / rel).read_text()
     match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
     check(rel, match.group(1) if match else "missing")
-for rel, package in [("src-tauri/Cargo.lock", "darky"), ("src-tauri/Cargo.lock", "darky-core"), ("crates/darky-core/Cargo.lock", "darky-core")]:
-    text = (root / rel).read_text()
-    match = re.search(r'\[\[package\]\]\nname = "' + re.escape(package) + r'"\nversion = "([^"]+)"', text)
-    check(f"{rel} ({package})", match.group(1) if match else "missing")
+lock = (root / "Cargo.lock").read_text()
+for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
+    match = re.search(r'\[\[package\]\]\nname = "' + re.escape(package) + r'"\nversion = "([^"]+)"', lock)
+    check(f"Cargo.lock ({package})", match.group(1) if match else "missing")
 pkgbuild = (root / "packaging/arch/PKGBUILD").read_text()
 match = re.search(r'(?m)^pkgver=(\S+)$', pkgbuild)
 check("packaging/arch/PKGBUILD", match.group(1) if match else "missing")
@@ -91,16 +94,16 @@ if errors:
     sys.exit(1)
 PY
 
-BIN="$ROOT/src-tauri/target/release/darky"
+BIN="$ROOT/target/release/darky"
 
 wants() { [[ ",$ONLY," == *",$1,"* ]]; }
 
 if [ "$SKIP_BUILD" -eq 1 ]; then
     [ -x "$BIN" ] || { echo "Darky release binary not found at $BIN" >&2; exit 1; }
 else
-    need npm
+    need cargo
     log "Building Darky $VERSION (release)"
-    (cd "$ROOT" && npm run tauri -- build --no-bundle)
+    (cd "$ROOT" && cargo build --release --locked -p darky)
     [ -x "$BIN" ] || { echo "Darky release binary missing after build: $BIN" >&2; exit 1; }
 fi
 
@@ -142,14 +145,16 @@ if wants deb; then
         printf 'Architecture: amd64\n'
         printf 'Maintainer: amirx011 <amirx011@users.noreply.github.com>\n'
         printf 'Installed-Size: %s\n' "$installed_size"
-        printf 'Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libsoup-3.0-0, librsvg2-2\n'
-        printf 'Recommends: fonts-jetbrains-mono, xdg-utils\n'
+        printf 'Depends: libc6, libgcc-s1, libwayland-client0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libx11-6, libxcursor1, libxi6, libxrandr2, libvulkan1, libegl1, libgl1, libfontconfig1, libfreetype6\n'
+        printf 'Recommends: fonts-jetbrains-mono, xdg-utils, wl-clipboard\n'
         printf 'Homepage: https://github.com/amirx011/Darky\n'
-        printf 'Description: focused terminal with themes, tabs and matte glass\n'
-        printf ' Darky is a native Linux terminal built with Tauri, Rust and xterm.js.\n'
-        printf ' It ships eight colour themes, three surface presets, tabs that follow\n'
-        printf ' the shell working directory and a clean English-first interface that\n'
-        printf ' switches to right-to-left Persian on Persian system locales.\n'
+        printf 'Description: native GPU terminal with themes, tabs and matte glass\n'
+        printf ' Darky is a native Linux terminal emulator written in Rust with a\n'
+        printf ' custom wgpu/winit GPU renderer, a Kitty-parity VT emulator and\n'
+        printf ' no WebKit or browser dependency. It ships eight colour themes,\n'
+        printf ' three surface presets, tabs that follow the shell working\n'
+        printf ' directory and an English-first interface that switches to\n'
+        printf ' right-to-left Persian on Persian system locales.\n'
     } > "$root/DEBIAN/control"
     (cd "$root" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
     dpkg-deb --root-owner-group -Zxz --build "$root" "$OUT/darky_${VERSION}_amd64.deb" >/dev/null
@@ -188,17 +193,25 @@ if wants arch; then
 pkgname = darky
 pkgbase = darky
 pkgver = ${VERSION}-1
-pkgdesc = A focused terminal with themes, tabs and matte glass
+pkgdesc = Native GPU terminal with themes, tabs and matte glass
 url = https://github.com/amirx011/Darky
 builddate = ${builddate}
 packager = amirx011 <amirx011@users.noreply.github.com>
 size = ${size}
 arch = x86_64
 license = MIT
-depend = webkit2gtk-4.1
-depend = gtk3
-depend = libsoup3
-depend = librsvg
+depend = wayland
+depend = libxkbcommon
+depend = libxkbcommon-x11
+depend = libxcb
+depend = libx11
+depend = libxcursor
+depend = libxi
+depend = libxrandr
+depend = vulkan-icd-loader
+depend = mesa
+depend = fontconfig
+depend = freetype2
 depend = hicolor-icon-theme
 EOF
     (

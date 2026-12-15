@@ -11,22 +11,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NEW="$1"
 
 python3 - "$ROOT" "$NEW" <<'PY'
-import json
 import pathlib
 import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
 new = sys.argv[2]
-
-def update_json(rel, keys):
-    path = root / rel
-    document = json.loads(path.read_text(encoding="utf-8"))
-    data = document
-    for key in keys[:-1]:
-        data = data[key]
-    data[keys[-1]] = new
-    path.write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 def sub(rel, pattern, replacement, count=0, flags=re.M):
     path = root / rel
@@ -36,18 +26,24 @@ def sub(rel, pattern, replacement, count=0, flags=re.M):
         raise SystemExit(f"bump-version: pattern not found in {rel}: {pattern}")
     path.write_text(updated, encoding="utf-8")
 
-update_json("package.json", ["version"])
-update_json("package-lock.json", ["version"])
-update_json("package-lock.json", ["packages", "", "version"])
-update_json("src-tauri/tauri.conf.json", ["version"])
+(root / "VERSION").write_text(new + "\n", encoding="utf-8")
 
-sub("src-tauri/Cargo.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
-sub("crates/darky-core/Cargo.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
-sub("crates/darky-legacy/Cargo.toml", r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
-sub("src-tauri/Cargo.lock", r'(name = "darky"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
-sub("src-tauri/Cargo.lock", r'(name = "darky-core"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
-sub("crates/darky-core/Cargo.lock", r'(name = "darky-core"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
-sub("crates/darky-legacy/Cargo.lock", r'(name = "darky-legacy"\nversion = ")[^"]+(")', rf'\g<1>{new}\g<2>', count=1)
+for rel in [
+    "crates/darky-app/Cargo.toml",
+    "crates/darky-core/Cargo.toml",
+    "crates/darky-term/Cargo.toml",
+    "crates/darky-render/Cargo.toml",
+    "crates/darky-legacy/Cargo.toml",
+]:
+    sub(rel, r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
+
+for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
+    sub(
+        "Cargo.lock",
+        rf'(name = "{re.escape(package)}"\nversion = ")[^"]+(")',
+        rf'\g<1>{new}\g<2>',
+        count=1,
+    )
 
 sub("packaging/arch/PKGBUILD", r'^pkgver=.*$', f'pkgver={new}', count=1)
 sub("packaging/arch/PKGBUILD", r'/refs/tags/v[^/]+\.tar\.gz', f'/refs/tags/v{new}.tar.gz')

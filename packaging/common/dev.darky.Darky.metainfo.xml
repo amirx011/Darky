@@ -7,11 +7,12 @@
   <project_license>MIT</project_license>
   <description>
     <p>
-      Darky is a native Linux terminal built with Tauri, Rust and xterm.js.
-      It ships eight hand-tuned colour themes, three surface presets, tabs
-      that follow the shell's working directory, configurable typography and
-      a clean interface that is English by default and becomes right-to-left
-      Persian when the system locale is Persian.
+      Darky is a native Linux terminal emulator written in Rust with a custom
+      wgpu/winit GPU text renderer and a Kitty-parity VT emulator, with no
+      WebKit or browser dependency. It ships eight hand-tuned colour themes,
+      three surface presets, tabs that follow the shell's working directory,
+      configurable typography and a clean interface that is English by default
+      and becomes right-to-left Persian when the system locale is Persian.
     </p>
   </description>
   <launchable type="desktop-id">darky.desktop</launchable>

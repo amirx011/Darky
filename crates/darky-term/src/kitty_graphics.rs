@@ -1,0 +1,400 @@
+//! Kitty graphics protocol (APC `G`) parser and image store.
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use std::collections::HashMap;
+use std::io::Cursor;
+
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed RGBA8 pixels.
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Placement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    /// Anchor cell (top-left) at the time the placement was created.
+    pub cell_x: usize,
+    pub cell_y: usize,
+    /// Pixel offsets inside the anchor cell.
+    pub x_offset: i32,
+    pub y_offset: i32,
+    /// Requested size in cells; 0 means natural pixel size.
+    pub cols: u32,
+    pub rows: u32,
+    /// Source rectangle in image pixels.
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub z_index: i32,
+    pub cursor_moved: bool,
+}
+
+#[derive(Default, Debug)]
+struct ChunkState {
+    control: Vec<(String, String)>,
+    payload: String,
+}
+
+#[derive(Default, Debug)]
+pub struct KittyGraphics {
+    next_placement_id: u32,
+    next_image_id: u32,
+    pub images: HashMap<u32, Image>,
+    pub placements: Vec<Placement>,
+    chunk: Option<ChunkState>,
+    /// Responses to bytes written back to the PTY.
+    pub responses: Vec<Vec<u8>>,
+}
+
+impl KittyGraphics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.placements.clear();
+        self.chunk = None;
+    }
+
+    fn next_image_id(&mut self) -> u32 {
+        self.next_image_id = self.next_image_id.wrapping_add(1).max(1);
+        while self.images.contains_key(&self.next_image_id) {
+            self.next_image_id = self.next_image_id.wrapping_add(1).max(1);
+        }
+        self.next_image_id
+    }
+
+    fn next_placement_id(&mut self) -> u32 {
+        self.next_placement_id = self.next_placement_id.wrapping_add(1).max(1);
+        self.next_placement_id
+    }
+
+    fn reply(&mut self, id: Option<u32>, quiet: bool, ok: bool, message: &str) {
+        if quiet && ok {
+            return;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x1b_G");
+        if let Some(id) = id {
+            out.extend_from_slice(format!("i={id};").as_bytes());
+        }
+        out.extend_from_slice(message.as_bytes());
+        out.extend_from_slice(b"\x1b\\");
+        self.responses.push(out);
+    }
+
+    /// Parse an APC payload (without the leading `ESC _` or trailing `ESC \`).
+    /// `cursor` is the current cursor cell, used to anchor placements.
+    pub fn handle_apc(&mut self, payload: &[u8], cursor: (usize, usize)) {
+        if payload.first() != Some(&b'G') {
+            return;
+        }
+        let body = &payload[1..];
+        let (control_bytes, data_bytes) = match body.iter().position(|&b| b == b';') {
+            Some(idx) => (&body[..idx], &body[idx + 1..]),
+            None => (body, &[][..]),
+        };
+        let control_text = String::from_utf8_lossy(control_bytes);
+        let control: Vec<(String, String)> = control_text
+            .split(',')
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                Some((k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
+        let quiet = control
+            .iter()
+            .find(|(k, _)| k == "q")
+            .and_then(|(_, v)| v.parse::<u8>().ok())
+            .map(|v| v >= 1)
+            .unwrap_or(false);
+        let more = control
+            .iter()
+            .find(|(k, _)| k == "m")
+            .and_then(|(_, v)| v.parse::<u8>().ok())
+            .map(|v| v == 1)
+            .unwrap_or(false);
+
+        let data = String::from_utf8_lossy(data_bytes);
+        let state = self.chunk.get_or_insert_with(ChunkState::default);
+        if state.control.is_empty() {
+            state.control = control.clone();
+        }
+        state.payload.push_str(&data);
+        if more {
+            return;
+        }
+        let state = self.chunk.take().unwrap_or_default();
+        let control = if control.is_empty() {
+            state.control
+        } else {
+            // Later chunks may carry extra keys (e.g. m only).
+            let mut merged = state.control;
+            for (k, v) in control {
+                if k != "m" {
+                    merged.retain(|(existing, _)| existing != &k);
+                    merged.push((k, v));
+                }
+            }
+            merged
+        };
+        let payload = state.payload;
+
+        let get = |key: &str| -> Option<&str> {
+            control
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        let action = get("a").unwrap_or("t");
+        let format = get("f").and_then(|v| v.parse::<u32>().ok()).unwrap_or(32);
+        let transmit = get("t").unwrap_or("d");
+        let image_id = get("i").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let placement_id = get("p").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let requested_cols = get("c").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let requested_rows = get("r").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let x_offset = get("x").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let y_offset = get("y").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let z_index = get("z").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let src_x = get("X").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let src_y = get("Y").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let src_w = get("w").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let src_h = get("h").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let cursor_moved = get("C").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) == 1;
+
+        match action {
+            "q" => {
+                let id = if image_id == 0 { None } else { Some(image_id) };
+                self.reply(id, quiet, true, "OK");
+            }
+            "t" | "T" => {
+                if transmit != "d" {
+                    let id = if image_id == 0 { None } else { Some(image_id) };
+                    self.reply(id, quiet, false, "ENOTSUP:only direct transmission");
+                    return;
+                }
+                let bytes = match STANDARD.decode(payload.as_bytes()) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        let id = if image_id == 0 { None } else { Some(image_id) };
+                        self.reply(id, quiet, false, "EBADB64:invalid base64 payload");
+                        return;
+                    }
+                };
+                let decoded = match format {
+                    24 | 32 => decode_raw(&bytes, format, get("s"), get("v")),
+                    100 => decode_png(&bytes),
+                    _ => None,
+                };
+                let Some((width, height, pixels)) = decoded else {
+                    let id = if image_id == 0 { None } else { Some(image_id) };
+                    self.reply(id, quiet, false, "EDECODE:could not decode image");
+                    return;
+                };
+                let id = if image_id != 0 {
+                    image_id
+                } else {
+                    self.next_image_id()
+                };
+                self.images.insert(
+                    id,
+                    Image {
+                        id,
+                        width,
+                        height,
+                        pixels,
+                    },
+                );
+                if action == "T" {
+                    self.put_placement(
+                        id,
+                        placement_id,
+                        cursor,
+                        x_offset,
+                        y_offset,
+                        requested_cols,
+                        requested_rows,
+                        src_x,
+                        src_y,
+                        src_w,
+                        src_h,
+                        z_index,
+                        cursor_moved,
+                    );
+                }
+                self.reply(Some(id), quiet, true, "OK");
+            }
+            "p" => {
+                let id = if image_id != 0 { image_id } else { self.next_image_id() };
+                if !self.images.contains_key(&id) {
+                    self.reply(Some(id), quiet, false, "ENOENT:unknown image");
+                    return;
+                }
+                self.put_placement(
+                    id,
+                    placement_id,
+                    cursor,
+                    x_offset,
+                    y_offset,
+                    requested_cols,
+                    requested_rows,
+                    src_x,
+                    src_y,
+                    src_w,
+                    src_h,
+                    z_index,
+                    cursor_moved,
+                );
+                self.reply(Some(id), quiet, true, "OK");
+            }
+            "d" => {
+                let what = get("d").unwrap_or("a");
+                match what {
+                    "a" => self.clear(),
+                    "i" => {
+                        let id = image_id;
+                        self.images.remove(&id);
+                        self.placements.retain(|p| p.image_id != id);
+                    }
+                    "p" => {
+                        self.placements.retain(|p| {
+                            if placement_id != 0 {
+                                p.placement_id != placement_id
+                            } else if image_id != 0 {
+                                p.image_id != image_id
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    "c" => {
+                        self.placements
+                            .retain(|p| (p.cell_x, p.cell_y) != cursor);
+                    }
+                    _ => {}
+                }
+                self.reply(
+                    if image_id == 0 { None } else { Some(image_id) },
+                    quiet,
+                    true,
+                    "OK",
+                );
+            }
+            _ => {
+                let id = if image_id == 0 { None } else { Some(image_id) };
+                self.reply(id, quiet, false, "ENOTSUP:unsupported action");
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_placement(
+        &mut self,
+        image_id: u32,
+        placement_id: u32,
+        cursor: (usize, usize),
+        x_offset: i32,
+        y_offset: i32,
+        cols: u32,
+        rows: u32,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        z_index: i32,
+        cursor_moved: bool,
+    ) {
+        let pid = if placement_id != 0 {
+            placement_id
+        } else {
+            self.next_placement_id()
+        };
+        let image = self.images.get(&image_id);
+        let (w, h) = image
+            .map(|img| (img.width, img.height))
+            .unwrap_or((0, 0));
+        let src_w = if src_w == 0 { w.saturating_sub(src_x) } else { src_w };
+        let src_h = if src_h == 0 { h.saturating_sub(src_y) } else { src_h };
+        self.placements.push(Placement {
+            image_id,
+            placement_id: pid,
+            cell_x: cursor.0,
+            cell_y: cursor.1,
+            x_offset,
+            y_offset,
+            cols,
+            rows,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            z_index,
+            cursor_moved,
+        });
+    }
+}
+
+fn decode_raw(bytes: &[u8], format: u32, width: Option<&str>, height: Option<&str>) -> Option<(u32, u32, Vec<u8>)> {
+    let w: u32 = width?.parse().ok()?;
+    let h: u32 = height?.parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    let expected = pixels.checked_mul(if format == 24 { 3 } else { 4 })?;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    if format == 24 {
+        for chunk in bytes.chunks_exact(3) {
+            rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+        }
+    } else {
+        rgba.extend_from_slice(bytes);
+    }
+    Some((w, h, rgba))
+}
+
+fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let pixels = info.width as usize * info.height as usize;
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(data),
+        png::ColorType::Rgb => {
+            for chunk in data.chunks_exact(3) {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for chunk in data.chunks_exact(2) {
+                rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in data {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    if rgba.len() != pixels * 4 {
+        return None;
+    }
+    Some((info.width, info.height, rgba))
+}

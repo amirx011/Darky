@@ -3,24 +3,24 @@
 pkgname=darky
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="A focused terminal with themes, tabs and matte glass"
+pkgdesc="Native GPU terminal with themes, tabs and matte glass"
 arch=('x86_64')
 url="https://github.com/amirx011/Darky"
 license=('MIT')
-depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'librsvg' 'hicolor-icon-theme')
-makedepends=('rust' 'cargo' 'nodejs' 'npm' 'pkgconf')
+depends=('wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'vulkan-icd-loader' 'mesa' 'fontconfig' 'freetype2' 'hicolor-icon-theme')
+makedepends=('rust' 'cargo')
+optdepends=('ttf-jetbrains-mono-nerd: coding font with ligatures and icons' 'wl-clipboard: Wayland clipboard integration')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
   cd "$srcdir/Darky-$pkgver"
-  npm ci --no-audit --no-fund
-  npm run tauri -- build --no-bundle
+  cargo build --release --locked -p darky
 }
 
 package() {
   cd "$srcdir/Darky-$pkgver"
-  install -Dm755 src-tauri/target/release/darky "$pkgdir/usr/bin/darky"
+  install -Dm755 target/release/darky "$pkgdir/usr/bin/darky"
   install -d "$pkgdir/usr/share/applications"
   sed 's|@EXEC@|/usr/bin/darky|g' packaging/common/darky.desktop.in \
     > "$pkgdir/usr/share/applications/darky.desktop"

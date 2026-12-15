@@ -307,7 +307,7 @@ pub fn install_darky_terminal_app(script_dir: &Path) -> bool {
     println!("{}━━━ Step 7b: Darky app ━━━{}", app::BOLD, app::RESET);
     let app_installer = script_dir.join("../scripts/install.sh");
     let app_bin = app::home().join(".local/bin/darky");
-    let built = script_dir.join("../src-tauri/target/release/darky");
+    let built = script_dir.join("../target/release/darky");
 
     if !app_installer.is_file() {
         app::info("scripts/install.sh not found — skipping Darky app.");
@@ -339,17 +339,18 @@ pub fn install_darky_terminal_app(script_dir: &Path) -> bool {
         return true;
     }
     let mut missing = Vec::new();
-    for tool in ["cargo", "npm", "pkg-config"] {
+    for tool in ["cargo", "pkg-config"] {
         if !app::cmd_exists(tool) {
             missing.push(tool.to_string());
         }
     }
     if app::cmd_exists("pkg-config") {
         for pkg in [
-            "webkit2gtk-4.1",
-            "javascriptcoregtk-4.1",
-            "libsoup-3.0",
-            "gtk+-3.0",
+            "wayland-client",
+            "xkbcommon",
+            "x11",
+            "fontconfig",
+            "freetype2",
         ] {
             if !app::run_quiet("pkg-config", &["--exists", pkg]) {
                 missing.push(pkg.to_string());
@@ -361,7 +362,7 @@ pub fn install_darky_terminal_app(script_dir: &Path) -> bool {
             "Darky build tools/libraries are missing: {}",
             missing.join(" ")
         ));
-        app::info("Install the Tauri v2 Linux dependencies (see scripts/install.sh --help).");
+        app::info("Install the native Linux build dependencies (see scripts/install.sh --help).");
         app::info(&format!(
             "Then build it with: bash {}",
             app_installer.display()

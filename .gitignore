@@ -9,13 +9,7 @@ AGENTS.md
 *~
 .DS_Store
 
-# ── Rust / Tauri / frontend ────────────────────
-node_modules/
-dist/
-src-tauri/target/
-src-tauri/gen/
-src-tauri/icons/*.icns
-src-tauri/icons/*.ico
+# ── Rust build output ──────────────────────────
 crates/*/target/
 core/target/
 target/

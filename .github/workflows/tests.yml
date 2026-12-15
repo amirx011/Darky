@@ -45,35 +45,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fish zsh desktop-file-utils
       - name: Build legacy Rust binary
-        run: cargo build --release --manifest-path crates/darky-legacy/Cargo.toml
+        run: cargo build --release --locked -p darky-legacy
       - name: Run tests
         run: bash tests/run.sh
 
   darky:
-    name: Darky (Tauri)
+    name: Darky native (Rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: package-lock.json
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Tauri Linux dependencies
+      - name: Install native Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
-            libsoup-3.0-dev libgtk-3-dev librsvg2-dev libxdo-dev \
-            libssl-dev build-essential curl wget file
-      - name: Rust PTY and config tests
-        run: cargo test --manifest-path crates/darky-core/Cargo.toml --locked
-      - name: Frontend and Tauri build
+            build-essential pkg-config \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxcb1-dev \
+            libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libfontconfig1-dev libfreetype6-dev
+      - name: Workspace tests (emulator, renderer, core, legacy)
+        run: cargo test --workspace --locked
+      - name: Build release binary
         run: |
-          npm ci --no-audit --no-fund
-          npm run build
-          npm run tauri -- build --no-bundle
+          cargo build --release --locked -p darky
+          test -x target/release/darky
 
   desktop-terminal-matrix:
     name: ${{ matrix.desktop }} · ${{ matrix.terminals }}
@@ -139,14 +135,14 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - name: Build static legacy binary
-        run: cargo build --release --manifest-path crates/darky-legacy/Cargo.toml --target x86_64-unknown-linux-musl
+        run: cargo build --release --locked -p darky-legacy --target x86_64-unknown-linux-musl
       - name: Run tests inside ${{ matrix.name }}
         env:
           EXPECT_PM: ${{ matrix.expect_pm }}
         run: |
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/src" -w /src \
-            -v "$GITHUB_WORKSPACE/crates/darky-legacy/target/x86_64-unknown-linux-musl/release/darky-legacy:/usr/local/bin/darky-legacy:ro" \
+            -v "$GITHUB_WORKSPACE/target/x86_64-unknown-linux-musl/release/darky-legacy:/usr/local/bin/darky-legacy:ro" \
             -e DARKY_LEGACY_BIN=/usr/local/bin/darky-legacy \
             -e DARKY_EXPECT_PM="$EXPECT_PM" \
             ${{ matrix.image }} \

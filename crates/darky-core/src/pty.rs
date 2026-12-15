@@ -177,11 +177,16 @@ impl PtyManager {
     }
 
     pub fn write(&self, id: u32, data: &str) -> Result<(), String> {
+        self.write_bytes(id, data.as_bytes())
+    }
+
+    /// Write raw bytes (keyboard input, terminal replies, bracketed paste).
+    pub fn write_bytes(&self, id: u32, data: &[u8]) -> Result<(), String> {
         let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
         let session = sessions.get_mut(&id).ok_or("unknown terminal session")?;
         session
             .writer
-            .write_all(data.as_bytes())
+            .write_all(data)
             .and_then(|_| session.writer.flush())
             .map_err(|err| format!("could not write to shell: {err}"))
     }

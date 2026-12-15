@@ -1,0 +1,195 @@
+//! GPU pipelines for solid rounded quads, textures and the final composite.
+
+pub const QUAD_WGSL: &str = r#"
+struct Globals {
+    screen: vec2<f32>,
+    opacity: f32,
+    radius: f32,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+struct InstanceIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>, // x = radius, y = border width
+    @location(4) border_color: vec4<f32>,
+    @location(5) clip: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>,
+    @location(4) border_color: vec4<f32>,
+    @location(5) screen_pos: vec2<f32>,
+    @location(6) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32, inst: InstanceIn) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let corner = corners[idx];
+    let local = corner * inst.size;
+    let px = inst.pos + local;
+    let ndc = vec2<f32>(
+        px.x / globals.screen.x * 2.0 - 1.0,
+        1.0 - px.y / globals.screen.y * 2.0,
+    );
+    var out: VsOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.local = local;
+    out.size = inst.size;
+    out.color = inst.color;
+    out.params = inst.params;
+    out.border_color = inst.border_color;
+    out.screen_pos = px;
+    out.clip = inst.clip;
+    return out;
+}
+
+fn sdf_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.screen_pos.x < in.clip.x || in.screen_pos.y < in.clip.y || in.screen_pos.x > in.clip.z || in.screen_pos.y > in.clip.w) {
+        discard;
+    }
+    let half = in.size * 0.5;
+    let radius = min(in.params.x, min(half.x, half.y));
+    let p = in.local - half;
+    let d = sdf_round_box(p, half, radius);
+    let aa = 0.75;
+    let coverage = clamp(0.5 - d / aa, 0.0, 1.0);
+    var color = in.color;
+    let border = in.params.y;
+    if (border > 0.0) {
+        let inner = clamp(-d / border, 0.0, 1.0);
+        color = mix(in.border_color, in.color, smoothstep(0.0, 1.0, inner));
+    }
+    let a = color.a * coverage;
+    return vec4<f32>(color.rgb * a, a);
+}
+"#;
+
+pub const IMAGE_WGSL: &str = r#"
+struct Globals {
+    screen: vec2<f32>,
+    opacity: f32,
+    radius: f32,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct ImageIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) uv: vec4<f32>,
+    @location(3) alpha: f32,
+};
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32, inst: ImageIn) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let corner = corners[idx];
+    let px = inst.pos + corner * inst.size;
+    let ndc = vec2<f32>(
+        px.x / globals.screen.x * 2.0 - 1.0,
+        1.0 - px.y / globals.screen.y * 2.0,
+    );
+    var out: VsOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = mix(inst.uv.xy, inst.uv.zw, corner);
+    out.alpha = inst.alpha;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, in.uv);
+    let a = c.a * in.alpha;
+    return vec4<f32>(c.rgb * a, a);
+}
+"#;
+
+pub const COMPOSITE_WGSL: &str = r#"
+struct Globals {
+    screen: vec2<f32>,
+    opacity: f32,
+    radius: f32,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let corner = corners[idx];
+    let ndc = vec2<f32>(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0);
+    var out: VsOut;
+    out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = corner;
+    return out;
+}
+
+fn sdf_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, in.uv);
+    var alpha = globals.opacity;
+    if (globals.radius > 0.0) {
+        let px = in.uv * globals.screen;
+        let half = globals.screen * 0.5;
+        let d = sdf_round_box(px - half, half, globals.radius);
+        alpha = alpha * clamp(0.5 - d, 0.0, 1.0);
+    }
+    let a = c.a * alpha;
+    return vec4<f32>(c.rgb * a, a);
+}
+"#;

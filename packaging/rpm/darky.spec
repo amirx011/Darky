@@ -3,7 +3,7 @@
 Name:           darky
 Version:        @VERSION@
 Release:        1
-Summary:        A focused terminal with themes, tabs and matte glass
+Summary:        Native GPU terminal with themes, tabs and matte glass
 License:        MIT
 URL:            https://github.com/amirx011/Darky
 Source0:        %{name}-%{version}.tar.gz
@@ -11,27 +11,50 @@ Source0:        %{name}-%{version}.tar.gz
 BuildArch:      x86_64
 
 %if 0%{?suse_version}
-Requires:       libwebkit2gtk-4_1-0
-Requires:       libgtk-3-0
-Requires:       libsoup-3_0-0
-Requires:       librsvg-2-2
+Requires:       libwayland-client0
+Requires:       libwayland-egl1
+Requires:       libxkbcommon0
+Requires:       libxkbcommon-x11-0
+Requires:       libxcb1
+Requires:       libX11-6
+Requires:       libXcursor1
+Requires:       libXi6
+Requires:       libXrandr2
+Requires:       libvulkan1
+Requires:       libEGL1
+Requires:       libGL1
+Requires:       fontconfig
+Requires:       freetype2
 %else
-Requires:       webkit2gtk4.1
-Requires:       gtk3
-Requires:       libsoup3
-Requires:       librsvg2
+Requires:       wayland
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       libxcb
+Requires:       libX11
+Requires:       libXcursor
+Requires:       libXi
+Requires:       libXrandr
+Requires:       vulkan-loader
+Requires:       mesa-libEGL
+Requires:       mesa-libGL
+Requires:       fontconfig
+Requires:       freetype
 %endif
 Recommends:     jetbrains-mono-fonts
 %if 0%{?suse_version}
 Recommends:     jetbrains-mono-fonts
+Recommends:     wl-clipboard
+%else
+Recommends:     wl-clipboard
 %endif
 
 %description
-Darky is a native Linux terminal built with Tauri, Rust and xterm.js.
-It ships eight hand-tuned colour themes, three surface presets, tabs that
-follow the shell's working directory, configurable typography and a clean
-interface that is English by default and becomes right-to-left Persian when
-the system locale is Persian.
+Darky is a native Linux terminal emulator written in Rust with a custom
+wgpu/winit GPU text renderer, a Kitty-parity VT emulator and no WebKit or
+browser dependency. It ships eight hand-tuned colour themes, three surface
+presets, tabs that follow the shell's working directory, configurable
+typography and a clean interface that is English by default and becomes
+right-to-left Persian when the system locale is Persian.
 
 %prep
 %setup -q

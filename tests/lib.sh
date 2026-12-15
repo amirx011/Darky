@@ -9,7 +9,7 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 
 # The legacy ecosystem is a Rust binary. Tests invoke the compiled binary's
 # hidden `__test` helpers (or its user-facing CLI) against throwaway $HOME.
-export BIN="${DARKY_LEGACY_BIN:-$ROOT/crates/darky-legacy/target/release/darky-legacy}"
+export BIN="${DARKY_LEGACY_BIN:-$ROOT/target/release/darky-legacy}"
 if [ ! -x "$BIN" ]; then
     cargo build --release --manifest-path "$ROOT/crates/darky-legacy/Cargo.toml" --quiet >/dev/null 2>&1 || true
 fi

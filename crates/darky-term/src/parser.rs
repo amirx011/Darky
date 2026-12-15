@@ -1,0 +1,404 @@
+//! Byte-oriented VT parser: C0 controls, ESC, CSI, OSC, DCS and APC strings.
+
+use crate::terminal::Terminal;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    CsiEntry,
+    CsiParam,
+    CsiIntermediate,
+    CsiIgnore,
+    Osc,
+    OscEsc,
+    Apc,
+    ApcEsc,
+    Dcs,
+    DcsEsc,
+    IgnoreString,
+    IgnoreStringEsc,
+}
+
+pub struct Parser {
+    state: State,
+    prefix: Vec<u8>,
+    params: Vec<u8>,
+    intermediates: Vec<u8>,
+    string: Vec<u8>,
+    utf8_buf: [u8; 4],
+    utf8_len: usize,
+    utf8_need: usize,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self {
+            state: State::Ground,
+            prefix: Vec::new(),
+            params: Vec::new(),
+            intermediates: Vec::new(),
+            string: Vec::new(),
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_need: 0,
+        }
+    }
+}
+
+const MAX_STRING: usize = 16 * 1024 * 1024;
+
+impl Parser {
+    pub fn advance(&mut self, term: &mut Terminal, bytes: &[u8]) {
+        for &byte in bytes {
+            self.advance_byte(term, byte);
+        }
+    }
+
+    fn clear_sequence(&mut self) {
+        self.prefix.clear();
+        self.params.clear();
+        self.intermediates.clear();
+        self.string.clear();
+    }
+
+    fn advance_byte(&mut self, term: &mut Terminal, byte: u8) {
+        match self.state {
+            State::Ground => self.ground(term, byte),
+            State::Escape => self.escape(term, byte),
+            State::EscapeIntermediate => match byte {
+                0x20..=0x2f => self.intermediates.push(byte),
+                0x30..=0x7e => {
+                    term.esc_dispatch(&self.intermediates, byte);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                }
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x00..=0x1f => term.execute_byte(byte),
+                _ => {}
+            },
+            State::CsiEntry => match byte {
+                0x3c..=0x3f => {
+                    self.prefix.push(byte);
+                    self.state = State::CsiParam;
+                }
+                0x30..=0x3b => {
+                    self.params.push(byte);
+                    self.state = State::CsiParam;
+                }
+                0x20..=0x2f => {
+                    self.intermediates.push(byte);
+                    self.state = State::CsiIntermediate;
+                }
+                0x40..=0x7e => {
+                    term.csi_dispatch(&self.prefix, &self.params, &self.intermediates, byte);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                }
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x00..=0x1f => term.execute_byte(byte),
+                _ => {}
+            },
+            State::CsiParam => match byte {
+                0x30..=0x3f => self.params.push(byte),
+                0x20..=0x2f => {
+                    self.intermediates.push(byte);
+                    self.state = State::CsiIntermediate;
+                }
+                0x40..=0x7e => {
+                    term.csi_dispatch(&self.prefix, &self.params, &self.intermediates, byte);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                }
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x00..=0x1f => term.execute_byte(byte),
+                _ => {
+                    self.clear_sequence();
+                    self.state = State::CsiIgnore;
+                }
+            },
+            State::CsiIntermediate => match byte {
+                0x20..=0x2f => self.intermediates.push(byte),
+                0x40..=0x7e => {
+                    term.csi_dispatch(&self.prefix, &self.params, &self.intermediates, byte);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                }
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x00..=0x1f => term.execute_byte(byte),
+                _ => {
+                    self.clear_sequence();
+                    self.state = State::CsiIgnore;
+                }
+            },
+            State::CsiIgnore => match byte {
+                0x40..=0x7e => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                }
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x00..=0x1f => term.execute_byte(byte),
+                _ => {}
+            },
+            State::Osc => match byte {
+                0x07 | 0x9c => {
+                    term.osc_dispatch(&self.string);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => self.state = State::OscEsc,
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {
+                    if self.string.len() < MAX_STRING {
+                        self.string.push(byte);
+                    }
+                }
+            },
+            State::OscEsc => match byte {
+                b'\\' => {
+                    term.osc_dispatch(&self.string);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {
+                    // A new escape sequence interrupted the unfinished OSC.
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                    self.escape(term, byte);
+                }
+            },
+            State::Apc => match byte {
+                0x9c => {
+                    term.apc_dispatch(&self.string);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => self.state = State::ApcEsc,
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {
+                    if self.string.len() < MAX_STRING {
+                        self.string.push(byte);
+                    }
+                }
+            },
+            State::ApcEsc => match byte {
+                b'\\' => {
+                    term.apc_dispatch(&self.string);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                    self.escape(term, byte);
+                }
+            },
+            State::Dcs => match byte {
+                0x9c => {
+                    term.dcs_dispatch(&self.string);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => self.state = State::DcsEsc,
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {
+                    if self.string.len() < MAX_STRING {
+                        self.string.push(byte);
+                    }
+                }
+            },
+            State::DcsEsc => match byte {
+                b'\\' => {
+                    term.dcs_dispatch(&self.string);
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                    self.escape(term, byte);
+                }
+            },
+            State::IgnoreString => match byte {
+                0x9c => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                0x1b => self.state = State::IgnoreStringEsc,
+                0x18 | 0x1a => {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                }
+                _ => {}
+            },
+            State::IgnoreStringEsc => {
+                if byte == b'\\' {
+                    self.clear_sequence();
+                    self.state = State::Ground;
+                } else {
+                    self.clear_sequence();
+                    self.state = State::Escape;
+                    self.escape(term, byte);
+                }
+            }
+        }
+    }
+
+    fn ground(&mut self, term: &mut Terminal, byte: u8) {
+        match byte {
+            0x1b => {
+                self.clear_sequence();
+                self.state = State::Escape;
+            }
+            0x00..=0x1f => {
+                term.execute_byte(byte);
+            }
+            0x7f => {}
+            0x20..=0x7e => {
+                self.flush_utf8(term);
+                term.print_char(byte as char);
+            }
+            _ => {
+                // UTF-8 multibyte sequence.
+                if self.utf8_need == 0 {
+                    let (need, mask) = if byte & 0xe0 == 0xc0 {
+                        (1, 0x1f)
+                    } else if byte & 0xf0 == 0xe0 {
+                        (2, 0x0f)
+                    } else if byte & 0xf8 == 0xf0 {
+                        (3, 0x07)
+                    } else {
+                        term.print_char('\u{fffd}');
+                        return;
+                    };
+                    self.utf8_buf[0] = byte & mask;
+                    self.utf8_len = 1;
+                    self.utf8_need = need;
+                } else if byte & 0xc0 == 0x80 {
+                    self.utf8_buf[self.utf8_len] = byte & 0x3f;
+                    self.utf8_len += 1;
+                    self.utf8_need -= 1;
+                    if self.utf8_need == 0 {
+                        let mut cp: u32 = 0;
+                        for i in 0..self.utf8_len {
+                            cp = (cp << 6) | self.utf8_buf[i] as u32;
+                        }
+                        self.utf8_len = 0;
+                        let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
+                        term.print_char(ch);
+                    }
+                } else {
+                    self.utf8_need = 0;
+                    self.utf8_len = 0;
+                    term.print_char('\u{fffd}');
+                    // Reprocess this byte in Ground (it may be ESC/C0/ASCII).
+                    self.ground(term, byte);
+                }
+            }
+        }
+    }
+
+    fn flush_utf8(&mut self, term: &mut Terminal) {
+        if self.utf8_need > 0 {
+            self.utf8_need = 0;
+            self.utf8_len = 0;
+            term.print_char('\u{fffd}');
+        }
+    }
+
+    fn escape(&mut self, term: &mut Terminal, byte: u8) {
+        match byte {
+            b'[' => {
+                self.clear_sequence();
+                self.state = State::CsiEntry;
+            }
+            b']' => {
+                self.clear_sequence();
+                self.state = State::Osc;
+            }
+            b'_' => {
+                self.clear_sequence();
+                self.state = State::Apc;
+            }
+            b'P' => {
+                self.clear_sequence();
+                self.state = State::Dcs;
+            }
+            b'^' | b'X' => {
+                self.clear_sequence();
+                self.state = State::IgnoreString;
+            }
+            b'\\' => {
+                self.clear_sequence();
+                self.state = State::Ground;
+            }
+            b' '..=b'/' => {
+                self.intermediates.push(byte);
+                self.state = State::EscapeIntermediate;
+            }
+            b'0'..=b'~' => {
+                term.esc_dispatch(&[], byte);
+                self.clear_sequence();
+                self.state = State::Ground;
+            }
+            0x1b => {
+                self.clear_sequence();
+                self.state = State::Escape;
+            }
+            0x18 | 0x1a => {
+                self.clear_sequence();
+                self.state = State::Ground;
+            }
+            0x00..=0x1f => term.execute_byte(byte),
+            _ => {
+                self.clear_sequence();
+                self.state = State::Ground;
+            }
+        }
+    }
+}

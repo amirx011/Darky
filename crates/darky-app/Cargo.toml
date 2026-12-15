@@ -1,0 +1,22 @@
+[package]
+name = "darky"
+version = "0.2.0"
+edition = "2021"
+description = "Darky — a native GPU-accelerated terminal emulator"
+license = "MIT"
+
+[[bin]]
+name = "darky"
+path = "src/main.rs"
+
+[dependencies]
+darky-core = { path = "../darky-core" }
+darky-term = { path = "../darky-term" }
+darky-render = { path = "../darky-render" }
+winit = "0.31.0-beta.5"
+wgpu = "30"
+pollster = "0.4"
+base64 = "0.22"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+png = "0.17"
+serde_json = "1"

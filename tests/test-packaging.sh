@@ -1,91 +1,68 @@
 #!/usr/bin/env bash
-# Static checks for the Darky product metadata, UI shell and distro packaging.
+# Static checks for the Darky native product metadata, UI contract and distro
+# packaging.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/package.json")"
+VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 
 ck "version is semver" '[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]'
 ck "version consistent across metadata" 'python3 - "$ROOT" "$VERSION" <<'"'"'PY'"'"'
-import json, pathlib, re, sys
+import pathlib, re, sys
 root = pathlib.Path(sys.argv[1]); version = sys.argv[2]
-def j(rel, *keys):
-    data = json.loads((root / rel).read_text())
-    for key in keys: data = data[key]
-    return data
-def cargo(rel, name):
+def cargo_version(rel):
     text = (root / rel).read_text()
-    m = re.search(r"\[\[package\]\]\nname = \"" + re.escape(name) + r"\"\nversion = \"([^\"]+)\"", text)
+    m = re.search(r"(?m)^version = \"([^\"]+)\"", text)
     return m.group(1) if m else None
-checks = {
-  "package.json": j("package.json", "version"),
-  "package-lock.json": j("package-lock.json", "version"),
-  "tauri.conf.json": j("src-tauri/tauri.conf.json", "version"),
-  "src-tauri/Cargo.toml": re.search(r"(?m)^version = \"([^\"]+)\"", (root / "src-tauri/Cargo.toml").read_text()).group(1),
-  "crates Cargo.toml": re.search(r"(?m)^version = \"([^\"]+)\"", (root / "crates/darky-core/Cargo.toml").read_text()).group(1),
-  "legacy Cargo.toml": re.search(r"(?m)^version = \"([^\"]+)\"", (root / "crates/darky-legacy/Cargo.toml").read_text()).group(1),
-  "src-tauri lock darky": cargo("src-tauri/Cargo.lock", "darky"),
-  "src-tauri lock darky-core": cargo("src-tauri/Cargo.lock", "darky-core"),
-  "core lock darky-core": cargo("crates/darky-core/Cargo.lock", "darky-core"),
-  "legacy lock darky-legacy": cargo("crates/darky-legacy/Cargo.lock", "darky-legacy"),
-  "PKGBUILD": re.search(r"(?m)^pkgver=(\S+)$", (root / "packaging/arch/PKGBUILD").read_text()).group(1),
-  ".SRCINFO": re.search(r"(?m)^\tpkgver = (\S+)$", (root / "packaging/arch/.SRCINFO").read_text()).group(1),
-  "metainfo release": re.search(r"<release version=\"([^\"]+)\"", (root / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()).group(1),
-}
+checks = {}
+for rel in [
+    "crates/darky-app/Cargo.toml",
+    "crates/darky-core/Cargo.toml",
+    "crates/darky-term/Cargo.toml",
+    "crates/darky-render/Cargo.toml",
+    "crates/darky-legacy/Cargo.toml",
+]:
+    checks[rel] = cargo_version(rel)
+lock = (root / "Cargo.lock").read_text()
+for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
+    m = re.search(r"\[\[package\]\]\nname = \"" + re.escape(package) + r"\"\nversion = \"([^\"]+)\"", lock)
+    checks[f"Cargo.lock ({package})"] = m.group(1) if m else None
+checks["PKGBUILD"] = re.search(r"(?m)^pkgver=(\S+)$", (root / "packaging/arch/PKGBUILD").read_text()).group(1)
+checks[".SRCINFO"] = re.search(r"(?m)^\tpkgver = (\S+)$", (root / "packaging/arch/.SRCINFO").read_text()).group(1)
+checks["metainfo release"] = re.search(r"<release version=\"([^\"]+)\"", (root / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()).group(1)
 bad = {k: v for k, v in checks.items() if v != version}
 if bad:
     print("version mismatch:", bad)
     sys.exit(1)
-sys.exit(0)
 PY'
 
-ck "app metadata renamed to Darky" 'python3 - "$ROOT" <<'"'"'PY'"'"'
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-tauri = json.loads((root / "src-tauri/tauri.conf.json").read_text())
-win = tauri["app"]["windows"][0]
-assert tauri["productName"] == "Darky"
-assert tauri["identifier"] == "dev.darky.Darky" and not tauri["identifier"].endswith(".app")
-assert win["title"] == "Darky"
-assert (win["width"], win["height"]) == (980, 620)
-assert (win["minWidth"], win["minHeight"]) == (640, 400)
-pkg = json.loads((root / "package.json").read_text())
-assert pkg["name"] == "darky"
-cargo = (root / "src-tauri/Cargo.toml").read_text()
-assert "name = \"darky\"" in cargo and "name = \"darky_lib\"" in cargo
-assert "darky-core" in cargo
-PY'
-
-ck "UI shell removed theme pill and status bar" '! grep -q "theme-pill\|statusbar\|status-hint\|statusHint" "$ROOT/index.html" "$ROOT/src/main.ts" "$ROOT/src/styles.css" "$ROOT/src/i18n.ts"'
-ck "static UI is English LTR with runtime i18n" 'grep -q "<html lang=\"en\" dir=\"ltr\">" "$ROOT/index.html" && grep -q "data-i18n" "$ROOT/index.html" && grep -q "detectSystemLang" "$ROOT/src/i18n.ts" && grep -q "startsWith(\"fa\")" "$ROOT/src/i18n.ts"'
-ck "static HTML has no Persian product strings" 'python3 - "$ROOT/index.html" <<'"'"'PY'"'"'
-import pathlib, re, sys
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-assert not re.search(r"[\u0600-\u06ff]", text), "Persian characters found in static HTML"
-PY'
-ck "splash markup and first-run config flag exist" 'grep -q "id=\"splash\"" "$ROOT/index.html" && grep -q "splashSeen" "$ROOT/src/main.ts" && grep -q "splashSeen" "$ROOT/src/presets.json" && grep -q "splash-logo" "$ROOT/src/styles.css"'
-ck "splash is marked seen before finishing" 'python3 - "$ROOT/src/main.ts" <<'"'"'PY'"'"'
+ck "root is a native Rust workspace with no browser shell" 'python3 - "$ROOT" <<'"'"'PY'"'"'
 import pathlib, sys
-s = pathlib.Path(sys.argv[1]).read_text()
-start = s.index("function showSplashIfNeeded")
-block = s[start:s.index("function refreshAllCwd", start)]
-assert "config.splashSeen = true" in block
-assert block.index("config.splashSeen = true") < block.index("window.setTimeout(finish")
-assert "scheduleSave()" in block
-reset = s[s.index("reset-settings"):s.index("reset-settings") + 400]
-assert "splashSeen: true" in reset
+root = pathlib.Path(sys.argv[1])
+workspace = (root / "Cargo.toml").read_text()
+for member in ["crates/darky-app", "crates/darky-core", "crates/darky-term", "crates/darky-render", "crates/darky-legacy"]:
+    assert f"\"{member}\"" in workspace, member
+for stale in ["src-tauri", "src/main.ts", "src/styles.css", "index.html", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json"]:
+    assert not (root / stale).exists(), f"stale browser/Tauri path present: {stale}"
+assert (root / "assets/presets.json").is_file()
+assert "presets.json" in (root / "crates/darky-render/src/theme.rs").read_text()
+py = (root / "crates/darky-app/Cargo.toml").read_text()
+for needle in ["name = \"darky\"", "winit", "wgpu", "darky-core", "darky-term", "darky-render"]:
+    assert needle in py, needle
+lock = (root / "Cargo.lock").read_text()
+assert "webkit2gtk" not in lock and "xterm" not in lock.lower()
 PY'
-ck "tabs follow cwd via Rust command" 'grep -q "pty_cwd" "$ROOT/src/main.ts" "$ROOT/src-tauri/src/lib.rs" && grep -q "read_link" "$ROOT/crates/darky-core/src/pty.rs" && grep -q "setDirectory" "$ROOT/src/main.ts" && ! grep -q "onTitleChange" "$ROOT/src/main.ts"'
-ck "select controls force custom dark-safe appearance" 'grep -q "appearance: none" "$ROOT/src/styles.css" && grep -q "select option" "$ROOT/src/styles.css" && grep -q "colorScheme" "$ROOT/src/main.ts" && grep -q "fg-muted" "$ROOT/src/main.ts"'
-ck "config lives under ~/.config/darky with legacy fallback" 'grep -q "join(\"darky\")" "$ROOT/crates/darky-core/src/config.rs" && grep -q "legacy_config_path" "$ROOT/crates/darky-core/src/config.rs" && grep -q "darky/config.json" "$ROOT/crates/darky-legacy/src/app.rs"'
-ck "legacy ecosystem is rewritten in Rust" '[ ! -e "$ROOT/legacy/install.sh" ] && [ ! -e "$ROOT/legacy/uninstall.sh" ] && [ ! -e "$ROOT/legacy/darky-state.sh" ] && [ -f "$ROOT/crates/darky-legacy/Cargo.toml" ] && grep -q "scripts/install.sh" "$ROOT/crates/darky-legacy/src/install.rs"'
-ck "legacy Cargo manifest has no Python/shell wrapper scripts" '! grep -q "\.sh" "$ROOT/crates/darky-legacy/Cargo.toml" && grep -q "darky-theme" "$ROOT/crates/darky-legacy/src/main.rs"'
+
+ck "terminal engine implements Kitty and VT protocols" 'grep -q "kitty_keyboard" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "KITTY_KB_ASSOCIATED_TEXT" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "handle_apc" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "decode_png" "$ROOT/crates/darky-term/src/kitty_graphics.rs" && grep -q "UnderlineStyle::Curly" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"8\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"52\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"133\" =>" "$ROOT/crates/darky-term/src/terminal.rs"'
+ck "renderer draws text directly through wgpu and glyphon" 'grep -q "glyphon" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "wgpu" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "clip" "$ROOT/crates/darky-render/src/shaders.rs" && grep -q "Rgba8UnormSrgb" "$ROOT/crates/darky-render/src/renderer.rs"'
+ck "native UI keeps features, settings and locale laws" 'grep -q "settings_open" "$ROOT/crates/darky-app/src/main.rs" && grep -q "splash" "$ROOT/crates/darky-app/src/main.rs" && grep -q "detect_system_lang\|detect_lang\|LANG" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "starts_with(\"fa\")\|starts_with(\"fa\")" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "cwd" "$ROOT/crates/darky-app/src/main.rs" && grep -q "tooltip" "$ROOT/crates/darky-app/src/ui.rs"'
 
 # ── icons and desktop assets ──────────────────
-ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "linearGradient" "$ROOT/assets/icon.svg" && [ -s "$ROOT/assets/mark.svg" ] && [ -s "$ROOT/public/logo.svg" ]'
+ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "linearGradient" "$ROOT/assets/icon.svg" && [ -s "$ROOT/assets/mark.svg" ]'
 for size in 16 32 48 64 128 256 512; do
     ck "icon ${size}x${size}.png exists" '[ -s "$ROOT/assets/icons/${size}x${size}.png" ]'
 done
-ck "Tauri icon set regenerated" 'cmp -s "$ROOT/assets/icons/32x32.png" "$ROOT/src-tauri/icons/32x32.png" && cmp -s "$ROOT/assets/icons/128x128.png" "$ROOT/src-tauri/icons/128x128.png" && cmp -s "$ROOT/assets/icons/256x256.png" "$ROOT/src-tauri/icons/128x128@2x.png" && cmp -s "$ROOT/assets/icons/512x512.png" "$ROOT/src-tauri/icons/icon.png"'
+ck "legacy ecosystem is rewritten in Rust" '[ ! -e "$ROOT/legacy/install.sh" ] && [ ! -e "$ROOT/legacy/uninstall.sh" ] && [ ! -e "$ROOT/legacy/darky-state.sh" ] && [ -f "$ROOT/crates/darky-legacy/Cargo.toml" ] && grep -q "scripts/install.sh" "$ROOT/crates/darky-legacy/src/install.rs"'
+ck "legacy Cargo manifest has no Python/shell wrapper scripts" '! grep -q "\.sh" "$ROOT/crates/darky-legacy/Cargo.toml" && grep -q "darky-theme" "$ROOT/crates/darky-legacy/src/main.rs"'
 
 newhome pkg-desktop
 sed "s|@EXEC@|/usr/bin/darky|g" "$ROOT/packaging/common/darky.desktop.in" > "$TEST_TMP/darky.desktop"
@@ -93,47 +70,49 @@ ck "desktop entry is branded Darky" 'grep -qx "Name=Darky" "$TEST_TMP/darky.desk
 if command -v desktop-file-validate >/dev/null 2>&1; then
     ck "desktop entry validates" 'desktop-file-validate "$TEST_TMP/darky.desktop" >/dev/null'
 fi
-ck "AppStream metainfo is well-formed" 'python3 - "$ROOT/packaging/common/dev.darky.Darky.metainfo.xml" <<'"'"'PY'"'"'
+ck "AppStream metainfo is well-formed and native" 'python3 - "$ROOT/packaging/common/dev.darky.Darky.metainfo.xml" <<'"'"'PY'"'"'
 import sys, xml.etree.ElementTree as ET
-root = ET.parse(sys.argv[1]).getroot()
+path = sys.argv[1]
+root = ET.parse(path).getroot()
 assert root.tag == "component" and root.findtext("id") == "dev.darky.Darky"
 assert root.findtext("name") == "Darky"
-assert root.find("{http://www.freedesktop.org/standards/AppStream/1.0}launchable") is not None or True
+text = open(path, encoding="utf-8").read()
+assert "wgpu" in text and "WebKit" in text and "Tauri" not in text and "xterm.js" not in text
 PY'
 
 # ── packaging definitions ─────────────────────
-ck "PKGBUILD syntax and package function are valid" 'bash -n "$ROOT/packaging/arch/PKGBUILD" && grep -q "^pkgname=darky$" "$ROOT/packaging/arch/PKGBUILD" && grep -q "^package()" "$ROOT/packaging/arch/PKGBUILD" && grep -q "webkit2gtk-4.1" "$ROOT/packaging/arch/PKGBUILD" && grep -q "darky.desktop" "$ROOT/packaging/arch/PKGBUILD"'
-ck "RPM spec covers Fedora and openSUSE paths" 'grep -q "@VERSION@" "$ROOT/packaging/rpm/darky.spec" && grep -q "%if 0%{?suse_version}" "$ROOT/packaging/rpm/darky.spec" && grep -q "webkit2gtk4.1" "$ROOT/packaging/rpm/darky.spec" && grep -q "%files" "$ROOT/packaging/rpm/darky.spec"'
+ck "PKGBUILD syntax and native build are valid" 'bash -n "$ROOT/packaging/arch/PKGBUILD" && grep -q "^pkgname=darky$" "$ROOT/packaging/arch/PKGBUILD" && grep -q "^package()" "$ROOT/packaging/arch/PKGBUILD" && grep -q "cargo build --release --locked -p darky" "$ROOT/packaging/arch/PKGBUILD" && grep -q "target/release/darky" "$ROOT/packaging/arch/PKGBUILD" && grep -q "wayland" "$ROOT/packaging/arch/PKGBUILD" && grep -q "vulkan-icd-loader" "$ROOT/packaging/arch/PKGBUILD" && ! grep -q "webkit\|npm\|tauri" "$ROOT/packaging/arch/PKGBUILD"'
+ck "RPM spec covers Fedora and openSUSE paths" 'grep -q "@VERSION@" "$ROOT/packaging/rpm/darky.spec" && grep -q "%if 0%{?suse_version}" "$ROOT/packaging/rpm/darky.spec" && grep -q "libwayland-client0" "$ROOT/packaging/rpm/darky.spec" && grep -q "vulkan-loader" "$ROOT/packaging/rpm/darky.spec" && grep -q "%files" "$ROOT/packaging/rpm/darky.spec" && ! grep -q "webkit\|Tauri\|xterm.js" "$ROOT/packaging/rpm/darky.spec"'
 ck "packaging script supports all formats" 'for f in deb rpm arch appimage tarball; do grep -q "$f" "$ROOT/packaging/build-packages.sh" || exit 1; done; bash -n "$ROOT/packaging/build-packages.sh"'
-ck "Debian maintainer scripts are valid shell" 'bash -n "$ROOT/packaging/debian/postinst" "$ROOT/packaging/debian/postrm" && grep -q "Package: darky" "$ROOT/packaging/build-packages.sh" && grep -q "libwebkit2gtk-4.1-0" "$ROOT/packaging/build-packages.sh"'
+ck "Debian metadata and native dependencies are valid" 'bash -n "$ROOT/packaging/debian/postinst" "$ROOT/packaging/debian/postrm" && grep -q "Package: darky" "$ROOT/packaging/build-packages.sh" && grep -q "libwayland-client0" "$ROOT/packaging/build-packages.sh" && grep -q "libvulkan1" "$ROOT/packaging/build-packages.sh" && ! grep -q "webkit\|Tauri\|xterm.js\|npm\|node_modules" "$ROOT/packaging/build-packages.sh"'
 ck "portable installer is standalone" 'grep -q "HERE=" "$ROOT/packaging/portable/install.sh" && bash -n "$ROOT/packaging/portable/install.sh" && grep -q "portable/install.sh" "$ROOT/packaging/build-packages.sh"'
-ck "bump-version script is valid shell" 'bash -n "$ROOT/scripts/bump-version.sh" && grep -q "packaging/arch/PKGBUILD" "$ROOT/scripts/bump-version.sh"'
-ck "workflow files mention packaging and releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "crates/darky-core" "$ROOT/.github/workflows/tests.yml"'
+ck "build/install scripts target native binary only" 'grep -q "target/release/darky" "$ROOT/scripts/install.sh" && grep -q "cargo build --release --locked -p darky" "$ROOT/scripts/install.sh" && ! grep -q "webkit\|Tauri\|npm\|src-tauri" "$ROOT/scripts/install.sh"'
+ck "bump-version script is valid shell" 'bash -n "$ROOT/scripts/bump-version.sh" && grep -q "packaging/arch/PKGBUILD" "$ROOT/scripts/bump-version.sh" && grep -q "VERSION" "$ROOT/scripts/bump-version.sh"'
+ck "workflow files test native Rust app and publish releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/tests.yml" && grep -q "target/release/darky" "$ROOT/.github/workflows/tests.yml" && ! grep -q "npm\|tauri\|webkit2gtk" "$ROOT/.github/workflows/tests.yml" "$ROOT/.github/workflows/release.yml"'
 
 
 # ── bump-version works on a throwaway copy of the metadata ──
 BV="$TEST_TMP/bump-root"
-mkdir -p "$BV/scripts" "$BV/src-tauri" "$BV/crates/darky-core" "$BV/packaging/arch" "$BV/packaging/common"
+mkdir -p "$BV/scripts" "$BV/packaging/arch" "$BV/packaging/common"
+for crate in darky-app darky-core darky-term darky-render darky-legacy; do
+    mkdir -p "$BV/crates/$crate"
+    cp "$ROOT/crates/$crate/Cargo.toml" "$BV/crates/$crate/"
+done
 cp "$ROOT/scripts/bump-version.sh" "$BV/scripts/"
-mkdir -p "$BV/crates/darky-legacy"
-for f in package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
-    crates/darky-core/Cargo.toml crates/darky-core/Cargo.lock crates/darky-legacy/Cargo.toml crates/darky-legacy/Cargo.lock \
-    packaging/arch/PKGBUILD packaging/arch/.SRCINFO packaging/common/dev.darky.Darky.metainfo.xml; do
+cp "$ROOT/VERSION" "$BV/VERSION"
+for f in Cargo.lock packaging/arch/PKGBUILD packaging/arch/.SRCINFO packaging/common/dev.darky.Darky.metainfo.xml; do
     cp "$ROOT/$f" "$BV/$f"
 done
 out="$(bash "$BV/scripts/bump-version.sh" 9.8.7 2>&1)"; rc=$?
 ck "bump-version updates a throwaway metadata tree" '[[ $rc -eq 0 && "$out" == *"9.8.7"* ]] && python3 - "$BV" <<'"'"'PY'"'"'
-import json, pathlib, re, sys
+import pathlib, re, sys
 r = pathlib.Path(sys.argv[1]); v = "9.8.7"
-assert json.loads((r / "package.json").read_text())["version"] == v
-assert json.loads((r / "package-lock.json").read_text())["version"] == v
-assert json.loads((r / "package-lock.json").read_text())["packages"][""]["version"] == v
-assert json.loads((r / "src-tauri/tauri.conf.json").read_text())["version"] == v
-for rel in ["src-tauri/Cargo.toml", "crates/darky-core/Cargo.toml", "crates/darky-legacy/Cargo.toml"]:
-    assert re.search(r"(?m)^version = \"9[.]8[.]7\"", (r / rel).read_text())
-assert "version = \"9.8.7\"" in (r / "src-tauri/Cargo.lock").read_text()
-assert "version = \"9.8.7\"" in (r / "crates/darky-core/Cargo.lock").read_text()
-assert "version = \"9.8.7\"" in (r / "crates/darky-legacy/Cargo.lock").read_text()
+assert (r / "VERSION").read_text().strip() == v
+for crate in ["darky-app", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
+    assert re.search(r"(?m)^version = \"9[.]8[.]7\"", (r / "crates" / crate / "Cargo.toml").read_text()), crate
+lock = (r / "Cargo.lock").read_text()
+for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
+    assert re.search(r"name = \"" + re.escape(package) + r"\"\nversion = \"9[.]8[.]7\"", lock), package
 assert "pkgver=9.8.7" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "v9.8.7.tar.gz" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "pkgver = 9.8.7" in (r / "packaging/arch/.SRCINFO").read_text()

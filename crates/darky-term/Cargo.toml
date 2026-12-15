@@ -1,0 +1,11 @@
+[package]
+name = "darky-term"
+version = "0.2.0"
+edition = "2021"
+description = "Native VT and Kitty-protocol terminal emulator core for Darky"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+png = "0.17"
+unicode-width = "0.2"

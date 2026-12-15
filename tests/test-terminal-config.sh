@@ -101,12 +101,12 @@ ck "retheme without config or terminal warns" '[[ $rc -eq 0 && "$out" == *"nothi
 newhome tc-app
 TAPP="$TEST_TMP/tc-app"
 rm -rf "$TAPP"
-mkdir -p "$TAPP/scripts" "$TAPP/src-tauri/target/release" "$TAPP/packaging/common" "$TAPP/assets/icons"
+mkdir -p "$TAPP/scripts" "$TAPP/target/release" "$TAPP/packaging/common" "$TAPP/assets/icons"
 cp "$ROOT/scripts/install.sh" "$ROOT/scripts/uninstall.sh" "$TAPP/scripts/"
 cp "$ROOT/packaging/common/darky.desktop.in" "$TAPP/packaging/common/"
 cp "$ROOT/assets/icons/128x128.png" "$ROOT/assets/icons/512x512.png" "$TAPP/assets/icons/"
-printf '#!/bin/sh\necho fake darky\n' > "$TAPP/src-tauri/target/release/darky"
-chmod +x "$TAPP/src-tauri/target/release/darky"
+printf '#!/bin/sh\necho fake darky\n' > "$TAPP/target/release/darky"
+chmod +x "$TAPP/target/release/darky"
 out="$(bash "$TAPP/scripts/install.sh" --no-build 2>&1)"; rc=$?
 ck "scripts/install.sh --no-build succeeds" '[[ $rc -eq 0 && "$out" == *"Darky installed"* ]]'
 ck "binary installed" '[ -x "$HOME/.local/bin/darky" ] && "$HOME/.local/bin/darky" | grep -q "fake darky"'
@@ -119,12 +119,12 @@ ck "scripts/install.sh --uninstall removes app" '[[ $rc -eq 0 && ! -e "$HOME/.lo
 
 # main installer helper installs a prebuilt binary without prompting
 newhome tc-app-helper
-mkdir -p "$TEST_TMP/tc-scriptdir/legacy" "$TEST_TMP/tc-scriptdir/scripts" "$TEST_TMP/tc-scriptdir/packaging/common" "$TEST_TMP/tc-scriptdir/assets/icons" "$TEST_TMP/tc-scriptdir/src-tauri/target/release"
+mkdir -p "$TEST_TMP/tc-scriptdir/legacy" "$TEST_TMP/tc-scriptdir/scripts" "$TEST_TMP/tc-scriptdir/packaging/common" "$TEST_TMP/tc-scriptdir/assets/icons" "$TEST_TMP/tc-scriptdir/target/release"
 cp "$ROOT/scripts/install.sh" "$TEST_TMP/tc-scriptdir/scripts/install.sh"
 cp "$ROOT/packaging/common/darky.desktop.in" "$TEST_TMP/tc-scriptdir/packaging/common/"
 cp "$ROOT/assets/icons/128x128.png" "$ROOT/assets/icons/512x512.png" "$TEST_TMP/tc-scriptdir/assets/icons/"
-printf '#!/bin/sh\nexit 0\n' > "$TEST_TMP/tc-scriptdir/src-tauri/target/release/darky"
-chmod +x "$TEST_TMP/tc-scriptdir/src-tauri/target/release/darky"
+printf '#!/bin/sh\nexit 0\n' > "$TEST_TMP/tc-scriptdir/target/release/darky"
+chmod +x "$TEST_TMP/tc-scriptdir/target/release/darky"
 out="$("$BIN" __test install-app "$TEST_TMP/tc-scriptdir/legacy" </dev/null 2>&1)"; rc=$?
 ck "installer helper installs prebuilt binary" '[[ $rc -eq 0 && "$out" == *"darky"* && -x "$HOME/.local/bin/darky" ]]'
 

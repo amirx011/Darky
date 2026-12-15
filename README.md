@@ -5,8 +5,9 @@
 <h1 align="center">Darky</h1>
 
 <p align="center">
-  A calmer, sharper terminal for Linux — native Rust PTY, xterm.js and a focused,
-  themeable interface.
+  A calmer, sharper terminal for Linux — a native Rust GPU renderer, a
+  Kitty-parity emulator and a focused, themeable interface. No browser, no
+  WebKit, no Electron.
 </p>
 
 <p align="center">
@@ -20,123 +21,121 @@
 
 ## What is Darky?
 
-Darky is a standalone Linux terminal emulator built with
-[Tauri 2](https://tauri.app), a Rust PTY core and
-[xterm.js](https://xtermjs.org). It keeps the Darky colour identity and
-install-time look presets from the original Darky theme project, while adding a
-fast, native terminal window with tabs, a first-run splash, English-first
-localization and full Persian RTL support.
+Darky is a standalone native terminal emulator written in Rust. Text is
+shaped and drawn directly on the GPU with `wgpu`, `glyphon` (cosmic-text) and
+`winit` — there is no Tauri shell, no WebKitGTK, no xterm.js and no Node.js
+toolchain. It keeps the Darky colour identity and install-time look presets
+from the original Darky theme project, while adding a fast native terminal
+window with tabs, a first-run splash, English-first localization and full
+Persian RTL support.
 
-Darky 0.2 is the first packaged release: `.deb`, `.rpm`, Arch package,
-AppImage and a portable tarball are built automatically and published to
-[GitHub Releases](https://github.com/amirx011/Darky/releases) on every push to
-`main` and on version tags.
+Darky 0.2 is a packaged native Linux app:
 
-## Highlights
+- single small release binary built from one Cargo workspace
+- no multi-process browser engine or WebKit runtime
+- eight hand-tuned themes, three surface presets, translucent rounded window
+- tabs titled with the shell's current directory and full-path tooltips
+- Kitty keyboard protocol, Kitty graphics protocol, full SGR, hyperlinks,
+  clipboard, mouse reporting, shell integration markers and scrollback
+- Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm`, Arch `.pkg.tar.zst`,
+  AppImage and portable tarball, published automatically to GitHub Releases
 
-- **Native terminal core** — real PTY sessions through `portable-pty`; the
-  frontend never emulates a shell.
-- **Eight hand-tuned themes** — Blue, Orange, Purple and Green, each with a
-  light variant, plus matching xterm.js 16-colour palettes.
-- **Three surface presets** — Glass (80%), Matte glass (88%, default) and
-  Solid (100%), with a continuous opacity slider and a custom preset when you
-  pick a value in between.
-- **Directory-aware tabs** — each tab shows the basename of the shell's current
-  working directory (resolved from `/proc/<pid>/cwd`), with the full path in
-  the tooltip and a folder icon. New tabs open in your home directory.
-- **First-run splash only once** — the first launch after installation fades
-  in a centered Darky bat mark for about two seconds. It can be dismissed with
-  a click or keypress, is marked as seen immediately and is never shown again
-  on later launches — even after resetting your settings.
-- **Complete appearance panel** — theme cards with colour swatches, look
-  presets, opacity, font family, font size, line height, terminal padding,
-  cursor style, cursor blink and a shell override.
-- **English by default, Persian on Persian systems** — the UI ships English
-  LTR markup and switches to Persian RTL only when the system/browser locale
-  is Persian (`fa`, `fa-IR`, `fa_*`). Terminal panes always stay LTR.
-- **Distraction-free chrome** — custom title bar with the Darky bat mark, one
-  clean tab strip and window controls. There is no colour/theme pill and no
-  bottom status bar.
-- **Distro packages** — Debian/Ubuntu, Fedora/RHEL, openSUSE, Arch Linux
-  (prebuilt and source PKGBUILD), AppImage and portable tarball.
-- **Automated releases** — CI tests the core, frontend, Tauri build and legacy
-  theme scripts on every push; the release workflow publishes artifacts and
-  checksums.
+## Features
 
-## Screenshots
+### Native GPU rendering
 
-| Appearance settings | First-run splash |
+- Custom WGSL renderer using `wgpu` 30 with a `glyphon` text pass
+- Offscreen sRGB render target composited to the window with opacity and
+  rounded corners; glass, matte and solid surface looks
+- Selectable monospace families: `JetBrainsMono Nerd Font`, `JetBrains Mono`
+  or the system monospace family, sizes 10–22 px, line height 1.00–1.60 and
+  padding 0–28 px
+- Wayland and X11 windowing through `winit`, IME support for Persian and CJK
+- Block, bar and underline cursors with optional blinking; DECSCUSR supported
+
+### Terminal emulation (`crates/darky-term`)
+
+- UTF-8 VT parser with wide characters, combining marks and grapheme cells
+- Main and alternate screens, scroll regions, origin mode, tab stops,
+  insert/delete/erase operations and scrollback with view offsets
+- Complete SGR: 16/256/true-colour foreground/background, colon sub-parameters,
+  bold, faint, italic, underline styles (single, double, curly, dotted,
+  dashed), strikethrough, overline, inverse, hidden, blink, underline colour
+- OSC 0/2 titles, OSC 7 working-directory reporting, OSC 8 hyperlinks,
+  OSC 52 system clipboard read/write, OSC 133 shell integration markers,
+  OSC 4/10/11/12 colour queries
+- Device attributes, DSR/CPR, DECRQM private-mode queries, DECSCUSR
+- Kitty keyboard protocol: flag stack, progressive enhancement, key
+  reporting modes and associated text (including `u`-encoded keys)
+- Kitty graphics protocol: PNG/RGB/RGBA payloads, chunked transfers,
+  placements, deletions and error replies; images render as GPU quads
+- Mouse reporting: X10, UTF-8, SGR and URXVT encodings; click/drag/wheel
+  reporting and motion tracking
+- Bracketed paste, focus reporting, cursor visibility and legacy special
+  keys (F1–F4, modifier-encoded cursor keys)
+- Shell integration aware: `OSC 7` and `OSC 133` update tab CWD/title state
+
+### App interface
+
+- Window opens at 980×620, minimum 640×400, frameless custom top bar
+- Tabs show the current directory basename; hovering shows the full path;
+  middle-click closes a tab
+- Windows-style controls (minimize, maximize/restore, close) with drag to move
+  and double-click title bar to maximize
+- First-run splash with the origami bat mark, auto-dismiss or any key/click
+- Settings panel (`Ctrl+,`) with color themes, surface presets, opacity,
+  typography, cursor and shell override; native sliders, elided labels and
+  wheel scrolling
+- Selection with shift-click/word/line behaviour, copy/paste, clipboard
+  bridge with Wayland data-control and X11 fallback through `arboard`
+- English by default, LTR; switches to Persian RTL only when the system locale
+  starts with `fa` (`fa`, `fa-IR`, `fa_IR`, …)
+
+## Installation
+
+### Prebuilt packages
+
+Download from [GitHub Releases](https://github.com/amirx011/Darky/releases):
+
+| Distro | Artifact |
 | --- | --- |
-| ![Settings panel](docs/screenshots/settings.png) | ![First-run splash](docs/screenshots/splash.png) |
+| Debian / Ubuntu | `darky_<version>_amd64.deb` |
+| Fedora / RHEL / openSUSE | `darky-<version>-1.x86_64.rpm` |
+| Arch Linux | `darky-<version>-1-x86_64.pkg.tar.zst` |
+| Any distro | `Darky-<version>-x86_64.AppImage` |
+| Any distro (portable) | `darky-<version>-linux-x86_64.tar.gz` |
 
-| Persian + light theme (RTL) |
-| --- |
-| ![Persian light theme](docs/screenshots/light-fa.png) |
+The portable tarball contains `darky`, `install.sh`, icons, desktop entry and
+docs; run `./install.sh` to install into `~/.local/bin` without root. The
+Arch source build files are in `packaging/arch/PKGBUILD` and `.SRCINFO`.
 
-## Install
+### Build from source
 
-### Packages from GitHub Releases
-
-Download the latest artifact from the
-[Releases page](https://github.com/amirx011/Darky/releases). All packages
-install `/usr/bin/darky`, a `darky.desktop` launcher entry, icons in the
-hicolor theme and AppStream metadata.
-
-| Distro | Artifact | Command |
-| --- | --- | --- |
-| Debian / Ubuntu 24.04+ | `darky_0.2.0_amd64.deb` | `sudo apt install ./darky_0.2.0_amd64.deb` |
-| Fedora / RHEL 9+ | `darky-0.2.0-1.x86_64.rpm` | `sudo dnf install ./darky-0.2.0-1.x86_64.rpm` |
-| openSUSE Tumbleweed | `darky-0.2.0-1.x86_64.rpm` | `sudo zypper install ./darky-0.2.0-1.x86_64.rpm` |
-| Arch Linux | `darky-0.2.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./darky-0.2.0-1-x86_64.pkg.tar.zst` |
-| Any Linux (AppImage) | `Darky-0.2.0-x86_64.AppImage` | `chmod +x Darky-0.2.0-x86_64.AppImage && ./Darky-0.2.0-x86_64.AppImage` |
-| Portable tarball | `darky-0.2.0-linux-x86_64.tar.gz` | `tar -xzf darky-0.2.0-linux-x86_64.tar.gz && ./darky-0.2.0/install.sh` |
-
-Every release also includes `SHA256SUMS`:
-
-```bash
-sha256sum -c SHA256SUMS
-```
-
-The AppImage and packages rely on the system's WebKitGTK 4.1, GTK 3 and
-libsoup 3 runtime libraries. If your distro is older than the glibc used to
-build a prebuilt package, build Darky from source or use the source PKGBUILD.
-
-### Arch Linux (build from source with the PKGBUILD)
-
-The prebuilt `.pkg.tar.zst` is convenient, but a regular AUR-style PKGBUILD is
-included for native builds:
-
-```bash
-cd packaging/arch
-makepkg -si
-```
-
-The PKGBUILD and `.SRCINFO` are kept in sync with the release version by
-`scripts/bump-version.sh`.
-
-### Build and install from source
-
-Darky needs Rust, Node.js/npm and Tauri's Linux build dependencies:
+Darky needs a Rust toolchain (1.80+) and the native Linux development
+libraries:
 
 ```bash
 # Debian / Ubuntu
-sudo apt install libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
-  libsoup-3.0-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev \
-  build-essential curl wget file
+sudo apt install build-essential pkg-config libwayland-dev \
+  libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+  libxcb1-dev libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+  libfontconfig1-dev libfreetype6-dev
 
-# Fedora
-sudo dnf install webkit2gtk4.1-devel javascriptcoregtk4.1-devel \
-  libsoup3-devel gtk3-devel librsvg2-devel libxdo-devel openssl-devel \
-  gcc curl wget file
+# Fedora / RHEL
+sudo dnf install gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel \
+  libX11-devel libXcursor-devel libXi-devel libXrandr-devel libxcb-devel \
+  vulkan-loader-devel mesa-libEGL-devel mesa-libGL-devel fontconfig-devel \
+  freetype-devel
 
 # Arch
-sudo pacman -S webkit2gtk-4.1 javascriptcoregtk-4.1 libsoup3 gtk3 \
-  librsvg libxdo openssl base-devel curl wget file
+sudo pacman -S base-devel pkgconf wayland libxkbcommon libx11 libxcursor \
+  libxi libxrandr libxcb vulkan-icd-loader mesa fontconfig freetype2
 
 # openSUSE
-sudo zypper install webkit2gtk4.1-devel javascriptcoregtk4.1-devel \
-  libsoup3-devel gtk3-devel librsvg2-devel libxdo-devel libopenssl-devel \
-  gcc curl wget file
+sudo zypper install gcc pkg-config wayland-devel libxkbcommon-devel \
+  libX11-devel libXcursor-devel libXi-devel libXrandr-devel libxcb-devel \
+  vulkan-loader-devel Mesa-libEGL-devel Mesa-libGL-devel fontconfig-devel \
+  freetype2-devel
 ```
 
 Then install per-user (no root required):
@@ -145,7 +144,7 @@ Then install per-user (no root required):
 bash scripts/install.sh
 ```
 
-`scripts/install.sh` installs:
+`scripts/install.sh` builds `target/release/darky` with Cargo and installs:
 
 - `~/.local/bin/darky`
 - `~/.local/share/applications/darky.desktop`
@@ -157,6 +156,14 @@ Useful variants:
 bash scripts/install.sh --no-build   # install an already-built release binary
 bash scripts/install.sh --uninstall  # remove the per-user app, keep config
 bash scripts/uninstall.sh            # same, standalone
+bash scripts/install.sh --help       # native dependency reference
+```
+
+For a system-wide build without the installer:
+
+```bash
+cargo build --release --locked -p darky
+./target/release/darky
 ```
 
 ### Legacy Darky theme installer
@@ -193,8 +200,9 @@ own, and the legacy shell scripts no longer exist.
 
 ### Tabs and working directories
 
-Every tab title is the name of the directory the shell is currently in. Run
-`cd ..` or `cd /srv/app` and the tab updates within half a second:
+Every tab title is the name of the directory the shell is currently in. The
+app polls `/proc/<pid>/cwd` and also honours `OSC 7` from the shell, so
+`cd ..` or `cd /srv/app` updates the title within half a second:
 
 - Tab label: current directory basename (for example `darky`, `/` for root)
 - Tab tooltip: absolute working directory path
@@ -206,11 +214,11 @@ Every tab title is the name of the directory the shell is currently in. Run
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+T` | New tab |
-| `Ctrl+Shift+W` | Close active tab |
-| `Ctrl+,` | Open/close settings |
+| `Ctrl+Shift+W` | Close active tab (quits when last tab closes) |
+| `Ctrl+,` (or `Cmd+,`) | Open/close settings |
 | `Ctrl+Shift+=` / `Ctrl+Shift+-` | Increase / decrease font size |
 | `Ctrl+Shift+C` | Copy selection |
-| `Ctrl+Shift+V` | Paste |
+| `Ctrl+Shift+V` | Paste (bracketed paste when requested by the app) |
 
 Clicking the splash, pressing any key, or clicking/tapping dismisses the
 first-run splash right away.
@@ -231,14 +239,14 @@ first-run splash right away.
 - **Reset to defaults** — restores the defaults above while keeping the
   first-run splash suppressed.
 
-Native `<select>` controls use an explicit custom dark/light appearance and
-theme-derived foreground and muted colours, so option labels stay readable
-under WebKitGTK on dark and light surfaces alike.
+Settings changes are applied live and saved automatically. The panel body
+scrolls with the mouse wheel or trackpad; the header with the close button
+stays fixed.
 
 ### Language and direction
 
-Darky detects the locale at startup from `navigator.languages`,
-`navigator.language` and `Intl.DateTimeFormat().resolvedOptions().locale`:
+Darky detects the locale at startup from `LC_ALL`, `LC_MESSAGES`, `LANG` and
+`LANGUAGE`:
 
 | System locale | UI language | Direction |
 | --- | --- | --- |
@@ -246,7 +254,7 @@ Darky detects the locale at startup from `navigator.languages`,
 | `fa`, `fa-IR`, `fa_IR`, ... | Persian | RTL |
 
 The default is always English. There is no language switch to accidentally
-flip; change your desktop/browser locale to Persian to get Persian UI text and
+flip; change your desktop locale to Persian to get Persian UI text and
 right-to-left layout. Terminal panes keep LTR layout so shell output is never
 reordered.
 
@@ -265,7 +273,7 @@ reordered.
 
 | Preset | Opacity | Description |
 | --- | --- | --- |
-| `glass` | 80% | More see-through, subtle backdrop blur |
+| `glass` | 80% | More see-through, subtle matte glass |
 | `matte` | 88% (default) | Subtle transparency with a matte feel |
 | `solid` | 100% | No transparency |
 
@@ -300,11 +308,11 @@ Default configuration:
 }
 ```
 
-`presets.json` is bundled into the frontend as the source of defaults and
-theme palettes. `splashSeen` is missing-false in older configs, so upgrading
-from a pre-0.2 install shows the splash once after the upgrade. Installer
-scripts preserve unknown keys in your config and write a one-time
-`.darky-backup` before updating an existing file.
+`assets/presets.json` is embedded into the renderer at compile time as the
+source of defaults and theme palettes. `splashSeen` is missing-false in older
+configs, so upgrading from a pre-0.2 install shows the splash once after the
+upgrade. The app and legacy installer preserve unknown keys and write a
+one-time `.darky-backup` before updating an existing file.
 
 ## Packaging and releases
 
@@ -314,7 +322,7 @@ scripts preserve unknown keys in your config and write a one-time
 bash packaging/build-packages.sh
 ```
 
-This builds the release binary with Tauri and produces all artifacts in
+This builds the native release binary with Cargo and produces all artifacts in
 `packaging/out/`:
 
 | Format | Output | Tool |
@@ -334,9 +342,10 @@ bash packaging/build-packages.sh --only deb,rpm     # selected formats
 bash scripts/bump-version.sh 0.3.0                  # sync all version metadata
 ```
 
-The script refuses to build if version metadata disagrees across
-`package.json`, `package-lock.json`, `tauri.conf.json`, both Cargo manifests
-and lockfiles, the PKGBUILD and `.SRCINFO`.
+The script refuses to build if version metadata disagrees across the five
+crate manifests (`darky-app`, `darky-core`, `darky-term`, `darky-render`,
+`darky-legacy`), `Cargo.lock`, `VERSION`, the PKGBUILD and `.SRCINFO`, and the
+AppStream metainfo.
 
 ### Packaging layout
 
@@ -348,22 +357,21 @@ packaging/
 │   └── dev.darky.Darky.metainfo.xml
 ├── debian/                       # copyright + postinst/postrm
 ├── rpm/darky.spec                # Fedora/openSUSE spec (conditional deps)
-├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build + prebuilt installer
+├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build
 ├── portable/install.sh           # standalone tarball installer
-├── appimage/                     # AppImage packaging notes/assets
+├── appimage/                     # AppImage packaging notes
 └── out/                          # ignored build output
 ```
 
 ### GitHub Actions
 
-- `.github/workflows/tests.yml` — syntax and ShellCheck, headless shell/theme
-  test suite, Rust PTY/config tests, frontend and Tauri release build, desktop
-  terminal matrix and distro containers.
+- `.github/workflows/tests.yml` — bash syntax and ShellCheck, headless
+  shell/theme test suite, workspace Rust tests including emulator and renderer
+  crates, native release build, desktop terminal matrix and distro containers.
 - `.github/workflows/release.yml` — runs on pushes to `main`, `v*` tags and
-  manual dispatch. It builds every package on Ubuntu 24.04 (the most
-  compatible glibc baseline), runs the core tests, generates `SHA256SUMS` and
-  creates or updates the GitHub Release `v<version>` with all artifacts using
-  the GitHub CLI (`gh release create` / `gh release upload --clobber`).
+  manual dispatch. It tests the workspace on Ubuntu 24.04 (the glibc baseline),
+  builds every package, generates `SHA256SUMS` and creates or updates the
+  GitHub Release `v<version>` with all artifacts using the GitHub CLI.
 
 To publish a new version:
 
@@ -375,106 +383,112 @@ git tag v0.3.0 && git push origin v0.3.0   # optional explicit tag
 ```
 
 Pushing to `main` already publishes or refreshes the `v<version>` release.
-Locally, with an authenticated `gh` CLI, the same flow works manually:
-
-```bash
-bash packaging/build-packages.sh
-gh release create "v0.2.0" packaging/out/*.deb packaging/out/*.rpm \
-  packaging/out/*.pkg.tar.zst packaging/out/*.AppImage \
-  packaging/out/*.tar.gz packaging/out/SHA256SUMS \
-  --title "Darky 0.2.0" --generate-notes
-```
 
 ### Platform requirements
 
-- **Debian/Ubuntu package**: `libwebkit2gtk-4.1-0`, `libgtk-3-0`,
-  `libsoup-3.0-0`, `librsvg2-2`; recommends `fonts-jetbrains-mono` and
-  `xdg-utils`.
-- **RPM package**: conditional `Requires` for Fedora/RHEL
-  (`webkit2gtk4.1`, `gtk3`, `libsoup3`, `librsvg2`) and openSUSE
-  (`libwebkit2gtk-4_1-0`, `libgtk-3-0`, `libsoup-3_0-0`, `librsvg-2-2`),
-  with automatic ELF soname dependencies.
-- **Arch package**: depends on `webkit2gtk-4.1`, `gtk3`, `libsoup3`,
-  `librsvg` and `hicolor-icon-theme`; source builds need `rust`, `cargo`,
-  `nodejs`, `npm` and `pkgconf`.
-- **AppImage**: the runtime libraries are expected from the system; the
-  AppImage bundles Darky itself, icons, launcher entry, licence and docs.
-- **Portable tarball**: system libs plus WebKitGTK 4.1; `./install.sh` copies
-  to `~/.local` without root.
+- **Debian/Ubuntu package**: `libwayland-client0`, `libwayland-egl1`,
+  `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcb1`, `libx11-6`, `libxcursor1`,
+  `libxi6`, `libxrandr2`, `libvulkan1`, `libegl1`, `libgl1`, `libfontconfig1`,
+  `libfreetype6`; recommends `fonts-jetbrains-mono`, `xdg-utils` and
+  `wl-clipboard`.
+- **RPM package**: conditional `Requires` for Fedora/RHEL (`wayland`,
+  `libxkbcommon`, `libxcb`, `libX11`, `vulkan-loader`, `mesa-libEGL`,
+  `fontconfig`, `freetype`) and openSUSE (`libwayland-client0`,
+  `libxkbcommon0`, `libxcb1`, `libX11-6`, `libvulkan1`, `libEGL1`,
+  `fontconfig`, `freetype2`), with automatic ELF soname dependencies.
+- **Arch package**: depends on `wayland`, `libxkbcommon`, `libxkbcommon-x11`,
+  `libxcb`, `libx11`, `libxcursor`, `libxi`, `libxrandr`,
+  `vulkan-icd-loader`, `mesa`, `fontconfig`, `freetype2` and
+  `hicolor-icon-theme`; source builds need `rust`, `cargo` and `pkgconf`.
+- **AppImage**: graphics, windowing and font libraries come from the system;
+  the AppImage bundles Darky itself, icons, launcher entry, licence and docs.
+  No WebKitGTK or GTK runtime is needed.
+- **Portable tarball**: same system libraries; `./install.sh` copies to
+  `~/.local` without root.
+- **Runtime**: a Vulkan or OpenGL/EGL-capable GPU driver (Mesa llvmpipe works
+  for software compositing), Wayland or X11 session, and a monospace font.
 
 ## Architecture
 
 ```text
 .
-├── index.html                  # static English LTR shell; data-i18n hooks
-├── src/
-│   ├── main.ts                 # tabs, xterm.js, config, splash, cwd polling
-│   ├── i18n.ts                 # EN default, FA locale switch, labels, digits
-│   ├── presets.json            # themes, look presets, defaults
-│   └── styles.css              # theme tokens, RTL logical properties, splash
-├── public/logo.svg             # runtime terminal + bat mark
+├── Cargo.toml                  # workspace: resolver 2, release LTO profile
+├── Cargo.lock                  # locked dependency graph
+├── VERSION                     # 0.2.0 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
-│   ├── icons/*.png             # generated PNG sizes
-│   └── preview.html
-├── src-tauri/                  # Tauri 2 shell (package `darky`, lib `darky_lib`)
-│   ├── src/lib.rs              # commands: PTY, cwd, config, window events
-│   ├── src/main.rs
-│   ├── tauri.conf.json         # 980×620 window, min 640×400, "Darky"
-│   ├── capabilities/default.json
-│   └── icons/                  # Tauri icon set from assets/icons
-├── crates/darky-core/          # transport-agnostic Rust core
-│   ├── src/pty.rs              # PtyManager, events, cwd lookup via /proc
-│   └── src/config.rs           # config path, migration, validation, save
+│   ├── icons/*.png             # generated PNG sizes (16–512)
+│   └── presets.json            # themes, look presets, defaults (embedded)
+├── crates/
+│   ├── darky-app/              # binary `darky` (package name `darky`)
+│   │   ├── src/main.rs         # winit app loop, tabs, input, PTY glue
+│   │   ├── src/ui.rs           # scene builder: topbar, terminal, settings
+│   │   └── src/i18n.rs         # EN/FA strings, locale detection, RTL
+│   ├── darky-term/             # VT/Kitty emulator (parser, grid, protocols)
+│   │   ├── src/terminal.rs     # CSI/OSC/DCS/APC dispatch, SGR, modes
+│   │   ├── src/kitty_graphics.rs
+│   │   └── tests/emulator.rs   # 15 integration tests
+│   ├── darky-render/           # wgpu/glyphon renderer and theme model
+│   │   ├── src/renderer.rs     # offscreen target, quad/image/text passes
+│   │   ├── src/shaders.rs      # WGSL sources
+│   │   └── src/theme.rs        # Config, ThemeDef, presets, JSON clean save
+│   ├── darky-core/             # PTY manager, config path/migration/save
+│   │   ├── src/pty.rs          # portable-pty spawn/read/write/resize, cwd
+│   │   └── src/config.rs       # atomic config I/O and validation
+│   └── darky-legacy/           # Rust rewrite of the legacy shell-theme stack
+├── legacy/                     # legacy theme assets, templates, colour schemes
 ├── scripts/
-│   ├── install.sh              # build + per-user install
+│   ├── install.sh              # cargo build + per-user install
 │   ├── uninstall.sh            # remove per-user install
 │   └── bump-version.sh         # sync version metadata
 ├── packaging/                  # deb / rpm / arch / appimage / tarball
-├── crates/darky-legacy/        # Rust rewrite of the legacy shell-theme stack
-├── legacy/                     # legacy theme assets, templates and colour schemes
 ├── tests/                      # headless Rust + shell packaging tests
 ├── docs/screenshots/           # README images
 ├── .github/workflows/          # tests.yml + release.yml
-├── package.json / vite.config.ts / tsconfig.json
 └── LICENSE                     # MIT
 ```
 
-### Frontend (`src/`)
+### Renderer (`crates/darky-render`)
 
-`main.ts` boots by applying i18n, loading config from Rust, building the
-settings controls, creating the first tab and showing the splash only when
-`config.splashSeen` is false. Each `TerminalTab` owns an xterm.js instance, a
-fit addon, a PTY id and a cwd poller. `applyChrome()` derives chrome tokens
-from the active theme colour, sets `color-scheme` and updates muted text and
-control surfaces for both dark and light themes. `applyLanguage()` sets
-`html.lang`, `html.dir`, document title and all `data-i18n` text/attributes.
+`Renderer` owns the wgpu device pipeline: a full-size `Rgba8UnormSrgb`
+offscreen texture composited to the window surface with opacity and rounded
+corner support, plus quad, image and glyphon text passes drawn into the
+offscreen target. Quads carry clip rectangles resolved in the shader so
+partially visible cards, scrollbar thumbs and tab hit areas never bleed.
+Colours are converted from sRGB to linear before writing to the sRGB target.
+The theme/config model parses hex colours, embeds `assets/presets.json` and
+serialises clean rounded JSON.
 
-### Rust core (`crates/darky-core`)
+### Emulator (`crates/darky-term`)
 
-- `PtyManager::spawn` opens a PTY, spawns the resolved shell in the requested
-  working directory and streams output events back to the frontend.
-- `PtyManager::cwd` reads `/proc/<pid>/cwd` on Linux, caches the last path if
-  the shell exits or the platform is unsupported and returns the directory
-  for the tab title poller.
-- `config_path()` resolves `DARKY_CONFIG` / `DARKY_TERMINAL_CONFIG`, then
-  `$XDG_CONFIG_HOME/darky/config.json` (falling back to `~/.config`), with a
-  read-only fallback to the pre-0.2 `darky-terminal/config.json`.
-- `save_config_to()` validates a JSON object, creates parent directories and
-  atomically replaces the config file via a temporary rename.
+`Terminal` is transport-agnostic: it consumes bytes and produces a styled cell
+grid, cursor state, title/CWD, clipboard and hyperlink events, emulator
+responses and Kitty keyboard/graphics state. It implements main/alt screens,
+scrollback with viewport scrolling, scroll regions, wide and combining cells,
+all SGR variants including dotted/dashed/curly underlines and underline colour,
+OSC 0/2/4/7/8/10/11/12/52/133, DA/DSR/DECRQM, private modes, legacy and Kitty
+keyboard encodings, mouse report encodings and Kitty graphics PNG/RGB payloads
+with chunking. `crates/darky-term/tests/emulator.rs` covers these paths.
 
-`src-tauri/src/lib.rs` exposes these commands to the frontend:
-`spawn_pty`, `write_pty`, `resize_pty`, `close_pty`, `pty_cwd`,
-`load_config` and `save_config`.
+### App (`crates/darky-app`)
 
-### Legacy theme stack (`crates/darky-legacy/`)
+`main.rs` drives the `winit` event loop: PTY output polling, keyboard and IME
+input, mouse selection and reporting, shortcuts, tab management, CWD polling
+and clipboard bridge. `ui.rs` builds the renderer scene each frame: custom top
+bar, tabs, terminal viewport with selection/cursor/hyperlinks/Kitty images,
+splash, tooltips and the scrollable settings panel. `darky-core::pty` owns
+PTY spawning, I/O and `/proc/<pid>/cwd` lookup; `darky-core::config` resolves
+paths (`DARKY_CONFIG`, `~/.config/darky`, migration fallback), validates JSON
+and saves atomically.
+
+### Legacy theme stack (`crates/darky-legacy`)
 
 The original theme installer, uninstaller, state/backup helpers,
-`darky-theme` CLI and light/dark watcher are now one Rust binary
+`darky-theme` CLI and light/dark watcher are one Rust binary
 (`darky-legacy`) with modules for package-manager detection, terminal writers,
 KWin/Hyprland glass, shell migration, Fastfetch/Starship and state restore.
-The colour scheme files for the eight Darky themes, Starship, Fastfetch,
-bat and terminal templates remain under `legacy/` and are embedded into the
+The colour scheme files for the eight Darky themes, Starship, Fastfetch, bat
+and terminal templates remain under `legacy/` and are embedded into the
 binary. The legacy stack is tested headlessly with throwaway `$HOME`
 directories and fake desktop/terminal/package-manager binaries, and shares the
 `~/.config/darky/config.json` contract with the Darky app. The app's
@@ -484,21 +498,19 @@ one-time config backup.
 ## Development
 
 ```bash
-npm ci --no-audit --no-fund
+# Fast type check of every crate
+cargo check --workspace
 
-# Frontend type-check + production bundle
-npm run build
+# All workspace tests: emulator (15), renderer (4), core, legacy
+cargo test --workspace --locked
 
-# Run the full app in development
-npm run tauri -- dev
+# Run the app in development (debug profile)
+cargo run -p darky
 
-# Rust core tests (PTY streaming, cwd tracking, config save/validation)
-cargo test --manifest-path crates/darky-core/Cargo.toml
+# Build the optimized release binary
+cargo build --release --locked -p darky
 
-# Rust legacy theme stack tests (installer, uninstaller, writers, matrix)
-cargo test --manifest-path crates/darky-legacy/Cargo.toml
-
-# All headless Rust, installer and packaging metadata tests (fake $HOME)
+# All headless shell/installer/packaging tests (fake $HOME)
 bash tests/run.sh
 
 # ShellCheck (matches CI)
@@ -512,14 +524,19 @@ shellcheck -S error -x -f gcc \
 
 Tests never touch your real shell configuration: they run against throwaway
 `$HOME` directories and fake desktop/terminal/package-manager binaries.
+`tests/lib.sh` isolates `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`
+and `XDG_STATE_HOME` inside temporary homes, and all tests invoke the compiled
+Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
 
 ## Troubleshooting
 
 - **The splash appeared on upgrade** — expected once when `splashSeen` was
   missing from an older config. It is saved immediately on display and will
   not appear again.
-- **App launches to a blank or unstyled window** — install the WebKitGTK 4.1
-  runtime for your distro (`libwebkit2gtk-4.1-0`, `webkit2gtk4.1`, etc.).
+- **Window is blank or fails to start on Wayland/X11** — check that your GPU
+  or Mesa driver provides Vulkan or OpenGL/EGL and that `wayland`/`libxkbcommon`
+  runtime libraries are installed. Try `WAYLAND_DISPLAY= X11` to force X11 or
+  `WGPU_BACKEND=gl` to force the OpenGL backend.
 - **Shell is not `$SHELL`** — clear Settings → Terminal → Shell override and
   relaunch; the backend resolves `$SHELL` (or `/bin/bash` as a last resort).
 - **A package will not start on an old distro** — the prebuilt artifacts use
@@ -528,13 +545,18 @@ Tests never touch your real shell configuration: they run against throwaway
 - **I want the old shell theme setup** — build `crates/darky-legacy` and run
   `cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install`; the
   Darky app reads the theme and surface preset it writes.
+- **Large blue shape on first terminal frame** — if your shell starts
+  `fastfetch` with the legacy config (`legacy/config-startup.jsonc`, `bat.txt`),
+  the splash is showing your own shell banner; that is not a renderer artifact.
 
-## License
+## Credits & License
 
 MIT © 2026 amirx011. See [LICENSE](LICENSE).
 
-Darky builds on [Tauri](https://tauri.app), [xterm.js](https://xtermjs.org),
-[xterm-addon-fit](https://www.npmjs.com/package/@xterm/addon-fit),
-[xterm-addon-web-links](https://www.npmjs.com/package/@xterm/addon-web-links)
-and [`portable-pty`](https://crates.io/crates/portable-pty). Their licences
-remain with their respective authors.
+Darky builds on [`wgpu`](https://wgpu.rs),
+[`winit`](https://github.com/rust-windowing/winit),
+[`glyphon`](https://github.com/grovesNL/glyphon)/`cosmic-text`,
+[`portable-pty`](https://crates.io/crates/portable-pty),
+[`arboard`](https://crates.io/crates/arboard), the `png` crate and
+`serde_json`. The legacy theme stack embeds the original Darky colour schemes.
+All third-party licences remain with their respective authors.

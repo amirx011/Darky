@@ -1,0 +1,182 @@
+//! Per-frame draw list consumed by the GPU renderer.
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Quad {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: [f32; 4],
+    pub radius: f32,
+    pub border: f32,
+    pub border_color: [f32; 4],
+    /// Clip rectangle `(left, top, right, bottom)` in physical pixels.
+    pub clip: [f32; 4],
+}
+
+impl Quad {
+    pub fn rect(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            color,
+            radius: 0.0,
+            border: 0.0,
+            border_color: [0.0; 4],
+            clip: [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
+        }
+    }
+
+    pub fn clipped(mut self, clip: (f32, f32, f32, f32)) -> Self {
+        self.clip = [clip.0, clip.1, clip.2, clip.3];
+        self
+    }
+
+    pub fn rounded(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    pub fn bordered(mut self, width: f32, color: [f32; 4]) -> Self {
+        self.border = width;
+        self.border_color = color;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontFamily {
+    Mono,
+    Ui,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextSpan {
+    pub text: String,
+    pub color: [f32; 4],
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl TextSpan {
+    pub fn new(text: impl Into<String>, color: [f32; 4]) -> Self {
+        Self {
+            text: text.into(),
+            color,
+            bold: false,
+            italic: false,
+        }
+    }
+
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+
+    pub fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TextItem {
+    pub x: f32,
+    pub y: f32,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub family: FontFamily,
+    pub spans: Vec<TextSpan>,
+    /// Optional wrapping width; `None` disables wrapping (single line).
+    pub width: Option<f32>,
+    /// Clip rectangle `(left, top, right, bottom)` in physical pixels.
+    pub clip: Option<(f32, f32, f32, f32)>,
+}
+
+impl TextItem {
+    pub fn single(
+        x: f32,
+        y: f32,
+        font_size: f32,
+        color: [f32; 4],
+        family: FontFamily,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            font_size,
+            line_height: font_size * 1.35,
+            family,
+            spans: vec![TextSpan::new(text, color)],
+            width: None,
+            clip: None,
+        }
+    }
+
+    pub fn clipped(mut self, clip: (f32, f32, f32, f32)) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+
+    pub fn line_height(mut self, line_height: f32) -> Self {
+        self.line_height = line_height;
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ImageDraw {
+    pub image_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Normalised source rectangle `(u0, v0, u1, v1)`.
+    pub uv: [f32; 4],
+    pub alpha: f32,
+}
+
+#[derive(Default)]
+pub struct Scene {
+    /// Quads drawn underneath text and images.
+    pub quads: Vec<Quad>,
+    /// Text items positioned in physical pixels.
+    pub texts: Vec<TextItem>,
+    /// Kitty graphics placements.
+    pub images: Vec<ImageDraw>,
+    /// Quads drawn above everything (tooltips, cursor bar, window borders).
+    pub overlays: Vec<Quad>,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.quads.clear();
+        self.texts.clear();
+        self.images.clear();
+        self.overlays.clear();
+    }
+
+    pub fn quad(&mut self, quad: Quad) {
+        self.quads.push(quad);
+    }
+
+    pub fn overlay(&mut self, quad: Quad) {
+        self.overlays.push(quad);
+    }
+
+    pub fn text(&mut self, item: TextItem) {
+        self.texts.push(item);
+    }
+}
