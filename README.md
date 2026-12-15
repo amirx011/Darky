@@ -412,9 +412,9 @@ gh release create "v0.2.0" packaging/out/*.deb packaging/out/*.rpm \
 │   ├── i18n.ts                 # EN default, FA locale switch, labels, digits
 │   ├── presets.json            # themes, look presets, defaults
 │   └── styles.css              # theme tokens, RTL logical properties, splash
-├── public/logo.svg             # runtime bat mark
+├── public/logo.svg             # runtime terminal + bat mark
 ├── assets/
-│   ├── icon.svg, mark.svg      # redesigned bat icon sources
+│   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes
 │   └── preview.html
 ├── src-tauri/                  # Tauri 2 shell (package `darky`, lib `darky_lib`)

@@ -1,18 +1,51 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="batFill2" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="bgFill" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#21365a"/>
+      <stop offset="48%" stop-color="#14223b"/>
+      <stop offset="100%" stop-color="#0a111d"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#7db2ff" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="screenFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#172a47"/>
+      <stop offset="100%" stop-color="#0b1424"/>
+    </linearGradient>
+    <linearGradient id="frameStroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#d6e7ff" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#6fa4ff" stop-opacity="0.78"/>
+    </linearGradient>
+    <linearGradient id="batFill" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#f2f7ff"/>
       <stop offset="42%" stop-color="#b8d5ff"/>
       <stop offset="100%" stop-color="#6fa4ff"/>
     </linearGradient>
-    <radialGradient id="halo2" cx="50%" cy="46%" r="48%">
-      <stop offset="0%" stop-color="#7db2ff" stop-opacity="0.30"/>
-      <stop offset="60%" stop-color="#7db2ff" stop-opacity="0.08"/>
+    <radialGradient id="batGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7db2ff" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#7db2ff" stop-opacity="0.11"/>
       <stop offset="100%" stop-color="#7db2ff" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <circle cx="256" cy="256" r="232" fill="url(#halo2)"/>
-  <path d="M256 186
+
+  <rect x="8" y="8" width="496" height="496" rx="116" fill="url(#bgFill)"/>
+  <rect x="8" y="8" width="496" height="496" rx="116" fill="none" stroke="url(#edge)" stroke-width="3"/>
+
+  <!-- terminal window -->
+  <rect x="56" y="80" width="400" height="352" rx="48" fill="url(#screenFill)" stroke="url(#frameStroke)" stroke-width="12"/>
+  <path d="M82 158 H430" stroke="#8ab8ff" stroke-opacity="0.30" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- window controls -->
+  <circle cx="106" cy="120" r="11" fill="#ff7b7b"/>
+  <circle cx="142" cy="120" r="11" fill="#ffd166"/>
+  <circle cx="178" cy="120" r="11" fill="#6ee7a0"/>
+
+  <!-- bat mark -->
+  <ellipse cx="256" cy="282" rx="158" ry="112" fill="url(#batGlow)"/>
+  <g transform="translate(256 278) scale(0.68) translate(-256 -244)">
+    <path d="M256 186
 C250 156 238 138 212 126
 C218 154 219 180 226 204
 C194 176 154 160 110 158
@@ -30,9 +63,14 @@ C468 246 473 214 478 182
 C458 165 432 157 402 158
 C358 160 318 176 286 204
 C293 180 294 154 300 126
-C274 138 262 156 256 186 Z" fill="url(#batFill2)"/>
+C274 138 262 156 256 186 Z" fill="url(#batFill)"/>
     <g fill="#0b1424">
       <ellipse cx="236" cy="222" rx="7" ry="10" transform="rotate(18 236 222)"/>
       <ellipse cx="276" cy="222" rx="7" ry="10" transform="rotate(-18 276 222)"/>
     </g>
+  </g>
+
+  <!-- prompt -->
+  <path d="M104 380 L124 392 L104 404" fill="none" stroke="#7db2ff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="137" y="395" width="30" height="9" rx="4.5" fill="#b8d5ff"/>
 </svg>
