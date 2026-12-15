@@ -28,7 +28,7 @@ ck "kwin blur enabled" '[[ "$("$KRC" --file "$HOME/.config/kwinrc" --group Plugi
 ck "kwin prev saved false" 'grep -qx "KWIN_BLUR_PREV=false" "$HOME/.config/darky-backup/terminal-extras"'
 ck "4 rules written" '[[ $(grep -cE "^\\[(9cc4209d|a29bfe55|f6ff8154|4cab248e)-" "$HOME/.config/kwinrulesrc") -eq 4 ]]'
 ck "gnome rule regex" '[[ "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group 9cc4209d-5d83-49c7-ae6e-85aed8132fb4 --key wmclassmatch)" == 3 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group 9cc4209d-5d83-49c7-ae6e-85aed8132fb4 --key wmclass)" == "gnome-terminal|org\\.gnome\\.Terminal" ]]'
-ck "xterm rule substring/force" '[[ "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key wmclassmatch)" == 2 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityactive)" == 80 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityactiverule)" == 2 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityinactive)" == 85 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityinactiverule)" == 2 ]]'
+ck "xterm rule substring/force" '[[ "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key wmclassmatch)" == 2 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityactive)" == 88 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityactiverule)" == 2 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityinactive)" == 90 && "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group a29bfe55-2f89-4cfa-a803-6a7557ff0a20 --key opacityinactiverule)" == 2 ]]'
 ck "user rules preserved + Order cleaned" 'grep -q "^\\[aaaaaaaa-1111-1111-1111-111111111111\\]" "$HOME/.config/kwinrulesrc" && grep -q "^\\[bbbbbbbb-2222-2222-2222-222222222222\\]" "$HOME/.config/kwinrulesrc" && OUT="$("$KRC" --file "$HOME/.config/kwinrulesrc" --group General --key Order)"; [[ "$OUT" == "aaaaaaaa-1111-1111-1111-111111111111,bbbbbbbb-2222-2222-2222-222222222222" ]]'
 # rerun keeps first snapshot
 "$KWC" --file "$HOME/.config/kwinrc" --group Plugins --key blurEnabled false
@@ -62,7 +62,7 @@ source_install
 TERMINALS=(st)
 apply_kwin_glass >/dev/null
 ck "prev true saved" 'grep -qx "KWIN_BLUR_PREV=true" "$HOME/.config/darky-backup/terminal-extras" && [[ "$("$KRC" --file "$HOME/.config/kwinrc" --group Plugins --key blurEnabled)" == true ]]'
-ck "st rule" '[[ "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group 4cab248e-09ba-4a4c-a1b0-4bc16e23e110 --key opacityactive)" == 80 ]]'
+ck "st rule" '[[ "$("$KRC" --file "$HOME/.config/kwinrulesrc" --group 4cab248e-09ba-4a4c-a1b0-4bc16e23e110 --key opacityactive)" == 88 ]]'
 
 echo "FAILS=$fails"
 exit $fails

@@ -559,13 +559,13 @@ DARKY_TERMINAL_WRITER_ALIASES=(
 )
 
 # ─── Shared glass look ─────────────────────────
-# One opacity everywhere, matching Konsole's .colorscheme Opacity=0.80.
+# One opacity everywhere, matching Konsole's .colorscheme Opacity=0.88.
 # Terminals that can request blur natively do so; KWin and Hyprland also get
 # blur enabled, plus window opacity rules for terminals with no native alpha.
-DARKY_GLASS_OPACITY="0.80"
-DARKY_GLASS_OPACITY_PERCENT="80"
-DARKY_GLASS_INACTIVE_OPACITY="0.85"
-DARKY_GLASS_INACTIVE_PERCENT="85"
+DARKY_GLASS_OPACITY="0.88"
+DARKY_GLASS_OPACITY_PERCENT="88"
+DARKY_GLASS_INACTIVE_OPACITY="0.90"
+DARKY_GLASS_INACTIVE_PERCENT="90"
 DARKY_GLASS_BLUR_STRENGTH="8"
 
 # Fixed KWin window-rule ids for terminals without native transparency.
@@ -2496,15 +2496,15 @@ theme_tilix() {
     gsettings set "$path" background-color "'#${DARKY_BG}'" 2>/dev/null || true
     gsettings set "$path" palette "$palette" 2>/dev/null || true
     gsettings set "$path" use-theme-colors false 2>/dev/null || true
-    # Tilix stores transparency as percent transparent: 20 => 80% opacity.
-    gsettings set "$path" background-transparency-percent "int32 20" 2>/dev/null || true
+    # Tilix stores transparency as percent transparent: 12 => 88% opacity.
+    gsettings set "$path" background-transparency-percent "int32 12" 2>/dev/null || true
 
     if [ "$(gsettings get "$path" background-color 2>/dev/null | tr -d "'" | tr '[:upper:]' '[:lower:]')" = "#${DARKY_BG,,}" ]; then
         success "Tilix: ${DARKY_THEME_NAME} applied to profile ${uuid}."
     else
         warn "Tilix: scheme written but the profile colours could not be set."
     fi
-    if [ "$(gsettings get "$path" background-transparency-percent 2>/dev/null | awk '{print $NF}')" = "20" ]; then
+    if [ "$(gsettings get "$path" background-transparency-percent 2>/dev/null | awk '{print $NF}')" = "12" ]; then
         success "Tilix: glass transparency enabled."
     fi
     return 0
@@ -2549,7 +2549,7 @@ theme_gnome_terminal() {
     dconf write "${base}/:${uuid}/bold-is-bright" "true" 2>/dev/null || true
     # Glass transparency: only builds with these legacy keys honour them
     # (upstream GNOME Terminal removed transparency); harmless otherwise.
-    dconf write "${base}/:${uuid}/background-transparency-percent" "20" 2>/dev/null || true
+    dconf write "${base}/:${uuid}/background-transparency-percent" "12" 2>/dev/null || true
     dconf write "${base}/:${uuid}/use-transparent-background" "true" 2>/dev/null || true
 
     # Make sure the profile is in the list and is the default.
@@ -2635,7 +2635,7 @@ EOF
     xfconf-query -c xfce4-terminal -p /color-background -s "#${DARKY_BG}" 2>/dev/null || true
     xfconf-query -c xfce4-terminal -p /color-cursor -s "#${DARKY_CURSOR}" 2>/dev/null || true
 
-    # Glass look: transparent background mode + 80% opacity ("darkness").
+    # Glass look: transparent background mode + 88% opacity ("darkness").
     if xfconf-query -c xfce4-terminal -p /background-mode >/dev/null 2>&1; then
         xfconf-query -c xfce4-terminal -p /background-mode \
             -s "TERMINAL_BACKGROUND_TRANSPARENT" 2>/dev/null || true

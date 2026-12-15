@@ -23,7 +23,7 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 - **One command, everything themed** — the 16 ANSI colours of every installed
   emulator, the Konsole profile, the Starship prompt and fastfetch all switch
   together.
-- **Matte glass everywhere** — every supported terminal gets an 80% translucent,
+- **Matte glass everywhere** — every supported terminal gets an 88% opaque,
   blurred look where the terminal or compositor supports it (Konsole, Kitty,
   Alacritty, WezTerm, Ghostty, Foot, BlackBox, Tilix, Terminator, XFCE4-terminal,
   URxvt, plus KWin/Hyprland opacity rules for Xterm, ST and GNOME Terminal).
@@ -63,7 +63,7 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
 | ![Darky Purple](screenshots/fastfetch-purple.png) | ![Darky Green](screenshots/fastfetch-green.png) |
 
 The previews are rendered from fastfetch's real terminal output using the
-installer's palette and the same 80% Kitty opacity/blur (`darky.conf`). Your
+installer's palette and the same 88% Kitty opacity/blur (`darky.conf`). Your
 own wallpaper and window decorations come from your desktop — a bright or
 colourful wallpaper makes the frosted glass stand out most.
 
@@ -77,7 +77,7 @@ colourful wallpaper makes the frosted glass stand out most.
 | `tests/` | Headless test suite (`tests/run.sh`) with fake desktop/terminal/package-manager binaries and `os-release` fixtures — runs in throwaway `$HOME`s, never the real system. |
 | `.github/workflows/tests.yml` | CI: syntax + ShellCheck, headless suite, desktop × terminal matrix, and distro-container checks across Ubuntu, Debian, Fedora, Arch, openSUSE, Alpine and Void. |
 | `Darky.profile` | Konsole profile: JetBrains Mono 11, blur, margins, 50k scrollback. The installer points it at the chosen theme's colour scheme. |
-| `themes/` | One Konsole colour scheme per theme: `DarkyBlue`, `DarkyOrange`, `DarkyPurple`, `DarkyGreen` and their `…Light` variants (80% opaque background). |
+| `themes/` | One Konsole colour scheme per theme: `DarkyBlue`, `DarkyOrange`, `DarkyPurple`, `DarkyGreen` and their `…Light` variants (88% opaque background). |
 | `config.jsonc` | Fastfetch config used when you run `fastfetch` manually — logo is the Darky bat (`~/.config/fastfetch/bat.txt`). Shipped as a neutral colour template; the installer rebuilds its key colours into a pale→vivid ramp for the chosen theme. |
 | `config-startup.jsonc` | Fastfetch config used for the startup line — also shows the Darky bat logo from `bat.txt`. |
 | `bat.txt` | The Darky bat logo (referenced by both fastfetch configs). |
@@ -191,29 +191,29 @@ The same command adapts to whichever desktop is running:
 ### Matte glass look (transparent + blur)
 
 Darky gives every supported terminal the same frosted-glass look as the Konsole
-profile: an **80% opaque** background with blur behind it. On KDE Plasma and
+profile: an **88% opaque** background with blur behind it. On KDE Plasma and
 Hyprland the compositor's blur effect is enabled too; `darky theme` re-applies
 the look along with the colours.
 
 | Terminal | How the glass look is applied |
 |----------|-------------------------------|
-| Konsole | `Opacity=0.80` + `[Blur] Enabled=true Strength=8` in the colour scheme, plus `BlurBackground=true` in the Darky profile |
-| Kitty | `background_opacity 0.8` and `background_blur 8` |
-| Alacritty | `[window] opacity = 0.80` and `blur = true` (blur needs 0.13+) |
-| WezTerm | `window_background_opacity = 0.80` in `darky.lua`; the hook forwards it to the config |
-| Ghostty | `background-opacity = 0.80` and `background-blur = true` (blur needs 1.1+) |
-| Foot | `alpha=0.80` and `blur=yes` inside the colours section (blur needs 1.18+ and a compositor with `ext-background-effect-v1`) |
-| BlackBox | `com.raggesilver.BlackBox opacity = 80` |
-| Tilix | `background-transparency-percent = 20` on the Darky profile |
-| XFCE4-terminal | Transparent background mode with `background-darkness = 0.80` |
-| Terminator | `background_type = transparent`, `background_darkness = 0.8`, `background_blur = True` |
-| URxvt | 80% alpha colour prefix in `~/.Xresources` plus `URxvt*depth: 32` |
+| Konsole | `Opacity=0.88` + `[Blur] Enabled=true Strength=8` in the colour scheme, plus `BlurBackground=true` in the Darky profile |
+| Kitty | `background_opacity 0.88` and `background_blur 8` |
+| Alacritty | `[window] opacity = 0.88` and `blur = true` (blur needs 0.13+) |
+| WezTerm | `window_background_opacity = 0.88` in `darky.lua`; the hook forwards it to the config |
+| Ghostty | `background-opacity = 0.88` and `background-blur = true` (blur needs 1.1+) |
+| Foot | `alpha=0.88` and `blur=yes` inside the colours section (blur needs 1.18+ and a compositor with `ext-background-effect-v1`) |
+| BlackBox | `com.raggesilver.BlackBox opacity = 88` |
+| Tilix | `background-transparency-percent = 12` on the Darky profile |
+| XFCE4-terminal | Transparent background mode with `background-darkness = 0.88` |
+| Terminator | `background_type = transparent`, `background_darkness = 0.88`, `background_blur = True` |
+| URxvt | 88% alpha colour prefix in `~/.Xresources` plus `URxvt*depth: 32` |
 | GNOME Terminal | Best-effort legacy transparency keys on the Darky profile; current upstream GNOME Terminal has no transparency option and uses the compositor rule below |
 | Xterm / ST | No native alpha option; they become translucent through the compositor rule below |
 
 On **KDE Plasma**, the installer enables KWin's Blur effect if it was off
-(remembering the previous value) and adds fixed-id KWin window rules (80% active,
-85% inactive) for terminals without native transparency (`gnome-terminal`,
+(remembering the previous value) and adds fixed-id KWin window rules (88% active,
+90% inactive) for terminals without native transparency (`gnome-terminal`,
 `xterm`, `urxvt`, `st`). Rules are updated on every run and removed by
 `uninstall.sh`, which also restores the previous blur-plugin state. On **GNOME**
 and **XFCE** the glass look still comes from each terminal's own transparency
@@ -568,7 +568,7 @@ decoration {
         passes = 2
     }
 }
-windowrule = opacity 0.80 0.85, class:^(xterm|XTerm|urxvt|URxvt|st|st-256color|gnome-terminal-server|org\.gnome\.Terminal)$
+windowrule = opacity 0.88 0.90, class:^(xterm|XTerm|urxvt|URxvt|st|st-256color|gnome-terminal-server|org\.gnome\.Terminal)$
 ```
 
 ### ml4w dotfiles (Hyprland) notes
