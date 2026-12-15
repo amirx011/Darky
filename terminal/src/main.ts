@@ -6,6 +6,16 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import presets from "./presets.json";
+import {
+  formatNumber,
+  formatPercent,
+  isRtl,
+  lang,
+  lookLabel,
+  t,
+  themeLabel,
+  type MessageKey,
+} from "./i18n";
 import "./styles.css";
 
 interface ThemeDef {
@@ -48,33 +58,6 @@ type PtyEvent =
 const THEMES = presets.themes as unknown as Record<string, ThemeDef>;
 const LOOKS = presets.looks as unknown as Record<string, LookDef>;
 const DEFAULTS = presets.defaults as unknown as Config;
-
-const THEME_NAMES_FA: Record<string, string> = {
-  blue: "آبی",
-  orange: "نارنجی",
-  purple: "بنفش",
-  green: "سبز",
-  "blue-light": "آبی روشن",
-  "orange-light": "نارنجی روشن",
-  "purple-light": "بنفش روشن",
-  "green-light": "سبز روشن",
-};
-
-const LOOK_NAMES_FA: Record<string, string> = {
-  glass: "شیشه‌ای",
-  matte: "شیشه‌ای مات",
-  solid: "مات",
-  custom: "سفارشی",
-};
-
-const PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹";
-function faDigits(value: string | number): string {
-  return String(value).replace(/[0-9]/g, (digit) => PERSIAN_DIGITS[Number(digit)]);
-}
-
-function faPercent(opacity: number): string {
-  return `${faDigits(Math.round(opacity * 100))}٪`;
-}
 
 const appWindow = getCurrentWindow();
 
@@ -162,6 +145,21 @@ function basename(path: string): string {
 
 const root = document.documentElement;
 
+function applyLanguage(): void {
+  root.lang = lang;
+  root.dir = isRtl ? "rtl" : "ltr";
+  document.title = t("appTitle");
+  for (const el of document.querySelectorAll<HTMLElement>("[data-i18n]")) {
+    el.textContent = t(el.dataset.i18n as MessageKey);
+  }
+  for (const el of document.querySelectorAll<HTMLElement>("[data-i18n-title]")) {
+    el.title = t(el.dataset.i18nTitle as MessageKey);
+  }
+  for (const el of document.querySelectorAll<HTMLElement>("[data-i18n-aria-label]")) {
+    el.setAttribute("aria-label", t(el.dataset.i18nAriaLabel as MessageKey));
+  }
+}
+
 function applyChrome(theme: ThemeDef, lookName: string): void {
   const [r, g, b] = hexToRgb(theme.background);
   const [ar, ag, ab] = hexToRgb(theme.accent);
@@ -180,13 +178,13 @@ function applyChrome(theme: ThemeDef, lookName: string): void {
       : `rgba(${Math.max(0, r - 4)}, ${Math.max(0, g - 4)}, ${Math.max(0, b - 4)}, 0.78)`,
   );
 
-  const shortName = THEME_NAMES_FA[config.theme] ?? theme.name.replace(/^Darky\s+/i, "");
+  const shortName = themeLabel(config.theme, theme.name.replace(/^Darky\s+/i, ""));
   const pill = document.getElementById("theme-pill");
   if (pill) pill.textContent = shortName;
   const statusTheme = document.getElementById("status-theme");
-  if (statusTheme) statusTheme.textContent = `Darky ${shortName}`;
+  if (statusTheme) statusTheme.textContent = `${t("darky")} ${shortName}`;
   const statusLook = document.getElementById("status-look");
-  if (statusLook) statusLook.textContent = `${lookName} ${faPercent(config.opacity)}`;
+  if (statusLook) statusLook.textContent = `${lookName} ${formatPercent(config.opacity)}`;
 }
 
 function applyTerminalOptions(tab: TerminalTab): void {
@@ -202,7 +200,7 @@ function applyTerminalOptions(tab: TerminalTab): void {
 
 function applyAll(): void {
   const theme = THEMES[config.theme] ?? THEMES[DEFAULTS.theme];
-  const lookName = LOOK_NAMES_FA[config.preset] ?? (LOOKS[config.preset]?.name || "سفارشی");
+  const lookName = lookLabel(config.preset, LOOKS[config.preset]?.name || t("lookCustom"));
   applyChrome(theme, lookName);
   for (const tab of tabs) {
     applyTerminalOptions(tab);
@@ -242,7 +240,7 @@ class TerminalTab {
   readonly disposables: IDisposable[] = [];
   ptyId: number | null = null;
   exited = false;
-  title = "ترمینال";
+  title = t("defaultTab");
   private pendingInput: string[] = [];
   private refitFrame: number | undefined;
 
@@ -261,7 +259,7 @@ class TerminalTab {
     close.className = "tab-close";
     close.type = "button";
     close.textContent = "✕";
-    close.setAttribute("aria-label", "بستن تب");
+    close.setAttribute("aria-label", t("closeTab"));
     close.addEventListener("click", (event) => {
       event.stopPropagation();
       closeTab(this);
@@ -404,11 +402,11 @@ class TerminalTab {
         this.send(pending);
       }
       const shellName = basename(spawned.shell) || "shell";
-      if (this.title === "ترمینال") this.setTitle(shellName);
+      if (this.title === t("defaultTab")) this.setTitle(shellName);
       this.refitSoon();
     } catch (err) {
       this.exited = true;
-      this.term.write(`\r\n\x1b[31mاجرای شل ممکن نشد: ${String(err)}\x1b[0m\r\n`);
+      this.term.write(`\r\n\x1b[31m${t("couldNotStartShell")}${String(err)}\x1b[0m\r\n`);
     }
   }
 
@@ -420,8 +418,8 @@ class TerminalTab {
     }
     if (event.type === "exit") {
       this.exited = true;
-      const suffix = event.code === null ? "" : ` (${faDigits(event.code)})`;
-      this.term.write(`\r\n\x1b[2m[فرایند خارج شد${suffix}]\x1b[0m\r\n`);
+      const suffix = event.code === null ? "" : ` (${formatNumber(event.code)})`;
+      this.term.write(`\r\n\x1b[2m[${t("processExited")}${suffix}]\x1b[0m\r\n`);
       if (this.ptyId !== null) {
         const id = this.ptyId;
         this.ptyId = null;
@@ -526,9 +524,9 @@ function buildThemeGrid(): void {
     const meta = document.createElement("span");
     meta.className = "theme-meta";
     const strong = document.createElement("strong");
-    strong.textContent = THEME_NAMES_FA[id] ?? theme.name;
+    strong.textContent = themeLabel(id, theme.name);
     const small = document.createElement("small");
-    small.textContent = theme.light ? "روشن" : "تیره";
+    small.textContent = theme.light ? t("themeLight") : t("themeDark");
     meta.append(strong, small);
 
     button.append(swatches, meta);
@@ -550,9 +548,9 @@ function buildLookGrid(): void {
     button.dataset.look = id;
     button.title = look.description;
     const strong = document.createElement("strong");
-    strong.textContent = LOOK_NAMES_FA[id] ?? look.name;
+    strong.textContent = lookLabel(id, look.name);
     const small = document.createElement("small");
-    small.textContent = faPercent(look.opacity);
+    small.textContent = formatPercent(look.opacity);
     button.append(strong, small);
     button.addEventListener("click", () => {
       config.preset = id;
@@ -583,7 +581,7 @@ function syncSettings(): void {
     button.setAttribute("aria-pressed", String(active));
   }
   opacityInput.value = String(config.opacity);
-  opacityValue.textContent = faPercent(config.opacity);
+  opacityValue.textContent = formatPercent(config.opacity);
   if (!Array.from(fontFamilyInput.options).some((option) => option.value === config.fontFamily)) {
     const option = document.createElement("option");
     option.value = config.fontFamily;
@@ -592,11 +590,11 @@ function syncSettings(): void {
   }
   fontFamilyInput.value = config.fontFamily;
   fontSizeInput.value = String(config.fontSize);
-  fontSizeValue.textContent = `${faDigits(config.fontSize)}px`;
+  fontSizeValue.textContent = `${formatNumber(config.fontSize)}px`;
   lineHeightInput.value = String(config.lineHeight);
-  lineHeightValue.textContent = faDigits(config.lineHeight.toFixed(2));
+  lineHeightValue.textContent = formatNumber(config.lineHeight.toFixed(2));
   paddingInput.value = String(config.padding);
-  paddingValue.textContent = `${faDigits(config.padding)}px`;
+  paddingValue.textContent = `${formatNumber(config.padding)}px`;
   cursorStyleInput.value = config.cursorStyle;
   cursorBlinkInput.checked = config.cursorBlink;
   shellInput.value = config.shell;
@@ -738,6 +736,7 @@ async function loadConfig(): Promise<void> {
 }
 
 async function start(): Promise<void> {
+  applyLanguage();
   await loadConfig();
   bindSettings();
   bindGlobalKeys();

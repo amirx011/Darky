@@ -9,12 +9,8 @@
   --opacity: 0.88;
   --panel: rgba(11, 16, 23, 0.78);
   --panel-border: rgba(255, 255, 255, 0.1);
-  --font-ui: "Vazirmatn", "Noto Sans Arabic", "Noto Sans", "Segoe UI", system-ui, sans-serif;
+  --font-ui: "Segoe UI", "Noto Sans", system-ui, "Vazirmatn", "Noto Sans Arabic", sans-serif;
   --font-mono: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
-}
-
-html {
-  direction: rtl;
 }
 
 * {
@@ -58,7 +54,8 @@ select {
   align-items: center;
   gap: 10px;
   height: 42px;
-  padding: 0 8px 0 12px;
+  padding-block: 0;
+  padding-inline: 12px 8px;
   flex: 0 0 auto;
   background: color-mix(in srgb, rgb(var(--surface-rgb)) 78%, transparent);
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -69,7 +66,7 @@ select {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding-right: 4px;
+  padding-inline-end: 4px;
   flex: 0 0 auto;
 }
 
@@ -118,7 +115,8 @@ select {
   gap: 7px;
   height: 28px;
   max-width: 180px;
-  padding: 0 8px 0 11px;
+  padding-block: 0;
+  padding-inline: 8px 11px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
@@ -313,7 +311,8 @@ select {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 16px 14px 12px 18px;
+  padding-block: 16px 12px;
+  padding-inline: 14px 18px;
   border-bottom: 1px solid var(--panel-border);
 }
 

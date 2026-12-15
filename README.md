@@ -25,8 +25,10 @@ Tilix, GNOME Terminal, XFCE4-terminal, Terminator, Xterm/urxvt/st
   together.
 - **Darky Terminal app** — a real terminal emulator built with Tauri v2 +
   xterm.js and a Rust PTY backend in `terminal/`, with tabs, transparent matte
-  glass, all eight themes, selectable look presets and a Persian RTL settings
-  panel. The installer asks which theme and surface preset it should start with.
+  glass, all eight themes, selectable look presets and a settings panel. The
+  interface is English by default and switches to Persian RTL automatically
+  when the system language is Persian. The installer asks which theme and
+  surface preset it should start with.
 - **Matte glass everywhere** — every supported terminal gets an 88% opaque,
   blurred look where the terminal or compositor supports it (Konsole, Kitty,
   Alacritty, WezTerm, Ghostty, Foot, BlackBox, Tilix, Terminator, XFCE4-terminal,
@@ -255,7 +257,7 @@ built with **Tauri v2** (Rust + WebKitGTK), **xterm.js** in the frontend and
 | Theme presets | All eight Darky themes (`blue`, `orange`, `purple`, `green` and their `-light` variants) switch live from the settings panel |
 | Surface presets | `matte` (88%, default), `glass` (80%) and `solid` (100%), plus a continuous opacity slider |
 | Real shell | Native PTY with tabs, scrollback, resize handling, copy/paste, 256-colour/truecolour output and clickable links |
-| Persian UI | Right-to-left interface with Persian labels, but the terminal grid itself always stays left-to-right |
+| Language | English by default; if the system/browser locale is Persian (`fa`/`fa-IR`), the UI switches to Persian and lays out right-to-left. The terminal grid itself always stays left-to-right |
 | Persisted settings | Theme, look preset, opacity, font family/size/line height, padding, cursor style/blink and optional shell override are saved to `~/.config/darky-terminal/config.json` |
 
 The installer asks for the color theme and look preset and writes

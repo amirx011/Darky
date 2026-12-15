@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fa" dir="rtl">
+<html lang="en" dir="ltr">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -11,16 +11,51 @@
         <div class="brand" data-tauri-drag-region>
           <span class="brand-mark" aria-hidden="true">◢</span>
           <span class="brand-name">Darky</span>
-          <span id="theme-pill" class="theme-pill">آبی</span>
+          <span id="theme-pill" class="theme-pill">Blue</span>
         </div>
         <div id="tabs" class="tabs" role="tablist"></div>
-        <button id="new-tab" class="icon-button" title="تب جدید (Ctrl+Shift+T)" aria-label="تب جدید">+</button>
+        <button
+          id="new-tab"
+          class="icon-button"
+          data-i18n-title="newTab"
+          data-i18n-aria-label="newTabLabel"
+          title="New tab (Ctrl+Shift+T)"
+          aria-label="New tab"
+        >+</button>
         <div class="topbar-spacer" data-tauri-drag-region></div>
-        <button id="settings-toggle" class="icon-button" title="تنظیمات (Ctrl+,)" aria-label="تنظیمات">⚙</button>
+        <button
+          id="settings-toggle"
+          class="icon-button"
+          data-i18n-title="settings"
+          data-i18n-aria-label="settingsLabel"
+          title="Settings (Ctrl+,)"
+          aria-label="Settings"
+        >⚙</button>
         <div class="window-controls">
-          <button id="win-min" class="win-button" title="کوچک کردن" aria-label="کوچک کردن">─</button>
-          <button id="win-max" class="win-button" title="بزرگ کردن" aria-label="بزرگ کردن">□</button>
-          <button id="win-close" class="win-button close" title="بستن" aria-label="بستن">✕</button>
+          <button
+            id="win-min"
+            class="win-button"
+            data-i18n-title="minimize"
+            data-i18n-aria-label="minimize"
+            title="Minimize"
+            aria-label="Minimize"
+          >─</button>
+          <button
+            id="win-max"
+            class="win-button"
+            data-i18n-title="maximize"
+            data-i18n-aria-label="maximize"
+            title="Maximize"
+            aria-label="Maximize"
+          >□</button>
+          <button
+            id="win-close"
+            class="win-button close"
+            data-i18n-title="close"
+            data-i18n-aria-label="close"
+            title="Close"
+            aria-label="Close"
+          >✕</button>
         </div>
       </header>
 
@@ -29,72 +64,94 @@
         <aside id="settings" class="settings" hidden>
           <div class="settings-head">
             <div>
-              <h2>ظاهر</h2>
-              <p class="muted">تم، شفافیت و تنظیمات ترمینال</p>
+              <h2 data-i18n="appearance">Appearance</h2>
+              <p class="muted" data-i18n="appearanceSubtitle">Theme, transparency and terminal settings</p>
             </div>
-            <button id="settings-close" class="icon-button" aria-label="بستن تنظیمات">✕</button>
+            <button
+              id="settings-close"
+              class="icon-button"
+              data-i18n-aria-label="closeSettings"
+              aria-label="Close settings"
+            >✕</button>
           </div>
           <div class="settings-body">
             <section class="setting-group">
-              <h3>تم رنگی</h3>
+              <h3 data-i18n="colorTheme">Color theme</h3>
               <div id="theme-grid" class="theme-grid"></div>
             </section>
 
             <section class="setting-group">
-              <h3>پس‌زمینه</h3>
+              <h3 data-i18n="surface">Surface</h3>
               <div id="look-grid" class="look-grid"></div>
               <label class="range-row">
-                <span>شفافیت <em id="opacity-value">۸۸٪</em></span>
+                <span>
+                  <span data-i18n="opacity">Opacity</span>
+                  <em id="opacity-value">88%</em>
+                </span>
                 <input id="opacity-input" type="range" min="0.60" max="1" step="0.01" />
               </label>
             </section>
 
             <section class="setting-group">
-              <h3>فونت</h3>
+              <h3 data-i18n="typography">Typography</h3>
               <label class="field">
-                <span>خانوادهٔ فونت</span>
+                <span data-i18n="fontFamily">Font family</span>
                 <select id="font-family">
                   <option value="JetBrainsMono Nerd Font">JetBrainsMono Nerd Font</option>
                   <option value="JetBrains Mono">JetBrains Mono</option>
-                  <option value="monospace">مونواسپیس سیستم</option>
+                  <option value="monospace" data-i18n="fontSystem">System monospace</option>
                 </select>
               </label>
               <label class="range-row">
-                <span>اندازهٔ فونت <em id="font-size-value">۱۳px</em></span>
+                <span>
+                  <span data-i18n="fontSize">Font size</span>
+                  <em id="font-size-value">13px</em>
+                </span>
                 <input id="font-size" type="range" min="10" max="22" step="1" />
               </label>
               <label class="range-row">
-                <span>ارتفاع خط <em id="line-height-value">۱٫۲</em></span>
+                <span>
+                  <span data-i18n="lineHeight">Line height</span>
+                  <em id="line-height-value">1.20</em>
+                </span>
                 <input id="line-height" type="range" min="1" max="1.6" step="0.05" />
               </label>
               <label class="range-row">
-                <span>حاشیهٔ داخلی <em id="padding-value">۱۴px</em></span>
+                <span>
+                  <span data-i18n="padding">Padding</span>
+                  <em id="padding-value">14px</em>
+                </span>
                 <input id="padding" type="range" min="0" max="28" step="1" />
               </label>
             </section>
 
             <section class="setting-group">
-              <h3>ترمینال</h3>
+              <h3 data-i18n="terminal">Terminal</h3>
               <label class="field">
-                <span>نشانگر</span>
+                <span data-i18n="cursor">Cursor</span>
                 <select id="cursor-style">
-                  <option value="block">بلوکی</option>
-                  <option value="bar">خطی</option>
-                  <option value="underline">زیرخط</option>
+                  <option value="block" data-i18n="cursorBlock">Block</option>
+                  <option value="bar" data-i18n="cursorBar">Bar</option>
+                  <option value="underline" data-i18n="cursorUnderline">Underline</option>
                 </select>
               </label>
               <label class="check-row">
                 <input id="cursor-blink" type="checkbox" />
-                <span>چشمک‌زدن نشانگر</span>
+                <span data-i18n="cursorBlink">Blinking cursor</span>
               </label>
               <label class="field">
-                <span>شل سفارشی <small>(خالی = ‎$SHELL)</small></span>
+                <span>
+                  <span data-i18n="shellOverride">Shell override</span>
+                  <small data-i18n="shellOverrideHint">(blank = $SHELL)</small>
+                </span>
                 <input id="shell" type="text" placeholder="/bin/zsh" spellcheck="false" dir="ltr" />
               </label>
             </section>
 
             <div class="settings-actions">
-              <button id="reset-settings" class="secondary-button">بازگشت به پیش‌فرض‌ها</button>
+              <button id="reset-settings" class="secondary-button" data-i18n="resetDefaults">
+                Reset to defaults
+              </button>
             </div>
           </div>
         </aside>
@@ -103,9 +160,12 @@
       <footer class="statusbar">
         <span id="status-theme">Darky Blue</span>
         <span class="dot">·</span>
-        <span id="status-look">شیشه‌ای مات ۸۸٪</span>
+        <span id="status-look">Matte glass 88%</span>
         <span class="status-spacer"></span>
-        <span class="hint">Ctrl+Shift+T تب جدید · Ctrl+Shift+W بستن تب · Ctrl+Shift+C/V کپی/جای‌گذاری · Ctrl+, تنظیمات</span>
+        <span
+          class="hint"
+          data-i18n="statusHint"
+        >Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+Shift+C/V copy/paste · Ctrl+, settings</span>
       </footer>
     </div>
     <script type="module" src="/src/main.ts"></script>
