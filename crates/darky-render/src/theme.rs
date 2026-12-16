@@ -102,6 +102,63 @@ pub struct Config {
     pub shell: String,
     pub splash_seen: bool,
     pub close_on_exit: bool,
+    /// User-overridable shortcuts, keyed by action name.
+    pub keybindings: std::collections::BTreeMap<String, String>,
+    pub restore_session: bool,
+    pub confirm_paste: bool,
+}
+
+pub const KEYBINDING_ACTIONS: [&str; 19] = [
+    "copy",
+    "paste",
+    "new_tab",
+    "close_tab",
+    "search",
+    "palette",
+    "split_right",
+    "split_down",
+    "settings",
+    "clear_scrollback",
+    "zoom_in",
+    "zoom_out",
+    "zoom_reset",
+    "focus_left",
+    "focus_right",
+    "focus_up",
+    "focus_down",
+    "prompt_prev",
+    "prompt_next",
+];
+
+pub fn default_keybindings() -> std::collections::BTreeMap<String, String> {
+    [
+        ("copy", "Ctrl+Shift+C"),
+        ("paste", "Ctrl+Shift+V"),
+        ("new_tab", "Ctrl+Shift+T"),
+        ("close_tab", "Ctrl+Shift+W"),
+        ("search", "Ctrl+Shift+F"),
+        ("palette", "Ctrl+Shift+P"),
+        ("split_right", "Ctrl+Shift+D"),
+        ("split_down", "Ctrl+Shift+E"),
+        ("settings", "Ctrl+,"),
+        ("clear_scrollback", "Ctrl+Shift+K"),
+        ("zoom_in", "Ctrl+="),
+        ("zoom_out", "Ctrl+-"),
+        ("zoom_reset", "Ctrl+0"),
+        ("focus_left", "Ctrl+Alt+Left"),
+        ("focus_right", "Ctrl+Alt+Right"),
+        ("focus_up", "Ctrl+Alt+Up"),
+        ("focus_down", "Ctrl+Alt+Down"),
+        ("prompt_prev", "Ctrl+Shift+Up"),
+        ("prompt_next", "Ctrl+Shift+Down"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+pub fn is_known_action(action: &str) -> bool {
+    default_keybindings().contains_key(action)
 }
 
 impl Config {
@@ -120,6 +177,9 @@ impl Config {
             shell: d.shell.clone(),
             splash_seen: d.splash_seen,
             close_on_exit: false,
+            keybindings: default_keybindings(),
+            restore_session: true,
+            confirm_paste: true,
         }
     }
 
@@ -176,6 +236,22 @@ impl Config {
         if let Some(v) = obj.get("closeOnExit").and_then(|v| v.as_bool()) {
             cfg.close_on_exit = v;
         }
+        if let Some(v) = obj.get("restoreSession").and_then(|v| v.as_bool()) {
+            cfg.restore_session = v;
+        }
+        if let Some(v) = obj.get("confirmPaste").and_then(|v| v.as_bool()) {
+            cfg.confirm_paste = v;
+        }
+        if let Some(map) = obj.get("keybindings").and_then(|v| v.as_object()) {
+            for (action, value) in map {
+                if let Some(shortcut) = value.as_str() {
+                    if !shortcut.trim().is_empty() && is_known_action(action) {
+                        cfg.keybindings
+                            .insert(action.clone(), shortcut.trim().to_string());
+                    }
+                }
+            }
+        }
         cfg
     }
 
@@ -205,6 +281,14 @@ impl Config {
             "shell": self.shell,
             "splashSeen": self.splash_seen,
             "closeOnExit": self.close_on_exit,
+            "restoreSession": self.restore_session,
+            "confirmPaste": self.confirm_paste,
+            "keybindings": serde_json::Value::Object(
+                self.keybindings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect()
+            ),
         });
         serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
     }
@@ -268,6 +352,28 @@ mod tests {
         assert_eq!(clamped.opacity, 1.0);
         assert_eq!(clamped.font_size, 22.0);
         assert_eq!(clamped.theme, p.defaults.theme);
+    }
+
+    #[test]
+    fn keybindings_and_new_options_roundtrip() {
+        let p = presets();
+        let mut cfg = Config::defaults(&p);
+        cfg.keybindings.insert("copy".into(), "Ctrl+Alt+C".into());
+        cfg.restore_session = false;
+        cfg.confirm_paste = false;
+        let parsed = Config::from_json(&cfg.to_json(), &p);
+        assert_eq!(parsed.keybindings["copy"], "Ctrl+Alt+C");
+        assert_eq!(parsed.keybindings["new_tab"], "Ctrl+Shift+T");
+        assert_eq!(parsed.keybindings["focus_left"], "Ctrl+Alt+Left");
+        assert_eq!(parsed.keybindings["focus_down"], "Ctrl+Alt+Down");
+        assert!(!parsed.restore_session);
+        assert!(!parsed.confirm_paste);
+        assert_eq!(parsed.keybindings.len(), cfg.keybindings.len());
+        // Unknown actions and empty shortcuts are ignored.
+        let raw = r#"{"keybindings":{"copy":"","bogus":"Ctrl+X"}}"#;
+        let parsed = Config::from_json(raw, &p);
+        assert_eq!(parsed.keybindings["copy"], "Ctrl+Shift+C");
+        assert!(!parsed.keybindings.contains_key("bogus"));
     }
 
     #[test]

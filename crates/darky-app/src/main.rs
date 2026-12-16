@@ -17,21 +17,25 @@ use darky_term::{
     CursorShape, Image, KeyEventType, KeyInput, MouseEncoding, MouseMode, Rgb, Terminal,
 };
 use i18n::{detect_lang, fmt_num, messages, Lang};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
-    compute_layout, FrameBuilder, HitAction, HitBox, MeasureCache, Rect, SliderKind, SplashInfo,
-    UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
+    compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Layout, MeasureCache,
+    PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplashInfo,
+    SplitHandleUi, UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
+use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event::{
     ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{
+    ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy,
+};
 use winit::icon::{Icon, RgbaIcon};
 use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
@@ -63,12 +67,227 @@ type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
 
 struct Tab {
     id: usize,
+    /// Tab strip group this pane belongs to (split panes share a group).
+    group: usize,
     terminal: Terminal,
     pty: Option<u32>,
     exited: bool,
     title: String,
     cwd: String,
     selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitAxis {
+    Columns,
+    Rows,
+}
+
+#[derive(Clone, Debug)]
+enum SplitNode {
+    Leaf {
+        tab: usize,
+    },
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    fn contains(&self, tab: usize) -> bool {
+        match self {
+            SplitNode::Leaf { tab: t } => *t == tab,
+            SplitNode::Split { first, second, .. } => first.contains(tab) || second.contains(tab),
+        }
+    }
+
+    fn collect(
+        &self,
+        area: Rect,
+        gap: f32,
+        rects: &mut Vec<(usize, Rect)>,
+        handles: &mut Vec<SplitHandleUi>,
+        path: Vec<bool>,
+    ) {
+        match self {
+            SplitNode::Leaf { tab } => rects.push((*tab, area)),
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let ratio = ratio.clamp(0.1, 0.9);
+                let (a, b, divider) = match axis {
+                    SplitAxis::Columns => {
+                        let first_w = ((area.w - gap) * ratio).max(1.0);
+                        let second_w = (area.w - gap - first_w).max(1.0);
+                        (
+                            Rect::new(area.x, area.y, first_w, area.h),
+                            Rect::new(area.x + first_w + gap, area.y, second_w, area.h),
+                            Rect::new(area.x + first_w, area.y, gap, area.h),
+                        )
+                    }
+                    SplitAxis::Rows => {
+                        let first_h = ((area.h - gap) * ratio).max(1.0);
+                        let second_h = (area.h - gap - first_h).max(1.0);
+                        (
+                            Rect::new(area.x, area.y, area.w, first_h),
+                            Rect::new(area.x, area.y + first_h + gap, area.w, second_h),
+                            Rect::new(area.x, area.y + first_h, area.w, gap),
+                        )
+                    }
+                };
+                handles.push(SplitHandleUi {
+                    path: path.clone(),
+                    columns: *axis == SplitAxis::Columns,
+                    area,
+                    rect: divider,
+                });
+                let mut first_path = path.clone();
+                first_path.push(false);
+                first.collect(a, gap, rects, handles, first_path);
+                let mut second_path = path;
+                second_path.push(true);
+                second.collect(b, gap, rects, handles, second_path);
+            }
+        }
+    }
+
+    fn replace_leaf(&mut self, tab: usize, replacement: SplitNode) -> bool {
+        match self {
+            SplitNode::Leaf { tab: t } => {
+                if *t == tab {
+                    *self = replacement;
+                    true
+                } else {
+                    false
+                }
+            }
+            SplitNode::Split { first, second, .. } => {
+                first.replace_leaf(tab, replacement.clone())
+                    || second.replace_leaf(tab, replacement)
+            }
+        }
+    }
+
+    fn remove_tab(self, tab: usize) -> Option<SplitNode> {
+        match self {
+            SplitNode::Leaf { tab: t } => {
+                if t == tab {
+                    None
+                } else {
+                    Some(SplitNode::Leaf { tab: t })
+                }
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.remove_tab(tab), second.remove_tab(tab)) {
+                (Some(a), Some(b)) => Some(SplitNode::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn set_ratio(&mut self, path: &[bool], ratio: f32) {
+        let Some((&head, tail)) = path.split_first() else {
+            if let SplitNode::Split { ratio: r, .. } = self {
+                *r = ratio.clamp(0.1, 0.9);
+            }
+            return;
+        };
+        if let SplitNode::Split { first, second, .. } = self {
+            if head {
+                second.set_ratio(tail, ratio);
+            } else {
+                first.set_ratio(tail, ratio);
+            }
+        }
+    }
+
+    fn leaf_tabs(&self, out: &mut Vec<usize>) {
+        match self {
+            SplitNode::Leaf { tab } => out.push(*tab),
+            SplitNode::Split { first, second, .. } => {
+                first.leaf_tabs(out);
+                second.leaf_tabs(out);
+            }
+        }
+    }
+
+    fn to_json(&self, tab_ids: &[usize]) -> serde_json::Value {
+        match self {
+            SplitNode::Leaf { tab } => {
+                let index = tab_ids.iter().position(|id| id == tab).unwrap_or(0);
+                serde_json::json!({ "leaf": index })
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => serde_json::json!({
+                "axis": if *axis == SplitAxis::Columns { "columns" } else { "rows" },
+                "ratio": ratio,
+                "first": first.to_json(tab_ids),
+                "second": second.to_json(tab_ids),
+            }),
+        }
+    }
+
+    fn from_json(value: &serde_json::Value, tab_ids: &[usize]) -> Option<SplitNode> {
+        let obj = value.as_object()?;
+        if let Some(index) = obj.get("leaf").and_then(|v| v.as_u64()) {
+            let tab = *tab_ids.get(index as usize)?;
+            return Some(SplitNode::Leaf { tab });
+        }
+        let axis = match obj.get("axis").and_then(|v| v.as_str())? {
+            "columns" => SplitAxis::Columns,
+            "rows" => SplitAxis::Rows,
+            _ => return None,
+        };
+        let ratio = obj.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+        let first = Box::new(SplitNode::from_json(obj.get("first")?, tab_ids)?);
+        let second = Box::new(SplitNode::from_json(obj.get("second")?, tab_ids)?);
+        Some(SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        })
+    }
+}
+
+struct PendingGroup<'a> {
+    cwds: Vec<Option<String>>,
+    active: usize,
+    split: Option<&'a serde_json::Value>,
+}
+
+#[derive(Clone)]
+struct SplitDrag {
+    path: Vec<bool>,
+    axis: SplitAxis,
+    area: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct PaletteCmd {
+    id: &'static str,
+    label: &'static str,
 }
 
 struct Gpu {
@@ -154,6 +373,27 @@ struct App {
     last_cell_px: (u32, u32),
     config_stamp: Option<(SystemTime, u64)>,
     next_config_poll: Instant,
+    // Stage 3 state: panes, search, palette, paste guard.
+    split_trees: BTreeMap<usize, SplitNode>,
+    next_group_id: usize,
+    group_focus: BTreeMap<usize, usize>,
+    split_drag: Option<SplitDrag>,
+    last_panes: Vec<(usize, Rect)>,
+    last_handles: Vec<SplitHandleUi>,
+    last_term_area: Rect,
+    last_pad: f32,
+    search_open: bool,
+    search_query: String,
+    search_case: bool,
+    search_regex: bool,
+    search_matches: Vec<SearchMatch>,
+    search_current: usize,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    palette_filtered: Vec<PaletteCmd>,
+    pending_paste: Option<String>,
+    dnd_fetch: Option<AsyncRequestSerial>,
 }
 
 fn config_stamp() -> Option<(SystemTime, u64)> {
@@ -317,6 +557,26 @@ impl App {
             last_cell_px: (8, 16),
             config_stamp,
             next_config_poll: now + Duration::from_millis(500),
+            split_trees: BTreeMap::new(),
+            next_group_id: 1,
+            group_focus: BTreeMap::new(),
+            split_drag: None,
+            last_panes: Vec::new(),
+            last_handles: Vec::new(),
+            last_term_area: Rect::new(0.0, 0.0, 1.0, 1.0),
+            last_pad: 0.0,
+            search_open: false,
+            search_query: String::new(),
+            search_case: false,
+            search_regex: false,
+            search_matches: Vec::new(),
+            search_current: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_filtered: Vec::new(),
+            pending_paste: None,
+            dnd_fetch: None,
         }
     }
 
@@ -427,9 +687,28 @@ impl App {
     fn add_tab(&mut self) {
         let cols = self.last_cols.max(2);
         let rows = self.last_rows.max(2);
+        let group = self.next_group_id;
+        self.next_group_id += 1;
+        if self.add_tab_at(None, cols, rows, group, true).is_some() {
+            self.save_session();
+            self.request_redraw();
+        }
+    }
+
+    /// Create a pane positioned at `cwd` (or the initial directory) with its
+    /// own PTY inside `group`. When `select` is false the caller decides
+    /// which pane is active.
+    fn add_tab_at(
+        &mut self,
+        cwd: Option<&str>,
+        cols: usize,
+        rows: usize,
+        group: usize,
+        select: bool,
+    ) -> Option<usize> {
         self.next_tab_id += 1;
         let tab_id = self.next_tab_id;
-        let initial_cwd = PtyManager::initial_cwd(None);
+        let initial_cwd = PtyManager::initial_cwd(cwd);
         let title = directory_title(&initial_cwd);
         let mut terminal = Terminal::new(cols, rows, SCROLLBACK_LINES);
         terminal.cwd = Some(initial_cwd.clone());
@@ -458,7 +737,7 @@ impl App {
         let proxy = self.proxy.clone();
         let pty_id = match self.pty.spawn(
             shell,
-            None,
+            Some(initial_cwd.clone()),
             cols as u16,
             rows as u16,
             pixel_w.min(u16::MAX as u32) as u16,
@@ -492,6 +771,7 @@ impl App {
 
         let tab = Tab {
             id: tab_id,
+            group,
             terminal,
             pty: pty_id,
             exited,
@@ -500,9 +780,17 @@ impl App {
             selection: None,
         };
         self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
-        self.ui.shell_focus = false;
+        let index = self.tabs.len() - 1;
+        if select {
+            self.active = index;
+            self.ui.shell_focus = false;
+        }
+        self.group_focus.entry(group).or_insert(tab_id);
+        if select {
+            self.group_focus.insert(group, tab_id);
+        }
         self.apply_config();
+        Some(index)
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -510,32 +798,134 @@ impl App {
             return;
         }
         let tab = self.tabs.remove(index);
+        let tab_id = tab.id;
+        let group = tab.group;
         if let Some(id) = tab.pty {
             let _ = self.pty.close(id);
+        }
+        let group_remaining: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group == group)
+            .map(|t| t.id)
+            .collect();
+        if let Some(tree) = self.split_trees.remove(&group) {
+            match tree.remove_tab(tab_id) {
+                Some(node @ SplitNode::Split { .. }) if group_remaining.len() > 1 => {
+                    self.split_trees.insert(group, node);
+                }
+                _ => {}
+            }
+        }
+        if group_remaining.is_empty() {
+            self.group_focus.remove(&group);
         }
         if self.tabs.is_empty() {
             self.active = 0;
             self.flush_save();
+            self.save_session();
             return;
+        }
+        if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
+            let remembered = self
+                .group_focus
+                .get(&group)
+                .copied()
+                .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+            self.active = remembered
+                .or_else(|| self.tabs.iter().position(|t| t.group == group))
+                .unwrap_or(index.min(self.tabs.len() - 1));
         }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.group_focus.insert(tab.group, tab.id);
         }
         self.selection_drag = false;
+        self.split_drag = None;
         self.ui.shell_focus = false;
+        if self.search_open {
+            self.recompute_search();
+        }
+        self.save_session();
         self.request_redraw();
     }
 
     fn select_tab(&mut self, index: usize) {
-        if index < self.tabs.len() && self.active != index {
-            self.active = index;
-            self.selection_drag = false;
-            self.mouse_button_down = None;
-            self.ui.shell_focus = false;
-            self.last_input = Instant::now();
-            self.request_redraw();
+        if index < self.tabs.len() {
+            let group = self.tabs[index].group;
+            let id = self.tabs[index].id;
+            self.group_focus.insert(group, id);
+            if self.active != index {
+                self.active = index;
+                self.selection_drag = false;
+                self.mouse_button_down = None;
+                self.ui.shell_focus = false;
+                self.last_input = Instant::now();
+                if self.search_open {
+                    self.recompute_search();
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Group ids in the order their first pane was opened.
+    fn group_ids(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            if !out.contains(&tab.group) {
+                out.push(tab.group);
+            }
+        }
+        out
+    }
+
+    fn active_group(&self) -> Option<usize> {
+        self.tabs.get(self.active).map(|tab| tab.group)
+    }
+
+    fn group_rep_index(&self, groups: &[usize], group_pos: usize) -> Option<usize> {
+        let group = *groups.get(group_pos)?;
+        if self.active_group() == Some(group) {
+            return Some(self.active);
+        }
+        let remembered = self.group_focus.get(&group).copied().and_then(|id| {
+            self.tabs
+                .iter()
+                .position(|t| t.id == id && t.group == group)
+        });
+        remembered.or_else(|| self.tabs.iter().position(|t| t.group == group))
+    }
+
+    fn select_group(&mut self, group_pos: usize) {
+        let groups = self.group_ids();
+        let Some(index) = self.group_rep_index(&groups, group_pos) else {
+            return;
+        };
+        if index != self.active {
+            self.select_tab(index);
+        }
+    }
+
+    fn close_group_at(&mut self, group_pos: usize) {
+        let groups = self.group_ids();
+        let Some(group) = groups.get(group_pos).copied() else {
+            return;
+        };
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, tab)| tab.group == group)
+            .map(|(index, _)| index)
+            .collect();
+        for index in indices {
+            self.close_tab(index);
         }
     }
 
@@ -685,32 +1075,80 @@ impl App {
         changed
     }
 
-    fn sync_terminal_size(
+    fn compute_pane_rects(&mut self, term_area: Rect, scale: f32) -> Vec<(usize, Rect)> {
+        let gap = 2.0 * scale;
+        if let Some(active_tab) = self.tabs.get(self.active) {
+            if let Some(tree) = self.split_trees.get(&active_tab.group) {
+                if tree.contains(active_tab.id) {
+                    let mut rects = Vec::new();
+                    let mut handles = Vec::new();
+                    tree.collect(term_area, gap, &mut rects, &mut handles, Vec::new());
+                    self.last_handles = handles;
+                    return rects;
+                }
+            }
+        }
+        self.last_handles.clear();
+        self.tabs
+            .get(self.active)
+            .map(|tab| vec![(tab.id, term_area)])
+            .unwrap_or_default()
+    }
+
+    fn resize_panes(
         &mut self,
-        cols: usize,
-        rows: usize,
-        screen_px: (u32, u32),
-        pixels_changed: bool,
-    ) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let dims_changed = tab.terminal.cols != cols || tab.terminal.rows != rows;
-        if !dims_changed && !pixels_changed {
-            return;
-        }
-        if dims_changed {
-            tab.terminal.resize(cols, rows);
-        }
-        if let Some(pty_id) = tab.pty {
-            let _ = self.pty.resize(
-                pty_id,
-                cols as u16,
-                rows as u16,
-                screen_px.0.min(u16::MAX as u32) as u16,
-                screen_px.1.min(u16::MAX as u32) as u16,
+        panes: &[(usize, Rect)],
+        layout: &Layout,
+    ) -> Option<(Rect, usize, usize)> {
+        let cell_w = layout.cell_w.max(1.0);
+        let cell_h = layout.cell_h.max(1.0);
+        let pad = layout.pad;
+        let cell_px = (
+            layout.cell_w.round().max(1.0) as u32,
+            layout.cell_h.round().max(1.0) as u32,
+        );
+        let mut active_geom = None;
+        for &(tab_id, rect) in panes {
+            let cols = (((rect.w - 2.0 * pad).max(cell_w)) / cell_w)
+                .floor()
+                .max(1.0) as usize;
+            let rows = (((rect.h - 2.0 * pad).max(cell_h)) / cell_h)
+                .floor()
+                .max(1.0) as usize;
+            let screen_px = (
+                (cols as f32 * cell_w).round() as u32,
+                (rows as f32 * cell_h).round() as u32,
             );
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                continue;
+            };
+            let tab = &mut self.tabs[index];
+            let dims_changed = tab.terminal.cols != cols || tab.terminal.rows != rows;
+            let px_changed = tab.terminal.screen_px != screen_px || tab.terminal.cell_px != cell_px;
+            tab.terminal.cell_px = cell_px;
+            tab.terminal.screen_px = screen_px;
+            if dims_changed {
+                tab.terminal.resize(cols, rows);
+            }
+            let pty_id = if dims_changed || px_changed {
+                tab.pty
+            } else {
+                None
+            };
+            if let Some(pty_id) = pty_id {
+                let _ = self.pty.resize(
+                    pty_id,
+                    cols as u16,
+                    rows as u16,
+                    screen_px.0.min(u16::MAX as u32) as u16,
+                    screen_px.1.min(u16::MAX as u32) as u16,
+                );
+            }
+            if index == self.active {
+                active_geom = Some((rect, cols, rows));
+            }
         }
+        active_geom
     }
 
     fn selection_text(&self, tab: &Tab) -> Option<String> {
@@ -773,7 +1211,20 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let normalized = normalize_paste(&text);
+        let bracketed = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.bracketed_paste);
+        if self.config.confirm_paste && is_unsafe_paste(&text, bracketed) {
+            self.pending_paste = Some(text);
+            self.request_redraw();
+            return;
+        }
+        self.paste_text(&text);
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        let normalized = normalize_paste(text);
         let bracketed = self
             .tabs
             .get(self.active)
@@ -792,6 +1243,789 @@ impl App {
             tab.selection = None;
         }
         self.request_redraw();
+    }
+
+    fn confirm_paste(&mut self) {
+        if let Some(text) = self.pending_paste.take() {
+            self.paste_text(&text);
+        }
+        self.request_redraw();
+    }
+
+    fn cancel_paste(&mut self) {
+        self.pending_paste = None;
+        self.request_redraw();
+    }
+
+    fn action_pressed(&self, action: &str, binding: &str) -> bool {
+        if binding.is_empty() {
+            return false;
+        }
+        let Some(value) = self.config.keybindings.get(action) else {
+            return false;
+        };
+        let configured = normalize_shortcut(value);
+        if configured == binding {
+            return true;
+        }
+        // Ctrl++ is typed as Ctrl+Shift+= on most layouts; treat it as the
+        // same zoom shortcut as Ctrl+=.
+        action == "zoom_in" && canonical_plus(&configured) == canonical_plus(binding)
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        let next = size.round().clamp(10.0, 22.0);
+        if (self.config.font_size - next).abs() > f32::EPSILON {
+            self.config.font_size = next;
+            self.apply_config();
+            self.schedule_save();
+        }
+    }
+
+    fn zoom_font(&mut self, delta: f32) {
+        self.set_font_size(self.config.font_size + delta);
+    }
+
+    fn drop_paths(&mut self, paths: Vec<String>) {
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| !path.is_empty() && !path.contains('\0'))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        for path in paths {
+            text.push_str(&shell_quote_path(std::path::Path::new(&path)));
+            text.push(' ');
+        }
+        self.last_input = Instant::now();
+        self.send_active(text.as_bytes());
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        self.request_redraw();
+    }
+
+    fn clear_scrollback(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.terminal.feed(b"\x1b[3J");
+            tab.terminal.scroll_offset = 0;
+            tab.selection = None;
+        }
+        if self.search_open {
+            self.recompute_search();
+        }
+        self.request_redraw();
+    }
+
+    fn recompute_search(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_current = 0;
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        self.search_matches = search_terminal(
+            &tab.terminal,
+            &self.search_query,
+            self.search_case,
+            self.search_regex,
+        );
+        // Start at the most recent match (closest to the prompt).
+        self.search_current = self.search_matches.len().saturating_sub(1);
+        if !self.search_matches.is_empty() {
+            self.jump_to_search_match();
+        }
+    }
+
+    fn jump_to_search_match(&mut self) {
+        let Some(m) = self
+            .search_matches
+            .get(self.search_current)
+            .copied()
+            .or_else(|| self.search_matches.first().copied())
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let term = &mut tab.terminal;
+            if term.alt_active() {
+                term.scroll_offset = 0;
+            } else {
+                let rows = term.rows.max(1) as u64;
+                let want_top = m.abs_row.saturating_sub(rows / 2);
+                let offset = term.scrolled_lines.saturating_sub(want_top);
+                let offset = (offset as usize).min(term.max_scroll_offset());
+                term.scroll_offset = offset;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let n = self.search_matches.len();
+        self.search_current = if forward {
+            (self.search_current + 1) % n
+        } else {
+            (self.search_current + n - 1) % n
+        };
+        self.jump_to_search_match();
+    }
+
+    fn toggle_search(&mut self) {
+        self.search_open = !self.search_open;
+        self.palette_open = false;
+        self.pending_paste = None;
+        if !self.search_open {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.search_current = 0;
+        }
+        self.request_redraw();
+    }
+
+    fn handle_search_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let mods = self.modifiers;
+        let binding = shortcut_name(event, mods);
+        if self.action_pressed("search", &binding) {
+            self.toggle_search();
+            return;
+        }
+        if self.action_pressed("palette", &binding) {
+            self.search_open = false;
+            self.open_palette();
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.toggle_search();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.step_search(!mods.shift_key());
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.search_query.pop().is_some() {
+                    self.recompute_search();
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if mods.control_key() && pk == Some(KeyCode::KeyF) {
+            self.search_case = !self.search_case;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        if mods.alt_key() && pk == Some(KeyCode::KeyR) {
+            self.search_regex = !self.search_regex;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.search_query.push_str(&filtered);
+            self.recompute_search();
+            self.request_redraw();
+        }
+    }
+
+    const PALETTE_COMMANDS: [PaletteCmd; 22] = [
+        PaletteCmd {
+            id: "new_tab",
+            label: "New tab",
+        },
+        PaletteCmd {
+            id: "close_pane",
+            label: "Close tab or pane",
+        },
+        PaletteCmd {
+            id: "split_right",
+            label: "Split pane right",
+        },
+        PaletteCmd {
+            id: "split_down",
+            label: "Split pane down",
+        },
+        PaletteCmd {
+            id: "search",
+            label: "Search scrollback",
+        },
+        PaletteCmd {
+            id: "palette",
+            label: "Open command palette",
+        },
+        PaletteCmd {
+            id: "settings",
+            label: "Open settings",
+        },
+        PaletteCmd {
+            id: "clear",
+            label: "Clear scrollback",
+        },
+        PaletteCmd {
+            id: "theme_next",
+            label: "Next theme",
+        },
+        PaletteCmd {
+            id: "theme_prev",
+            label: "Previous theme",
+        },
+        PaletteCmd {
+            id: "zoom_in",
+            label: "Increase font size",
+        },
+        PaletteCmd {
+            id: "zoom_out",
+            label: "Decrease font size",
+        },
+        PaletteCmd {
+            id: "zoom_reset",
+            label: "Reset font size",
+        },
+        PaletteCmd {
+            id: "font_next",
+            label: "Next font family",
+        },
+        PaletteCmd {
+            id: "paste",
+            label: "Paste clipboard",
+        },
+        PaletteCmd {
+            id: "copy",
+            label: "Copy selection",
+        },
+        PaletteCmd {
+            id: "focus_left",
+            label: "Focus pane left",
+        },
+        PaletteCmd {
+            id: "focus_right",
+            label: "Focus pane right",
+        },
+        PaletteCmd {
+            id: "focus_up",
+            label: "Focus pane up",
+        },
+        PaletteCmd {
+            id: "focus_down",
+            label: "Focus pane down",
+        },
+        PaletteCmd {
+            id: "prompt_prev",
+            label: "Jump to previous prompt",
+        },
+        PaletteCmd {
+            id: "prompt_next",
+            label: "Jump to next prompt",
+        },
+    ];
+
+    fn refresh_palette(&mut self) {
+        let needle = self.palette_query.to_lowercase();
+        let lang = self.lang;
+        self.palette_filtered = Self::PALETTE_COMMANDS
+            .iter()
+            .copied()
+            .map(|mut cmd| {
+                if let Some(label) = i18n::palette_label(lang, cmd.id) {
+                    cmd.label = label;
+                }
+                cmd
+            })
+            .filter(|cmd| {
+                needle.is_empty()
+                    || cmd.label.to_lowercase().contains(&needle)
+                    || cmd.id.contains(&needle)
+            })
+            .collect();
+        if self.palette_filtered.is_empty() {
+            self.palette_selected = 0;
+        } else {
+            self.palette_selected = self.palette_selected.min(self.palette_filtered.len() - 1);
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.search_open = false;
+        self.pending_paste = None;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.refresh_palette();
+        self.request_redraw();
+    }
+
+    fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.request_redraw();
+    }
+
+    fn handle_palette_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let binding = shortcut_name(event, self.modifiers);
+        if self.action_pressed("palette", &binding) {
+            self.close_palette();
+            return;
+        }
+        if self.action_pressed("search", &binding) {
+            self.close_palette();
+            self.toggle_search();
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_palette();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(cmd) = self.palette_filtered.get(self.palette_selected).copied() {
+                    self.close_palette();
+                    self.execute_palette(cmd.id);
+                }
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.palette_query.pop().is_some() {
+                    self.palette_selected = 0;
+                    self.refresh_palette();
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                let n = self.palette_filtered.len();
+                if n > 0 {
+                    self.palette_selected = (self.palette_selected + n - 1) % n;
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                let n = self.palette_filtered.len();
+                if n > 0 {
+                    self.palette_selected = (self.palette_selected + 1) % n;
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if pk == Some(KeyCode::KeyN) && self.modifiers.control_key() {
+            let n = self.palette_filtered.len();
+            if n > 0 {
+                self.palette_selected = (self.palette_selected + 1) % n;
+                self.request_redraw();
+            }
+            return;
+        }
+        if pk == Some(KeyCode::KeyP) && self.modifiers.control_key() {
+            let n = self.palette_filtered.len();
+            if n > 0 {
+                self.palette_selected = (self.palette_selected + n - 1) % n;
+                self.request_redraw();
+            }
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.palette_query.push_str(&filtered);
+            self.palette_selected = 0;
+            self.refresh_palette();
+            self.request_redraw();
+        }
+    }
+
+    fn execute_palette(&mut self, id: &str) {
+        match id {
+            "new_tab" => self.add_tab(),
+            "close_pane" => {
+                if self.tabs.len() > 1
+                    || self
+                        .active_group()
+                        .is_some_and(|g| self.split_trees.contains_key(&g))
+                {
+                    self.close_tab(self.active);
+                }
+            }
+            "split_right" => self.split_pane(SplitAxis::Columns),
+            "split_down" => self.split_pane(SplitAxis::Rows),
+            "search" => self.toggle_search(),
+            "palette" => self.open_palette(),
+            "settings" => self.toggle_settings(),
+            "clear" => self.clear_scrollback(),
+            "theme_next" => self.cycle_theme(1),
+            "theme_prev" => self.cycle_theme(-1),
+            "zoom_in" => self.zoom_font(1.0),
+            "zoom_out" => self.zoom_font(-1.0),
+            "zoom_reset" => self.set_font_size(self.presets.defaults.font_size),
+            "font_next" => {
+                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                let current = self.config.font_family.as_str();
+                let next = match FONTS.iter().position(|f| *f == current) {
+                    Some(i) => FONTS[(i + 1) % FONTS.len()],
+                    None => "JetBrainsMono Nerd Font",
+                };
+                self.config.font_family = next.to_string();
+                self.apply_config();
+                self.schedule_save();
+            }
+            "paste" => self.paste_into_terminal(),
+            "copy" => self.copy_selection(),
+            "focus_left" => self.focus_pane_dir(-1, 0),
+            "focus_right" => self.focus_pane_dir(1, 0),
+            "focus_up" => self.focus_pane_dir(0, -1),
+            "focus_down" => self.focus_pane_dir(0, 1),
+            "prompt_prev" => self.jump_prompt(-1),
+            "prompt_next" => self.jump_prompt(1),
+            _ => {}
+        }
+        self.request_redraw();
+    }
+
+    fn cycle_theme(&mut self, dir: i32) {
+        let mut themes: Vec<&String> = self.presets.themes.keys().collect();
+        themes.sort();
+        if themes.is_empty() {
+            return;
+        }
+        let current = themes
+            .iter()
+            .position(|t| **t == self.config.theme)
+            .unwrap_or(0) as i32;
+        let next = (current + dir).rem_euclid(themes.len() as i32) as usize;
+        self.config.theme = themes[next].clone();
+        self.apply_config();
+        self.schedule_save();
+    }
+
+    fn split_pane(&mut self, axis: SplitAxis) {
+        let Some(active_tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let active_id = active_tab.id;
+        let group = active_tab.group;
+        let cwd = active_tab.cwd.clone();
+        let cols = self.last_cols.max(4) / 2;
+        let rows = self.last_rows.max(4) / 2;
+        let cwd_opt = if std::path::Path::new(&cwd).is_dir() {
+            Some(cwd)
+        } else {
+            None
+        };
+        // Create a new pane in the same tab group with the same directory.
+        let Some(new_index) =
+            self.add_tab_at(cwd_opt.as_deref(), cols.max(2), rows.max(2), group, false)
+        else {
+            return;
+        };
+        let new_id = self.tabs[new_index].id;
+        let replacement = SplitNode::Split {
+            axis,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf { tab: active_id }),
+            second: Box::new(SplitNode::Leaf { tab: new_id }),
+        };
+        match self.split_trees.get_mut(&group) {
+            Some(tree) if tree.contains(active_id) => {
+                tree.replace_leaf(active_id, replacement);
+            }
+            _ => {
+                self.split_trees.insert(group, replacement);
+            }
+        }
+        self.active = new_index;
+        self.group_focus.insert(group, new_id);
+        self.ui.shell_focus = false;
+        self.save_session();
+        self.request_redraw();
+    }
+
+    fn focus_pane_dir(&mut self, dx: i32, dy: i32) {
+        if self.last_panes.len() < 2 {
+            return;
+        }
+        let Some(&(active_id, active_rect)) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| self.last_panes.iter().find(|(id, _)| *id == tab.id))
+        else {
+            return;
+        };
+        let (acx, acy) = (active_rect.center_x(), active_rect.center_y());
+        let mut best: Option<(usize, f32)> = None;
+        for &(tab_id, rect) in &self.last_panes {
+            if tab_id == active_id {
+                continue;
+            }
+            let (cx, cy) = (rect.center_x(), rect.center_y());
+            let ok = match (dx, dy) {
+                (1, 0) => cx > acx + 4.0 && (cy - acy).abs() < rect.h * 0.75,
+                (-1, 0) => cx < acx - 4.0 && (cy - acy).abs() < rect.h * 0.75,
+                (0, 1) => cy > acy + 4.0 && (cx - acx).abs() < rect.w * 0.75,
+                (0, -1) => cy < acy - 4.0 && (cx - acx).abs() < rect.w * 0.75,
+                _ => false,
+            };
+            if ok {
+                let dist = (cx - acx).abs() + (cy - acy).abs();
+                if best.is_none_or(|(_, d)| dist < d) {
+                    best = Some((tab_id, dist));
+                }
+            }
+        }
+        if let Some((tab_id, _)) = best {
+            if let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) {
+                self.select_tab(index);
+            }
+        }
+    }
+
+    fn jump_prompt(&mut self, dir: i32) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let term = &mut tab.terminal;
+        if term.alt_active() {
+            return;
+        }
+        let top_abs = term
+            .scrolled_lines
+            .saturating_sub(term.scroll_offset as u64);
+        let markers = &term.prompt_markers;
+        let target = if dir < 0 {
+            markers.iter().copied().filter(|&m| m < top_abs).max()
+        } else {
+            markers.iter().copied().filter(|&m| m > top_abs).min()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let offset = term.scrolled_lines.saturating_sub(target) as usize;
+        term.scroll_offset = offset.min(term.max_scroll_offset());
+        self.request_redraw();
+    }
+
+    fn select_command_output_at(&mut self, x: f32, y: f32) -> bool {
+        let Some((view_row, col)) = self.grid_cell(x, y) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        let abs_sel = tab.terminal.absolute_row(view_row) as i64;
+        // Convert selection coordinates (scrollback based) to the
+        // scrolled_lines coordinates used by OSC 133 marks.
+        let delta = tab.terminal.scrolled_lines as i64 - tab.terminal.scrollback_len() as i64;
+        let clicked = abs_sel + delta;
+        let Some((start, end)) = command_output_range(tab.terminal.shell_marks(), clicked) else {
+            return false;
+        };
+        let to_sel = |line: u64| -> usize { (line as i64 - delta).max(0) as usize };
+        let r0 = to_sel(start);
+        let r1 = to_sel(end.saturating_sub(1));
+        let max_col = tab.terminal.cols.saturating_sub(1);
+        tab.selection = Some(Selection {
+            anchor: (r0, 0),
+            head: (r1, max_col),
+        });
+        let _ = col;
+        self.request_redraw();
+        true
+    }
+
+    fn save_session(&self) {
+        let groups = self.group_ids();
+        let active_group = self
+            .active_group()
+            .and_then(|g| groups.iter().position(|x| *x == g))
+            .unwrap_or(0);
+        let mut out_groups = Vec::new();
+        for &group in &groups {
+            let pane_indices: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.group == group)
+                .map(|(index, _)| index)
+                .collect();
+            if pane_indices.is_empty() {
+                continue;
+            }
+            let tab_ids: Vec<usize> = pane_indices.iter().map(|&i| self.tabs[i].id).collect();
+            let panes: Vec<serde_json::Value> = pane_indices
+                .iter()
+                .map(|&i| serde_json::json!({ "cwd": self.tabs[i].cwd, "title": self.tabs[i].title }))
+                .collect();
+            let active_id = self.group_focus.get(&group).copied().unwrap_or(tab_ids[0]);
+            let active_pane = tab_ids.iter().position(|id| *id == active_id).unwrap_or(0);
+            let split = self
+                .split_trees
+                .get(&group)
+                .map(|tree| tree.to_json(&tab_ids));
+            out_groups.push(serde_json::json!({
+                "active": active_pane,
+                "panes": panes,
+                "split": split,
+            }));
+        }
+        let data = serde_json::json!({
+            "version": 2,
+            "activeGroup": active_group,
+            "groups": out_groups,
+        });
+        if let Err(err) = app_config::save_session(&data.to_string()) {
+            eprintln!("darky: could not save session: {err}");
+        }
+    }
+
+    /// Restore saved tab groups and their split panes before the first tab
+    /// is created.
+    fn restore_session(&mut self) -> bool {
+        if !self.config.restore_session {
+            return false;
+        }
+        let Some(raw) = app_config::load_session() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(saved_groups) = value.get("groups").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        // Validate everything up front so a corrupt snapshot never leaves a
+        // half-restored session behind.
+        let mut specs: Vec<PendingGroup<'_>> = Vec::new();
+        let mut total_panes = 0usize;
+        for saved in saved_groups {
+            let Some(panes) = saved.get("panes").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if panes.is_empty() {
+                continue;
+            }
+            let cwds: Vec<Option<String>> = panes
+                .iter()
+                .map(|pane| {
+                    pane.get("cwd")
+                        .and_then(|v| v.as_str())
+                        .filter(|p| std::path::Path::new(p).is_dir())
+                        .map(str::to_string)
+                })
+                .collect();
+            total_panes += cwds.len();
+            if total_panes > 32 {
+                return false;
+            }
+            let active = saved.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let split = saved.get("split").filter(|v| !v.is_null());
+            specs.push(PendingGroup {
+                cwds,
+                active,
+                split,
+            });
+        }
+        if total_panes == 0 {
+            return false;
+        }
+        let wanted_active_group = value
+            .get("activeGroup")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let mut selected: Option<usize> = None;
+        for (group_pos, group_spec) in specs.into_iter().enumerate() {
+            let PendingGroup {
+                cwds,
+                active: saved_active,
+                split,
+            } = group_spec;
+            let group = self.next_group_id;
+            self.next_group_id += 1;
+            let mut tab_ids = Vec::new();
+            for cwd in &cwds {
+                self.add_tab_at(
+                    cwd.as_deref(),
+                    self.last_cols.max(2),
+                    self.last_rows.max(2),
+                    group,
+                    false,
+                );
+                if let Some(tab) = self.tabs.last() {
+                    tab_ids.push(tab.id);
+                }
+            }
+            if tab_ids.is_empty() {
+                continue;
+            }
+            if tab_ids.len() > 1 {
+                let parsed = split
+                    .and_then(|value| SplitNode::from_json(value, &tab_ids))
+                    .filter(|tree| {
+                        let mut leaves = Vec::new();
+                        tree.leaf_tabs(&mut leaves);
+                        leaves.sort_unstable();
+                        let mut expected = tab_ids.clone();
+                        expected.sort_unstable();
+                        leaves == expected && matches!(tree, SplitNode::Split { .. })
+                    });
+                let tree = parsed.unwrap_or_else(|| {
+                    let mut tree = SplitNode::Leaf { tab: tab_ids[0] };
+                    for &id in &tab_ids[1..] {
+                        tree = SplitNode::Split {
+                            axis: SplitAxis::Columns,
+                            ratio: 0.5,
+                            first: Box::new(tree),
+                            second: Box::new(SplitNode::Leaf { tab: id }),
+                        };
+                    }
+                    tree
+                });
+                self.split_trees.insert(group, tree);
+            }
+            let local_active = saved_active.min(tab_ids.len() - 1);
+            self.group_focus.insert(group, tab_ids[local_active]);
+            if group_pos == wanted_active_group {
+                if let Some(index) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == tab_ids[local_active])
+                {
+                    selected = Some(index);
+                }
+            }
+        }
+        if self.tabs.is_empty() {
+            return false;
+        }
+        self.active = selected.unwrap_or(0).min(self.tabs.len().saturating_sub(1));
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.group_focus.insert(tab.group, tab.id);
+        }
+        true
     }
 
     fn toggle_settings(&mut self) {
@@ -844,17 +2078,28 @@ impl App {
             self.ui.shell_buf = self.config.shell.clone();
         }
         match hit.action {
+            HitAction::PaletteItem(index) => {
+                if self.palette_open {
+                    if let Some(cmd) = self.palette_filtered.get(index).copied() {
+                        self.close_palette();
+                        self.execute_palette(cmd.id);
+                    }
+                }
+            }
+            HitAction::PasteConfirm => self.confirm_paste(),
+            HitAction::PasteCancel => self.cancel_paste(),
+            HitAction::SearchBar => {}
             HitAction::NewTab => {
                 self.add_tab();
                 self.request_redraw();
             }
             HitAction::CloseTab(index) => {
-                self.close_tab(index);
+                self.close_group_at(index);
                 if self.tabs.is_empty() {
                     event_loop.exit();
                 }
             }
-            HitAction::SelectTab(index) => self.select_tab(index),
+            HitAction::SelectTab(index) => self.select_group(index),
             HitAction::SettingsToggle => self.toggle_settings(),
             HitAction::SettingsClose => {
                 self.ui.settings_open = false;
@@ -878,6 +2123,7 @@ impl App {
             }
             HitAction::WinClose => {
                 self.flush_save();
+                self.save_session();
                 event_loop.exit();
             }
             HitAction::Theme(id) => {
@@ -961,24 +2207,28 @@ impl App {
         let ctrl = mods.control_key();
         let shift = mods.shift_key();
         let alt = mods.alt_key();
-        let meta = mods.meta_key();
         let pk = match event.physical_key {
             PhysicalKey::Code(code) => Some(code),
             PhysicalKey::Unidentified(_) => None,
         };
 
-        if ctrl && !alt && !meta && pk == Some(KeyCode::Tab) && !self.tabs.is_empty() {
-            let n = self.tabs.len();
+        if ctrl && !alt && !mods.meta_key() && pk == Some(KeyCode::Tab) && !self.tabs.is_empty() {
+            let groups = self.group_ids();
+            let n = groups.len();
+            let current = self
+                .active_group()
+                .and_then(|g| groups.iter().position(|x| *x == g))
+                .unwrap_or(0);
             let next = if shift {
-                (self.active + n - 1) % n
+                (current + n - 1) % n
             } else {
-                (self.active + 1) % n
+                (current + 1) % n
             };
-            self.select_tab(next);
+            self.select_group(next);
             return true;
         }
 
-        if shift && !ctrl && !alt && !meta {
+        if shift && !ctrl && !alt && !mods.meta_key() {
             let dir: isize = match pk {
                 Some(KeyCode::PageUp) => 1,
                 Some(KeyCode::PageDown) => -1,
@@ -998,45 +2248,88 @@ impl App {
             }
         }
 
-        if ctrl && shift {
-            match pk {
-                Some(KeyCode::KeyT) => {
-                    self.add_tab();
-                    self.request_redraw();
-                    return true;
-                }
-                Some(KeyCode::KeyW) => {
-                    self.close_tab(self.active);
-                    if self.tabs.is_empty() {
-                        event_loop.exit();
-                    }
-                    return true;
-                }
-                Some(KeyCode::KeyC) => {
-                    self.copy_selection();
-                    return true;
-                }
-                Some(KeyCode::KeyV) => {
-                    self.paste_into_terminal();
-                    return true;
-                }
-                Some(KeyCode::Equal) | Some(KeyCode::NumpadAdd) => {
-                    self.config.font_size = (self.config.font_size + 1.0).clamp(10.0, 22.0).round();
-                    self.apply_config();
-                    self.schedule_save();
-                    return true;
-                }
-                Some(KeyCode::Minus) | Some(KeyCode::NumpadSubtract) => {
-                    self.config.font_size = (self.config.font_size - 1.0).clamp(10.0, 22.0).round();
-                    self.apply_config();
-                    self.schedule_save();
-                    return true;
-                }
-                _ => {}
-            }
+        let binding = shortcut_name(event, mods);
+        if binding.is_empty() {
+            return false;
         }
-        if (ctrl || meta) && !shift && !alt && pk == Some(KeyCode::Comma) {
+
+        if self.action_pressed("new_tab", &binding) {
+            self.add_tab();
+            return true;
+        }
+        if self.action_pressed("close_tab", &binding) {
+            self.close_tab(self.active);
+            if self.tabs.is_empty() {
+                event_loop.exit();
+            }
+            return true;
+        }
+        if self.action_pressed("copy", &binding) {
+            self.copy_selection();
+            return true;
+        }
+        if self.action_pressed("paste", &binding) {
+            self.paste_into_terminal();
+            return true;
+        }
+        if self.action_pressed("search", &binding) {
+            self.toggle_search();
+            return true;
+        }
+        if self.action_pressed("palette", &binding) {
+            self.open_palette();
+            return true;
+        }
+        if self.action_pressed("split_right", &binding) {
+            self.split_pane(SplitAxis::Columns);
+            return true;
+        }
+        if self.action_pressed("split_down", &binding) {
+            self.split_pane(SplitAxis::Rows);
+            return true;
+        }
+        if self.action_pressed("settings", &binding) {
             self.toggle_settings();
+            return true;
+        }
+        if self.action_pressed("clear_scrollback", &binding) {
+            self.clear_scrollback();
+            return true;
+        }
+        if self.action_pressed("zoom_in", &binding) {
+            self.zoom_font(1.0);
+            return true;
+        }
+        if self.action_pressed("zoom_out", &binding) {
+            self.zoom_font(-1.0);
+            return true;
+        }
+        if self.action_pressed("zoom_reset", &binding) {
+            self.set_font_size(self.presets.defaults.font_size);
+            return true;
+        }
+        if self.action_pressed("focus_left", &binding) {
+            self.focus_pane_dir(-1, 0);
+            return true;
+        }
+        if self.action_pressed("focus_right", &binding) {
+            self.focus_pane_dir(1, 0);
+            return true;
+        }
+        if self.action_pressed("focus_up", &binding) {
+            self.focus_pane_dir(0, -1);
+            return true;
+        }
+        if self.action_pressed("focus_down", &binding) {
+            self.focus_pane_dir(0, 1);
+            return true;
+        }
+        if self.action_pressed("prompt_prev", &binding) {
+            self.jump_prompt(-1);
+            return true;
+        }
+        if self.action_pressed("prompt_next", &binding) {
+            self.jump_prompt(1);
             return true;
         }
         false
@@ -1115,6 +2408,28 @@ impl App {
             self.dismiss_splash(Instant::now());
             return;
         }
+        if self.pending_paste.is_some() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.confirm_paste(),
+                    Key::Named(NamedKey::Escape) => self.cancel_paste(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.palette_open {
+            if event.state == ElementState::Pressed {
+                self.handle_palette_key(&event);
+            }
+            return;
+        }
+        if self.search_open {
+            if event.state == ElementState::Pressed {
+                self.handle_search_key(&event);
+            }
+            return;
+        }
         if self.ui.shell_focus {
             if event.state == ElementState::Pressed {
                 self.handle_shell_key(&event);
@@ -1165,6 +2480,28 @@ impl App {
         self.ui.preedit.clear();
         if self.splash.is_some() {
             self.dismiss_splash(Instant::now());
+            return;
+        }
+        if self.pending_paste.is_some() {
+            return;
+        }
+        if self.palette_open {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.palette_query.push_str(&filtered);
+                self.palette_selected = 0;
+                self.refresh_palette();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.search_open {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.search_query.push_str(&filtered);
+                self.recompute_search();
+                self.request_redraw();
+            }
             return;
         }
         if self.ui.shell_focus {
@@ -1285,6 +2622,28 @@ impl App {
 
         match state {
             ElementState::Pressed => {
+                if self.pending_paste.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::PasteConfirm => self.confirm_paste(),
+                            HitAction::PasteCancel => self.cancel_paste(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if self.palette_open {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        if matches!(hit.action, HitAction::PaletteItem(_)) {
+                            self.handle_hit(hit, x, y, event_loop);
+                        } else {
+                            self.close_palette();
+                        }
+                    } else {
+                        self.close_palette();
+                    }
+                    return;
+                }
                 if button == Some(MouseButton::Left) {
                     if let Some(dir) = self.resize_direction(x, y) {
                         if let Some(window) = &self.window {
@@ -1298,7 +2657,7 @@ impl App {
                         (Some(MouseButton::Left), _) => self.handle_hit(hit, x, y, event_loop),
                         (Some(MouseButton::Middle), HitAction::SelectTab(i)) => {
                             let i = *i;
-                            self.close_tab(i);
+                            self.close_group_at(i);
                             if self.tabs.is_empty() {
                                 event_loop.exit();
                             }
@@ -1328,11 +2687,33 @@ impl App {
                     }
                     return;
                 }
+                if button == Some(MouseButton::Left) {
+                    if let Some(handle) = self.split_handle_at(x, y) {
+                        self.split_drag = Some(SplitDrag {
+                            path: handle.path,
+                            axis: if handle.columns {
+                                SplitAxis::Columns
+                            } else {
+                                SplitAxis::Rows
+                            },
+                            area: handle.area,
+                        });
+                        self.apply_split_drag(x, y);
+                        return;
+                    }
+                }
+                if self.focus_pane_at(x, y) {
+                    return;
+                }
                 if self.pointer_in_terminal(x, y) {
                     self.last_input = now;
                     self.ui.shell_focus = false;
                     if button == Some(MouseButton::Left) && self.modifiers.control_key() {
-                        if let Some(url) = self.hyperlink_at(x, y) {
+                        if self.modifiers.shift_key() {
+                            if self.select_command_output_at(x, y) {
+                                return;
+                            }
+                        } else if let Some(url) = self.link_at(x, y) {
                             open_url(&url);
                             return;
                         }
@@ -1417,6 +2798,11 @@ impl App {
                 }
             }
             ElementState::Released => {
+                if self.split_drag.take().is_some() {
+                    self.save_session();
+                    self.request_redraw();
+                    return;
+                }
                 if self.ui.drag_slider.take().is_some() {
                     self.request_redraw();
                 }
@@ -1444,9 +2830,12 @@ impl App {
         }
     }
 
-    fn hyperlink_at(&self, x: f32, y: f32) -> Option<String> {
+    fn link_at(&self, x: f32, y: f32) -> Option<String> {
         let (row, col) = self.grid_cell(x, y)?;
         let tab = self.tabs.get(self.active)?;
+        if let Some(url) = url_at_view_cell(&tab.terminal, row, col) {
+            return Some(url);
+        }
         let cell = tab
             .terminal
             .view_line(row, tab.terminal.scroll_offset)?
@@ -1456,11 +2845,75 @@ impl App {
         tab.terminal.hyperlinks.get(&id).cloned()
     }
 
+    fn split_handle_at(&self, x: f32, y: f32) -> Option<SplitHandleUi> {
+        let tol = 4.0 * self.ui_scale();
+        self.last_handles.iter().find_map(|handle| {
+            let r = handle.rect;
+            let inside = if handle.columns {
+                x >= r.x - tol && x <= r.right() + tol && y >= r.y && y <= r.bottom()
+            } else {
+                y >= r.y - tol && y <= r.bottom() + tol && x >= r.x && x <= r.right()
+            };
+            inside.then(|| handle.clone())
+        })
+    }
+
+    fn apply_split_drag(&mut self, x: f32, y: f32) {
+        let Some(drag) = self.split_drag.clone() else {
+            return;
+        };
+        let gap = 2.0 * self.ui_scale();
+        let ratio = match drag.axis {
+            SplitAxis::Columns => (x - drag.area.x - gap * 0.5) / (drag.area.w - gap).max(1.0),
+            SplitAxis::Rows => (y - drag.area.y - gap * 0.5) / (drag.area.h - gap).max(1.0),
+        };
+        if let Some(group) = self.active_group() {
+            if let Some(tree) = self.split_trees.get_mut(&group) {
+                tree.set_ratio(&drag.path, ratio);
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn focus_pane_at(&mut self, x: f32, y: f32) -> bool {
+        if self.last_panes.len() < 2 {
+            return false;
+        }
+        let Some((tab_id, _)) = self
+            .last_panes
+            .iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .copied()
+        else {
+            return false;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if index == self.active {
+            return false;
+        }
+        self.select_tab(index);
+        true
+    }
+
     fn handle_pointer_moved(&mut self, x: f32, y: f32) {
+        if self.split_drag.is_some() {
+            self.apply_split_drag(x, y);
+        }
         if let Some(window) = &self.window {
-            let over_link = self.modifiers.control_key() && self.hyperlink_at(x, y).is_some();
+            let over_link = self.modifiers.control_key() && self.link_at(x, y).is_some();
+            let over_handle = self.split_handle_at(x, y).map(|handle| {
+                if handle.columns {
+                    CursorIcon::ColResize
+                } else {
+                    CursorIcon::RowResize
+                }
+            });
             let icon = if over_link {
                 CursorIcon::Pointer
+            } else if let Some(icon) = over_handle {
+                icon
             } else {
                 self.resize_direction(x, y)
                     .map(CursorIcon::from)
@@ -1471,6 +2924,10 @@ impl App {
         let old_hover = self.ui.hover;
         self.ui.hover = Some((x, y));
         let mut redraw = old_hover != Some((x, y));
+
+        if self.split_drag.is_some() {
+            return;
+        }
 
         if let Some(kind) = self.ui.drag_slider {
             let rect = self.ui.hits.iter().rev().find_map(|hit| match &hit.action {
@@ -1528,6 +2985,15 @@ impl App {
         if self.splash.is_some() {
             return;
         }
+        if self.modifiers.control_key() {
+            let lines = wheel_lines(delta);
+            if lines > 0.0 {
+                self.zoom_font(1.0);
+            } else if lines < 0.0 {
+                self.zoom_font(-1.0);
+            }
+            return;
+        }
         if self.ui.settings_open {
             if let Some(panel) = self.ui.panel_rect {
                 if panel.contains(x, y) {
@@ -1544,8 +3010,12 @@ impl App {
                 }
             }
         }
-        if !self.pointer_in_terminal(x, y) {
+        let in_any_pane = self.last_panes.iter().any(|(_, rect)| rect.contains(x, y));
+        if !in_any_pane && !self.pointer_in_terminal(x, y) {
             return;
+        }
+        if self.focus_pane_at(x, y) {
+            // Focus follows the wheel; the next frame refreshes the active grid.
         }
         let lines = wheel_lines(delta);
         if lines == 0.0 {
@@ -1654,39 +3124,36 @@ impl App {
         } else {
             1.0
         };
-        if let Some(tab) = self.tabs.get(self.active) {
-            let (cx, cy) = tab.terminal.cursor_position();
-            let pad = layout.pad;
-            let x = pad + cx as f32 * layout.cell_w;
-            let y = layout.term.y + pad + cy as f32 * layout.cell_h;
-            #[allow(deprecated)]
-            window.set_ime_cursor_area(
-                Position::Physical(PhysicalPosition::new(x.round() as i32, y.round() as i32)),
-                Size::Physical(PhysicalSize::new(
-                    layout.cell_w.round().max(1.0) as u32,
-                    layout.cell_h.round().max(1.0) as u32,
-                )),
-            );
+        let term_area = layout.term;
+        let pane_rects = self.compute_pane_rects(term_area, scale);
+        self.last_panes = pane_rects.clone();
+        self.last_term_area = term_area;
+        self.last_pad = layout.pad;
+        let active_geom = self.resize_panes(&pane_rects, &layout);
+        if let Some((rect, cols, rows)) = active_geom {
+            self.last_cols = cols;
+            self.last_rows = rows;
+            if let Some(tab) = self.tabs.get(self.active) {
+                let (cx, cy) = tab.terminal.cursor_position();
+                let pad = layout.pad;
+                let x = rect.x + pad + cx as f32 * layout.cell_w;
+                let y = rect.y + pad + cy as f32 * layout.cell_h;
+                #[allow(deprecated)]
+                window.set_ime_cursor_area(
+                    Position::Physical(PhysicalPosition::new(x.round() as i32, y.round() as i32)),
+                    Size::Physical(PhysicalSize::new(
+                        layout.cell_w.round().max(1.0) as u32,
+                        layout.cell_h.round().max(1.0) as u32,
+                    )),
+                );
+            }
         }
         let corner_radius = layout.corner_radius;
         let new_cell_px = (
             layout.cell_w.round().max(1.0) as u32,
             layout.cell_h.round().max(1.0) as u32,
         );
-        let screen_px = (
-            (layout.cols as f32 * layout.cell_w).round() as u32,
-            (layout.rows as f32 * layout.cell_h).round() as u32,
-        );
-        let old_screen_px = self.tabs.get(self.active).map(|t| t.terminal.screen_px);
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.terminal.cell_px = new_cell_px;
-            tab.terminal.screen_px = screen_px;
-        }
-        let pixels_changed = old_screen_px.is_some_and(|old| old != screen_px);
-        self.last_cols = layout.cols;
-        self.last_rows = layout.rows;
         self.last_cell_px = new_cell_px;
-        self.sync_terminal_size(layout.cols, layout.rows, screen_px, pixels_changed);
 
         let blink_on = self.blink_on(now);
         self.last_drawn_blink_phase = blink_on;
@@ -1704,12 +3171,22 @@ impl App {
         });
 
         self.scene.clear();
-        let tabs_info: Vec<TabInfo> = self
-            .tabs
+        let groups = self.group_ids();
+        let rep_indices: Vec<usize> = (0..groups.len())
+            .filter_map(|group_pos| self.group_rep_index(&groups, group_pos))
+            .collect();
+        let active_entry = self
+            .active_group()
+            .and_then(|group| groups.iter().position(|g| *g == group))
+            .unwrap_or(0);
+        let tabs_info: Vec<TabInfo> = rep_indices
             .iter()
-            .map(|tab| TabInfo {
-                title: tab.title.as_str(),
-                cwd: tab.cwd.as_str(),
+            .filter_map(|&index| {
+                let tab = self.tabs.get(index)?;
+                Some(TabInfo {
+                    title: tab.title.as_str(),
+                    cwd: tab.cwd.as_str(),
+                })
             })
             .collect();
         let theme_ref = self
@@ -1720,27 +3197,56 @@ impl App {
         let Some(theme_ref) = theme_ref else {
             return;
         };
-        let active_term = self.tabs.get(self.active).map(|tab| &tab.terminal);
-        let selection = self.tabs.get(self.active).and_then(|tab| {
-            let sel = tab.selection?.normalized();
-            let rows = tab.terminal.rows;
-            let to_view = |abs: usize| -> usize {
-                tab.terminal
-                    .viewport_row(abs)
-                    .unwrap_or_else(|| {
-                        abs.saturating_sub(
-                            tab.terminal
-                                .scrollback_len()
-                                .saturating_sub(tab.terminal.scroll_offset),
-                        )
-                    })
-                    .min(rows.saturating_sub(1))
-            };
-            Some(Selection {
-                anchor: (to_view(sel.0 .0), sel.0 .1),
-                head: (to_view(sel.1 .0), sel.1 .1),
+        let search_overlay = if self.search_open {
+            Some(SearchOverlay {
+                query: self.search_query.clone(),
+                case_sensitive: self.search_case,
+                regex: self.search_regex,
+                count: self.search_matches.len(),
+                current: self.search_current,
             })
-        });
+        } else {
+            None
+        };
+        let palette_overlay = if self.palette_open {
+            Some(PaletteOverlay {
+                query: self.palette_query.clone(),
+                items: self
+                    .palette_filtered
+                    .iter()
+                    .map(|cmd| cmd.label.to_string())
+                    .collect(),
+                selected: self.palette_selected,
+            })
+        } else {
+            None
+        };
+        let overlays = FrameOverlays {
+            search: search_overlay,
+            palette: palette_overlay,
+            paste_confirm: self.pending_paste.is_some(),
+            search_matches: &self.search_matches,
+            search_current: if self.search_matches.is_empty() {
+                None
+            } else {
+                Some(self.search_current)
+            },
+            split_handles: &self.last_handles,
+        };
+        let panes: Vec<PaneView> = self
+            .last_panes
+            .iter()
+            .filter_map(|&(tab_id, rect)| {
+                let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+                let tab = &self.tabs[index];
+                Some(PaneView {
+                    term: &tab.terminal,
+                    rect,
+                    selection: view_selection(&tab.terminal, tab.selection),
+                    focused: index == self.active,
+                })
+            })
+            .collect();
         {
             let builder = FrameBuilder::new(
                 self.renderer.as_mut().unwrap(),
@@ -1753,19 +3259,21 @@ impl App {
                 theme_ref,
                 &mut self.ui,
                 &tabs_info,
-                self.active,
-                active_term,
-                selection,
+                active_entry,
+                &panes,
                 blink_on,
                 splash_info,
+                overlays,
             );
             builder.build();
         }
 
         let mut images: Vec<(u32, &Image)> = self.logos.iter().map(|img| (img.id, img)).collect();
-        if let Some(tab) = self.tabs.get(self.active) {
-            for (id, img) in &tab.terminal.graphics.images {
-                images.push((*id, img));
+        for &(tab_id, _) in &self.last_panes {
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+                for (id, img) in &tab.terminal.graphics.images {
+                    images.push((*id, img));
+                }
             }
         }
         let bg = theme_rgb(&theme_ref.background);
@@ -1824,6 +3332,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.flush_save();
+        self.save_session();
     }
 }
 
@@ -1921,7 +3430,7 @@ impl ApplicationHandler for App {
         }
 
         self.apply_config();
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() && !self.restore_session() {
             self.add_tab();
         }
         self.next_cwd_poll = Instant::now() + Duration::from_millis(450);
@@ -1947,6 +3456,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.flush_save();
+                self.save_session();
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.draw(),
@@ -1974,6 +3484,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+                if let Some((x, y)) = self.ui.hover {
+                    self.handle_pointer_moved(x, y);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(event, event_loop),
             WindowEvent::Ime(Ime::Commit(text)) => {
@@ -2009,6 +3522,53 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = self.ui.hover.unwrap_or((0.0, 0.0));
                 self.handle_wheel(delta, x, y);
+            }
+            WindowEvent::DragEntered { id, .. } => {
+                let Ok(transfer) = event_loop.data_transfer(id) else {
+                    return;
+                };
+                let wanted = if transfer.has_type(&TypeHint::UriList) {
+                    Some(TypeHint::UriList)
+                } else if transfer.has_type(&TypeHint::Plaintext) {
+                    Some(TypeHint::Plaintext)
+                } else {
+                    None
+                };
+                if let Some(type_) = wanted {
+                    let _ = event_loop.set_valid_dnd_actions(id, &[DndAction::Copy]);
+                    self.dnd_fetch = event_loop.fetch_data_transfer(id, &type_).ok();
+                } else {
+                    let _ = event_loop.set_valid_dnd_actions(id, &[]);
+                }
+            }
+            WindowEvent::DragLeft { .. } => {
+                self.dnd_fetch = None;
+            }
+            WindowEvent::DataTransferReceived { serial, value, .. } => {
+                if self.dnd_fetch != Some(serial) {
+                    return;
+                }
+                self.dnd_fetch = None;
+                let paths = match value.type_().hint() {
+                    Some(TypeHint::UriList) => match value.try_as_uris() {
+                        Ok(uris) => uris
+                            .iter()
+                            .filter_map(|uri| file_uri_to_path(uri))
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    },
+                    Some(TypeHint::Plaintext) => match value.try_as_string() {
+                        Ok(text) => text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| looks_like_drop_path(line))
+                            .map(str::to_string)
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                self.drop_paths(paths);
             }
             _ => {}
         }
@@ -2461,6 +4021,433 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     }
 }
 
+fn view_selection(term: &Terminal, selection: Option<Selection>) -> Option<Selection> {
+    let sel = selection?.normalized();
+    let rows = term.rows;
+    let to_view = |abs: usize| -> usize {
+        term.viewport_row(abs)
+            .unwrap_or_else(|| {
+                abs.saturating_sub(term.scrollback_len().saturating_sub(term.scroll_offset))
+            })
+            .min(rows.saturating_sub(1))
+    };
+    Some(Selection {
+        anchor: (to_view(sel.0 .0), sel.0 .1),
+        head: (to_view(sel.1 .0), sel.1 .1),
+    })
+}
+
+fn canonical_plus(binding: &str) -> String {
+    if binding.ends_with("+=") && binding.contains("shift+") {
+        binding.replace("shift+", "")
+    } else {
+        binding.to_string()
+    }
+}
+
+/// Given OSC 133 marks and a clicked absolute line, return the half-open
+/// line range of the output belonging to the command under the cursor.
+fn command_output_range(marks: &[(char, u64)], clicked: i64) -> Option<(u64, u64)> {
+    let mut start: Option<u64> = None;
+    let mut end: Option<u64> = None;
+    for &(kind, line) in marks {
+        if kind == 'C' && line as i64 <= clicked {
+            start = Some(line);
+        }
+        if kind == 'D' && line as i64 > clicked && end.is_none() {
+            end = Some(line);
+        }
+    }
+    let (start, end) = (start?, end?);
+    (end > start).then_some((start, end))
+}
+
+fn search_terminal(
+    term: &Terminal,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Vec<SearchMatch> {
+    let mut matches = Vec::new();
+    if query.is_empty() {
+        return matches;
+    }
+    let pattern = if use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let Ok(re) = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(256 * 1024)
+        .build()
+    else {
+        return matches;
+    };
+    for (abs_row, line) in term.searchable_lines() {
+        let mut text = String::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for (col, cell) in line.cells.iter().enumerate() {
+            if cell.is_spacer() {
+                continue;
+            }
+            let before = text.len();
+            text.push(cell.ch);
+            if let Some(extra) = &cell.extra {
+                text.push_str(extra);
+            }
+            let added = text[before..].chars().count();
+            for _ in 0..added {
+                owners.push(col);
+            }
+        }
+        for m in re.find_iter(&text) {
+            if m.end() <= m.start() || m.start() >= text.len() {
+                continue;
+            }
+            let start_char = text[..m.start()].chars().count();
+            let end_char = text[..m.end()].chars().count();
+            let Some(&start) = owners.get(start_char) else {
+                continue;
+            };
+            let end = owners
+                .get(end_char.saturating_sub(1))
+                .map(|col| col + 1)
+                .unwrap_or(start + 1);
+            matches.push(SearchMatch {
+                abs_row,
+                start,
+                end: end.max(start + 1),
+            });
+            if matches.len() >= 500 {
+                return matches;
+            }
+        }
+    }
+    matches
+}
+
+/// Find a plain URL touching the given viewport cell, including URLs that
+/// were soft-wrapped over several rows.
+fn url_at_view_cell(term: &Terminal, view_row: usize, view_col: usize) -> Option<String> {
+    if view_row >= term.rows || view_col >= term.cols {
+        return None;
+    }
+    let scroll = term.scroll_offset;
+    let mut first = view_row;
+    while first > 0 {
+        let prev = term.view_line(first - 1, scroll)?;
+        if !prev.wrapped {
+            break;
+        }
+        first -= 1;
+    }
+    let mut text = String::new();
+    let mut cells: Vec<(usize, usize)> = Vec::new();
+    let mut row = first;
+    loop {
+        let line = term.view_line(row, scroll)?;
+        for (col, cell) in line.cells.iter().enumerate() {
+            if cell.is_spacer() {
+                continue;
+            }
+            let before = text.len();
+            text.push(cell.ch);
+            if let Some(extra) = &cell.extra {
+                text.push_str(extra);
+            }
+            let added = text[before..].chars().count();
+            for _ in 0..added {
+                cells.push((row, col));
+            }
+        }
+        if !line.wrapped || row + 1 >= term.rows {
+            break;
+        }
+        row += 1;
+    }
+    for (start, end, url) in find_urls(&text) {
+        let start_char = text[..start].chars().count();
+        let end_char = text[..end].chars().count();
+        let hit = cells
+            .get(start_char..end_char)
+            .is_some_and(|slice| slice.contains(&(view_row, view_col)));
+        if hit {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn normalize_shortcut(raw: &str) -> String {
+    let replaced = raw.trim().replace("++", "+plus");
+    let mut modifiers: Vec<&str> = Vec::new();
+    let mut key = String::new();
+    for part in replaced.split('+') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.push("ctrl"),
+            "alt" | "option" => modifiers.push("alt"),
+            "shift" => modifiers.push("shift"),
+            "super" | "meta" | "win" | "cmd" => modifiers.push("super"),
+            _ => {
+                key = match token.to_ascii_lowercase().as_str() {
+                    "plus" => "=".to_string(),
+                    "minus" => "-".to_string(),
+                    "esc" => "escape".to_string(),
+                    "return" => "enter".to_string(),
+                    "del" => "delete".to_string(),
+                    "spacebar" => "space".to_string(),
+                    other => other.to_string(),
+                };
+            }
+        }
+    }
+    modifiers.sort_by_key(|m| match *m {
+        "ctrl" => 0,
+        "alt" => 1,
+        "shift" => 2,
+        _ => 3,
+    });
+    modifiers.dedup();
+    if key.is_empty() {
+        return String::new();
+    }
+    if modifiers.is_empty() {
+        key
+    } else {
+        format!("{}+{}", modifiers.join("+"), key)
+    }
+}
+
+fn event_key_label(event: &KeyEvent) -> String {
+    match event.physical_key {
+        PhysicalKey::Code(code) => {
+            let label = match code {
+                KeyCode::KeyA => "a",
+                KeyCode::KeyB => "b",
+                KeyCode::KeyC => "c",
+                KeyCode::KeyD => "d",
+                KeyCode::KeyE => "e",
+                KeyCode::KeyF => "f",
+                KeyCode::KeyG => "g",
+                KeyCode::KeyH => "h",
+                KeyCode::KeyI => "i",
+                KeyCode::KeyJ => "j",
+                KeyCode::KeyK => "k",
+                KeyCode::KeyL => "l",
+                KeyCode::KeyM => "m",
+                KeyCode::KeyN => "n",
+                KeyCode::KeyO => "o",
+                KeyCode::KeyP => "p",
+                KeyCode::KeyQ => "q",
+                KeyCode::KeyR => "r",
+                KeyCode::KeyS => "s",
+                KeyCode::KeyT => "t",
+                KeyCode::KeyU => "u",
+                KeyCode::KeyV => "v",
+                KeyCode::KeyW => "w",
+                KeyCode::KeyX => "x",
+                KeyCode::KeyY => "y",
+                KeyCode::KeyZ => "z",
+                KeyCode::Digit0 => "0",
+                KeyCode::Digit1 => "1",
+                KeyCode::Digit2 => "2",
+                KeyCode::Digit3 => "3",
+                KeyCode::Digit4 => "4",
+                KeyCode::Digit5 => "5",
+                KeyCode::Digit6 => "6",
+                KeyCode::Digit7 => "7",
+                KeyCode::Digit8 => "8",
+                KeyCode::Digit9 => "9",
+                KeyCode::Comma => ",",
+                KeyCode::Period => ".",
+                KeyCode::Minus => "-",
+                KeyCode::Equal => "=",
+                KeyCode::Slash => "/",
+                KeyCode::Backslash => "\\",
+                KeyCode::Space => "space",
+                KeyCode::Tab => "tab",
+                KeyCode::Enter => "enter",
+                KeyCode::Escape => "escape",
+                KeyCode::ArrowLeft => "left",
+                KeyCode::ArrowRight => "right",
+                KeyCode::ArrowUp => "up",
+                KeyCode::ArrowDown => "down",
+                KeyCode::PageUp => "pageup",
+                KeyCode::PageDown => "pagedown",
+                KeyCode::Home => "home",
+                KeyCode::End => "end",
+                KeyCode::Delete => "delete",
+                KeyCode::Backspace => "backspace",
+                KeyCode::NumpadAdd => "=",
+                KeyCode::NumpadSubtract => "-",
+                KeyCode::Numpad0 => "0",
+                other => return format!("{other:?}").to_ascii_lowercase(),
+            };
+            label.to_string()
+        }
+        PhysicalKey::Unidentified(_) => String::new(),
+    }
+}
+
+fn shortcut_name(event: &KeyEvent, mods: ModifiersState) -> String {
+    let key = event_key_label(event);
+    if key.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if mods.control_key() {
+        parts.push("ctrl");
+    }
+    if mods.alt_key() {
+        parts.push("alt");
+    }
+    if mods.shift_key() {
+        parts.push("shift");
+    }
+    if mods.meta_key() {
+        parts.push("super");
+    }
+    if parts.is_empty() {
+        key
+    } else {
+        format!("{}+{}", parts.join("+"), key)
+    }
+}
+
+/// Quote a dropped path for the shell, always single-quoted.
+fn shell_quote_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Decode a `file://` URI (or a plain filesystem path) into a local path.
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    if uri.is_empty() {
+        return None;
+    }
+    let raw = if let Some(rest) = uri.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        if !rest.starts_with('/') {
+            return None;
+        }
+        rest
+    } else if uri.starts_with('/') || uri.starts_with("./") || uri.starts_with("../") {
+        uri
+    } else {
+        return None;
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(value) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = String::from_utf8(out).ok()?;
+    (!path.is_empty()).then_some(path)
+}
+
+fn looks_like_drop_path(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.contains('\0') {
+        return false;
+    }
+    (line.starts_with('/') || line.starts_with("./") || line.starts_with("../"))
+        && std::path::Path::new(line).exists()
+}
+
+/// Multi-line or destructive text pasted while bracketed paste is off needs
+/// explicit confirmation before it is sent to the shell.
+fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
+    if bracketed {
+        return false;
+    }
+    if text.contains('\n') || text.contains('\r') {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    let padded = format!(
+        " {} ",
+        lower.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    const DANGEROUS: &[&str] = &[
+        " sudo ",
+        " rm -rf ",
+        " rm -fr ",
+        " rm -r -f ",
+        " shutdown ",
+        " reboot ",
+        " mkfs",
+        " dd if=",
+        " chmod -r 777 ",
+        ":(){",
+    ];
+    DANGEROUS.iter().any(|pattern| padded.contains(pattern))
+}
+
+/// Find plain URLs in a logical line and return byte ranges.
+fn find_urls(text: &str) -> Vec<(usize, usize, String)> {
+    const PREFIXES: [&str; 5] = ["https://", "http://", "file://", "mailto:", "www."];
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < text.len() {
+        let Some((start, prefix)) = PREFIXES
+            .iter()
+            .find_map(|prefix| text[index..].find(prefix).map(|rel| (index + rel, *prefix)))
+        else {
+            break;
+        };
+        let mut end = text.len();
+        for (offset, ch) in text[start..].char_indices() {
+            if offset == 0 {
+                continue;
+            }
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                end = start + offset;
+                break;
+            }
+        }
+        while end > start {
+            let last = text[..end].chars().next_back().unwrap_or(' ');
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let candidate = &text[start..end];
+        let valid = match prefix {
+            "www." => candidate.len() > 4,
+            "mailto:" => candidate.len() > 7,
+            _ => candidate.len() > prefix.len() + 1,
+        };
+        if valid {
+            let url = if prefix == "www." {
+                format!("https://{candidate}")
+            } else {
+                candidate.to_string()
+            };
+            out.push((start, end, url));
+        }
+        index = end.max(start + 1);
+    }
+    out
+}
+
 /// Normalize clipboard text before sending it to the shell. Control characters
 /// other than CR/TAB are dropped so an embedded `ESC[201~` cannot terminate
 /// bracketed paste and turn the remainder into typed input.
@@ -2503,7 +4490,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_paste;
+    use super::*;
 
     #[test]
     fn paste_cannot_escape_bracketed_mode() {
@@ -2514,5 +4501,184 @@ mod tests {
         assert!(clean.contains("safe[201~"));
         assert!(clean.contains('\r'));
         assert!(clean.contains('\t'));
+    }
+
+    #[test]
+    fn shortcut_names_normalize_modifiers_and_aliases() {
+        assert_eq!(normalize_shortcut("Ctrl+Shift+C"), "ctrl+shift+c");
+        assert_eq!(normalize_shortcut("Shift+Ctrl+C"), "ctrl+shift+c");
+        assert_eq!(normalize_shortcut("Ctrl++"), "ctrl+=");
+        assert_eq!(normalize_shortcut("Ctrl+="), "ctrl+=");
+        assert_eq!(normalize_shortcut("Ctrl+Plus"), "ctrl+=");
+        assert_eq!(normalize_shortcut(" Option + Meta + X "), "alt+super+x");
+        assert_eq!(normalize_shortcut("Ctrl+Escape"), "ctrl+escape");
+        assert_eq!(normalize_shortcut("Ctrl+Esc"), "ctrl+escape");
+        assert_eq!(normalize_shortcut(""), "");
+    }
+
+    #[test]
+    fn shell_quote_handles_spaces_and_apostrophes() {
+        assert_eq!(
+            shell_quote_path(std::path::Path::new("/tmp/a b")),
+            "'/tmp/a b'"
+        );
+        assert_eq!(
+            shell_quote_path(std::path::Path::new("/tmp/a'b")),
+            r"'/tmp/a'\''b'"
+        );
+    }
+
+    #[test]
+    fn unsafe_paste_guard_only_when_unbracketed() {
+        assert!(!is_unsafe_paste("line one\nline two", true));
+        assert!(is_unsafe_paste("line one\nline two", false));
+        assert!(is_unsafe_paste("sudo rm -rf /", false));
+        assert!(is_unsafe_paste("echo rm -rf /", false));
+        assert!(is_unsafe_paste("sudo", false));
+        assert!(is_unsafe_paste("echo ok\t&&\tsudo ls", false));
+        assert!(is_unsafe_paste("mkfs.ext4 /dev/sda", false));
+        assert!(!is_unsafe_paste("cargo test --workspace", false));
+        assert!(!is_unsafe_paste("sudoers file", false));
+    }
+
+    #[test]
+    fn plaintext_drops_must_be_existing_paths() {
+        assert!(looks_like_drop_path("/"));
+        assert!(looks_like_drop_path("./Cargo.toml"));
+        assert!(!looks_like_drop_path("/definitely/not/a/real/path"));
+        assert!(!looks_like_drop_path("https://example.com/x"));
+        assert!(!looks_like_drop_path("just some text"));
+    }
+
+    #[test]
+    fn file_uris_decode_to_paths() {
+        assert_eq!(
+            file_uri_to_path("file:///tmp/a%20b.txt").as_deref(),
+            Some("/tmp/a b.txt")
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/home/user/x").as_deref(),
+            Some("/home/user/x")
+        );
+        assert_eq!(
+            file_uri_to_path("/plain/path").as_deref(),
+            Some("/plain/path")
+        );
+        assert_eq!(file_uri_to_path("https://example.com"), None);
+        assert_eq!(file_uri_to_path("file://remote/path"), None);
+    }
+
+    #[test]
+    fn plain_urls_scan_common_punctuation() {
+        let found = find_urls("see (https://example.com/a). and www.test.org, ok");
+        let urls: Vec<&str> = found.iter().map(|(_, _, url)| url.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/a", "https://www.test.org"]);
+    }
+
+    #[test]
+    fn detects_wrapped_url_across_terminal_rows() {
+        let mut term = Terminal::new(10, 4, 100);
+        term.feed(b"go http://example.com");
+        assert_eq!(
+            url_at_view_cell(&term, 0, 3).as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            url_at_view_cell(&term, 2, 0).as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(url_at_view_cell(&term, 0, 0), None);
+    }
+
+    #[test]
+    fn terminal_search_finds_plain_and_regex_matches() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed(b"hello world\r\nfoo Hello bar");
+        let insensitive = search_terminal(&term, "hello", false, false);
+        assert_eq!(insensitive.len(), 2);
+        assert_eq!((insensitive[0].abs_row, insensitive[0].start), (0, 0));
+        assert_eq!((insensitive[1].abs_row, insensitive[1].start), (1, 4));
+        let sensitive = search_terminal(&term, "hello", true, false);
+        assert_eq!(sensitive.len(), 1);
+        let regex = search_terminal(&term, "h[ae]llo", false, true);
+        assert_eq!(regex.len(), 2);
+        assert!(search_terminal(&term, "(", false, true).is_empty());
+        assert!(search_terminal(&term, "", false, false).is_empty());
+    }
+
+    #[test]
+    fn split_tree_roundtrips_through_json() {
+        let node = SplitNode::Split {
+            axis: SplitAxis::Rows,
+            ratio: 0.35,
+            first: Box::new(SplitNode::Leaf { tab: 7 }),
+            second: Box::new(SplitNode::Split {
+                axis: SplitAxis::Columns,
+                ratio: 0.6,
+                first: Box::new(SplitNode::Leaf { tab: 9 }),
+                second: Box::new(SplitNode::Leaf { tab: 11 }),
+            }),
+        };
+        let ids = [7usize, 9, 11];
+        let json = node.to_json(&ids);
+        let parsed = SplitNode::from_json(&json, &ids).unwrap();
+        let mut leaves = Vec::new();
+        parsed.leaf_tabs(&mut leaves);
+        assert_eq!(leaves, ids);
+        match parsed {
+            SplitNode::Split { axis, ratio, .. } => {
+                assert_eq!(axis, SplitAxis::Rows);
+                assert!((ratio - 0.35).abs() < 1e-6);
+            }
+            _ => panic!("expected split"),
+        }
+        assert!(SplitNode::from_json(&json, &[7, 9]).is_none());
+        assert!(SplitNode::from_json(&serde_json::json!({"axis":"diagonal"}), &ids).is_none());
+    }
+
+    #[test]
+    fn command_output_range_tracks_latest_output_block() {
+        let marks = [
+            ('A', 2),
+            ('B', 2),
+            ('C', 3),
+            ('D', 5),
+            ('A', 6),
+            ('B', 6),
+            ('C', 7),
+            ('D', 9),
+        ];
+        assert_eq!(command_output_range(&marks, 3), Some((3, 5)));
+        assert_eq!(command_output_range(&marks, 4), Some((3, 5)));
+        assert_eq!(command_output_range(&marks, 8), Some((7, 9)));
+        assert_eq!(command_output_range(&marks, 1), None);
+        assert_eq!(command_output_range(&marks, 12), None);
+    }
+
+    #[test]
+    fn split_tree_layout_focus_and_collapse() {
+        let node = SplitNode::Split {
+            axis: SplitAxis::Columns,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf { tab: 1 }),
+            second: Box::new(SplitNode::Leaf { tab: 2 }),
+        };
+        let mut rects = Vec::new();
+        let mut handles = Vec::new();
+        node.collect(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            2.0,
+            &mut rects,
+            &mut handles,
+            Vec::new(),
+        );
+        assert_eq!(rects.len(), 2);
+        assert_eq!(handles.len(), 1);
+        assert!((rects[0].1.w - 49.0).abs() < 0.01);
+        assert!((rects[1].1.x - 51.0).abs() < 0.01);
+        assert!(node.contains(1) && node.contains(2));
+        let remaining = node.remove_tab(2).unwrap();
+        assert!(matches!(remaining, SplitNode::Leaf { tab: 1 }));
+        assert!(remaining.remove_tab(1).is_none());
     }
 }

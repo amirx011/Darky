@@ -159,7 +159,11 @@ pub struct Scene {
     pub images: Vec<ImageDraw>,
     /// Kitty graphics placements with a negative z-index (behind text).
     pub images_below: Vec<ImageDraw>,
-    /// Quads drawn above everything (tooltips, cursor bar, window borders).
+    /// Chrome quads drawn above terminal text but beneath UI text/overlays.
+    pub ui_quads: Vec<Quad>,
+    /// Chrome text drawn above terminal text and `ui_quads`.
+    pub ui_texts: Vec<TextItem>,
+    /// Quads drawn above everything (window borders).
     pub overlays: Vec<Quad>,
 }
 
@@ -173,6 +177,8 @@ impl Scene {
         self.texts.clear();
         self.images.clear();
         self.images_below.clear();
+        self.ui_quads.clear();
+        self.ui_texts.clear();
         self.overlays.clear();
     }
 
@@ -184,7 +190,15 @@ impl Scene {
         self.overlays.push(quad);
     }
 
+    pub fn ui_quad(&mut self, quad: Quad) {
+        self.ui_quads.push(quad);
+    }
+
     pub fn text(&mut self, item: TextItem) {
         self.texts.push(item);
+    }
+
+    pub fn ui_text(&mut self, item: TextItem) {
+        self.ui_texts.push(item);
     }
 }

@@ -66,7 +66,8 @@ Darky 0.2 is a packaged native Linux app:
   bold, faint, italic, underline styles (single, double, curly, dotted,
   dashed), strikethrough, overline, inverse, hidden, blink, underline colour
 - OSC 0/2 titles, OSC 7 working-directory reporting, OSC 8 hyperlinks,
-  OSC 52 system clipboard write, OSC 133 shell integration markers,
+  OSC 52 system clipboard write, OSC 133 shell integration markers
+  (prompt/command/output/finished marks tracked in absolute coordinates),
   OSC 4/10/11/12 colour queries
 - Device attributes, DSR/CPR, DECRQM private-mode queries, DECSCUSR,
   `CSI 14t`/`CSI 16t`/`CSI 18t` window-size reports
@@ -74,7 +75,10 @@ Darky 0.2 is a packaged native Linux app:
   reporting modes and associated text (including `u`-encoded keys)
 - Kitty graphics protocol: PNG/RGB/RGBA payloads, chunked transfers,
   placements pinned to absolute lines, cursor advance (`C=1`), deletions and
-  error replies; images render as GPU quads
+  error replies; images render as GPU quads, including negative-z images
+  drawn below text
+- `XTGETTCAP` capability replies (`TN`, `RGB`, `TC`, `SYNC`, `SMULX`,
+  `SETULC`, `CO`/`COLORS`) and DECSLRM left/right margins (`CSI Pl;Pr s`)
 - Mouse reporting: X10, UTF-8, SGR and URXVT encodings; click/drag/wheel
   reporting and motion tracking
 - Bracketed paste, focus reporting, cursor visibility and legacy special
@@ -96,9 +100,38 @@ Darky 0.2 is a packaged native Linux app:
   double-click word and triple-click line selection, shift-click extend,
   copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
   through `arboard`
-- OSC 8 hyperlinks are underlined and Ctrl+click opens them through `xdg-open`
+- Scrollback search overlay (`Ctrl+Shift+F`): highlights every match on the
+  GPU quad layer, case-sensitive toggle (`Ctrl+F` while the bar is open),
+  regex toggle (`Alt+R`), match counter, `Enter` / `Shift+Enter` to step
+- Split panes: each tab can be split into a nested tree of columns/rows
+  panes, each with its own PTY and working directory; click a pane or use
+  `Ctrl+Alt+Arrow` to focus, drag the divider to resize
+- Clickable links: OSC 8 hyperlinks and automatically detected URLs
+  (`https://`, `http://`, `file://`, `mailto:`, `www.`) across soft-wrapped
+  lines; holding `Ctrl` shows a pointer cursor and `Ctrl+click` opens the URL
+  with `xdg-open`
+- Command palette (`Ctrl+Shift+P`): filterable list of 22 actions (tabs,
+  panes, themes, font zoom, search, settings, prompts, and more) with
+  keyboard navigation and localized English/Persian labels
+- Dynamic font zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0` and `Ctrl+mouse wheel`
+  update `fontSize`, recompute the grid and notify the PTY with `TIOCSWINSZ`
+- Smart prompt navigation from OSC 133 marks: `Ctrl+Shift+Up/Down` jumps
+  between prompts and `Ctrl+Shift+click` selects the output of the command
+  under the cursor
+- Drag and drop: dropping files or folders (URI list or plain-text paths)
+  inserts their shell-quoted paths into the active pane's PTY
+- Unsafe-paste guard: when bracketed paste is off, multi-line or sensitive
+  pastes (`sudo`, `rm -rf`, `mkfs`, `dd if=`, …) ask for confirmation before
+  sending anything; disable with `confirmPaste: false`
+- Session restore: tab groups, split layout and pane working directories are
+  saved to `~/.config/darky/session.json` and restored on the next launch
+  (disable with `restoreSession: false`)
+- Configurable keybindings: every shortcut in the table below can be remapped
+  through the `keybindings` object in `config.json`
 - Optional `closeOnExit` setting closes a tab when its shell exits and quits
   when the last tab is gone
+- `config.json` is polled for changes (edits or `darky-theme`) and applied to
+  every tab, pane and overlay without restarting the window
 - English by default, LTR; switches to Persian RTL only when the system locale
   starts with `fa` (`fa`, `fa-IR`, `fa_IR`, …)
 
@@ -225,11 +258,24 @@ app polls `/proc/<pid>/cwd` and also honours `OSC 7` from the shell, so
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+T` | New tab |
-| `Ctrl+Shift+W` | Close active tab (quits when last tab closes) |
-| `Ctrl+,` (or `Cmd+,`) | Open/close settings |
-| `Ctrl+Shift+=` / `Ctrl+Shift+-` | Increase / decrease font size |
+| `Ctrl+Shift+W` | Close active tab or pane (quits when the last pane closes) |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+Shift+C` | Copy selection |
 | `Ctrl+Shift+V` | Paste (bracketed paste when requested by the app) |
+| `Ctrl+Shift+F` | Open/close scrollback search |
+| `Ctrl+Shift+P` | Open/close the command palette |
+| `Ctrl+Shift+D` / `Ctrl+Shift+E` | Split pane right / down |
+| `Ctrl+Shift+K` | Clear scrollback |
+| `Ctrl+Alt+Left/Right/Up/Down` | Move focus between split panes |
+| `Ctrl+Shift+Up/Down` | Jump to previous / next shell prompt |
+| `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | Zoom font in, out, reset |
+| `Ctrl+,` | Open/close settings |
+
+All shortcuts except `Ctrl+Tab` and the mouse gestures are configurable; see
+`keybindings` under [Configuration](#configuration). While the search bar is
+open, `Ctrl+F` toggles case sensitivity, `Alt+R` toggles regex and `Enter` /
+`Shift+Enter` cycle matches. In the command palette, type to filter, use
+`Up`/`Down` (or `Ctrl+P`/`Ctrl+N`) to select and `Enter` to run.
 
 Clicking the splash, pressing any key, or clicking/tapping dismisses the
 first-run splash right away.
@@ -316,17 +362,52 @@ Default configuration:
   "cursorBlink": true,
   "shell": "",
   "splashSeen": false,
-  "closeOnExit": false
+  "closeOnExit": false,
+  "restoreSession": true,
+  "confirmPaste": true,
+  "keybindings": {
+    "copy": "Ctrl+Shift+C",
+    "paste": "Ctrl+Shift+V",
+    "new_tab": "Ctrl+Shift+T",
+    "close_tab": "Ctrl+Shift+W",
+    "search": "Ctrl+Shift+F",
+    "palette": "Ctrl+Shift+P",
+    "split_right": "Ctrl+Shift+D",
+    "split_down": "Ctrl+Shift+E",
+    "settings": "Ctrl+,",
+    "clear_scrollback": "Ctrl+Shift+K",
+    "zoom_in": "Ctrl+=",
+    "zoom_out": "Ctrl+-",
+    "zoom_reset": "Ctrl+0",
+    "focus_left": "Ctrl+Alt+Left",
+    "focus_right": "Ctrl+Alt+Right",
+    "focus_up": "Ctrl+Alt+Up",
+    "focus_down": "Ctrl+Alt+Down",
+    "prompt_prev": "Ctrl+Shift+Up",
+    "prompt_next": "Ctrl+Shift+Down"
+  }
 }
 ```
 
 `assets/presets.json` is embedded into the renderer at compile time as the
 source of defaults and theme palettes. Every key is optional: `closeOnExit`
 selects whether a tab closes when its shell exits (and the app quits with the
-last tab), `cursorStyle` accepts `block`, `bar`/`beam` and `underline`. `splashSeen` is missing-false in older
-configs, so upgrading from a pre-0.2 install shows the splash once after the
-upgrade. The app and legacy installer preserve unknown keys and write a
-one-time `.darky-backup` before updating an existing file.
+last tab), `cursorStyle` accepts `block`, `bar`/`beam` and `underline`.
+`restoreSession` toggles restoring the previous tab/pane layout from
+`~/.config/darky/session.json`, and `confirmPaste` toggles the unsafe-paste
+confirmation dialog. `keybindings` maps action names (the keys shown in the
+excerpt above) to shortcuts such as `"Ctrl+Alt+C"`, `"Alt+Shift+Left"` or
+`"F2"`; unknown actions and blank shortcuts are ignored. `splashSeen` is
+missing-false in older configs, so upgrading from a pre-0.2 install shows the
+splash once after the upgrade. The app and legacy installer preserve unknown
+keys and write a one-time `.darky-backup` before updating an existing file.
+
+The session snapshot (`~/.config/darky/session.json`) records each tab's
+panes (working directory and title), the active pane, the split tree and the
+active tab. It is rewritten atomically whenever tabs, panes or dividers change
+and on exit, so a crash never leaves a truncated file. Missing working
+directories fall back to the shell's initial directory, and at most 32 panes
+are restored.
 
 ## Packaging and releases
 

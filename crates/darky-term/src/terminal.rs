@@ -151,6 +151,9 @@ pub struct Terminal {
     pub light_theme: bool,
     /// OSC 133 markers as absolute lines (scrollback + screen).
     pub prompt_markers: Vec<u64>,
+    /// All OSC 133 marks (A prompt, B command, C output, D finished) with
+    /// their absolute line, used for prompt navigation and output selection.
+    shell_marks: Vec<(char, u64)>,
     pub key_stack: Vec<Vec<u8>>,
     /// DECSLRM state: left margin (inclusive) and right margin (exclusive).
     slrm_enabled: bool,
@@ -221,6 +224,7 @@ impl Terminal {
             last_printed: None,
             light_theme: false,
             prompt_markers: Vec::new(),
+            shell_marks: Vec::new(),
             key_stack: Vec::new(),
             slrm_enabled: false,
             left_margin: 0,
@@ -301,6 +305,35 @@ impl Terminal {
 
     pub fn scrollback_len(&self) -> usize {
         self.scrollback.len()
+    }
+
+    /// All lines with their absolute numbering, oldest first.
+    pub fn searchable_lines(&self) -> Vec<(u64, &Line)> {
+        if self.alt_active {
+            return self
+                .alt
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| (self.scrolled_lines + i as u64, line))
+                .collect();
+        }
+        let oldest = self
+            .scrolled_lines
+            .saturating_sub(self.scrollback.len() as u64);
+        let mut out = Vec::with_capacity(self.scrollback.len() + self.primary.lines.len());
+        for (i, line) in self.scrollback.lines.iter().enumerate() {
+            out.push((oldest + i as u64, line));
+        }
+        for (i, line) in self.primary.lines.iter().enumerate() {
+            out.push((self.scrolled_lines + i as u64, line));
+        }
+        out
+    }
+
+    /// Shell integration marks as `(kind, absolute_line)` ordered by line.
+    pub fn shell_marks(&self) -> &[(char, u64)] {
+        &self.shell_marks
     }
 
     /// Convert a viewport row (0 = top of the visible area) to an absolute
@@ -995,6 +1028,10 @@ impl Terminal {
                 for marker in &mut self.prompt_markers {
                     *marker -= removed;
                 }
+                self.shell_marks.retain(|(_, m)| *m >= removed);
+                for (_, marker) in &mut self.shell_marks {
+                    *marker -= removed;
+                }
                 self.scrollback.lines.clear();
                 self.scrolled_lines = 0;
                 self.scroll_offset = 0;
@@ -1085,6 +1122,7 @@ impl Terminal {
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
         self.prompt_markers.clear();
+        self.shell_marks.clear();
         self.current_hyperlink = None;
         self.default_fg = self.base_fg;
         self.default_bg = self.base_bg;
@@ -2017,16 +2055,23 @@ impl Terminal {
             "133" => {
                 // Shell integration markers: mark prompt rows for the UI.
                 let marker = rest.chars().next().unwrap_or(' ');
-                if marker == 'A' || marker == 'D' {
+                if matches!(marker, 'A' | 'B' | 'C' | 'D') {
                     let y = self.cursor_position().1;
                     let absolute = self.scrolled_lines + y as u64;
-                    self.prompt_markers.push(absolute);
                     let oldest = self
                         .scrolled_lines
                         .saturating_sub(self.scrollback.len() as u64);
-                    self.prompt_markers.retain(|&m| m >= oldest);
-                    while self.prompt_markers.len() > 64 {
-                        self.prompt_markers.remove(0);
+                    if marker == 'A' || marker == 'D' {
+                        self.prompt_markers.push(absolute);
+                        self.prompt_markers.retain(|&m| m >= oldest);
+                        while self.prompt_markers.len() > 64 {
+                            self.prompt_markers.remove(0);
+                        }
+                    }
+                    self.shell_marks.push((marker, absolute));
+                    self.shell_marks.retain(|(_, m)| *m >= oldest);
+                    while self.shell_marks.len() > 512 {
+                        self.shell_marks.remove(0);
                     }
                 }
             }

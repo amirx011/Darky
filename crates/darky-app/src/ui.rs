@@ -107,6 +107,10 @@ pub enum HitAction {
     FontFamily,
     ShellInput,
     Reset,
+    PaletteItem(usize),
+    PasteConfirm,
+    PasteCancel,
+    SearchBar,
 }
 
 #[derive(Clone, Debug)]
@@ -193,8 +197,6 @@ pub struct Layout {
     pub pad: f32,
     pub cell_w: f32,
     pub cell_h: f32,
-    pub cols: usize,
-    pub rows: usize,
     pub rtl: bool,
     pub corner_radius: f32,
     pub bg_alpha: f32,
@@ -233,12 +235,6 @@ pub fn compute_layout(
         width
     };
     let term = Rect::new(0.0, topbar_h, term_w, (height - topbar_h).max(1.0));
-    let cols = (((term.w - 2.0 * pad).max(cell_w)) / cell_w)
-        .floor()
-        .max(1.0) as usize;
-    let rows = (((term.h - 2.0 * pad).max(cell_h)) / cell_h)
-        .floor()
-        .max(1.0) as usize;
     Layout {
         scale,
         width,
@@ -251,8 +247,6 @@ pub fn compute_layout(
         pad,
         cell_w,
         cell_h,
-        cols,
-        rows,
         rtl,
         corner_radius: 12.0 * scale,
         bg_alpha: 1.0,
@@ -398,6 +392,52 @@ fn is_rtl_char(ch: char) -> bool {
         | 0x1E800..=0x1EFFF)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SearchMatch {
+    pub abs_row: u64,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct PaneView<'a> {
+    pub term: &'a Terminal,
+    pub rect: Rect,
+    pub selection: Option<Selection>,
+    pub focused: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SplitHandleUi {
+    pub path: Vec<bool>,
+    pub columns: bool,
+    pub area: Rect,
+    pub rect: Rect,
+}
+
+pub struct SearchOverlay {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub count: usize,
+    pub current: usize,
+}
+
+pub struct PaletteOverlay {
+    pub query: String,
+    pub items: Vec<String>,
+    pub selected: usize,
+}
+
+pub struct FrameOverlays<'a> {
+    pub search: Option<SearchOverlay>,
+    pub palette: Option<PaletteOverlay>,
+    pub paste_confirm: bool,
+    pub search_matches: &'a [SearchMatch],
+    pub search_current: Option<usize>,
+    pub split_handles: &'a [SplitHandleUi],
+}
+
 pub struct FrameBuilder<'a> {
     pub renderer: &'a mut Renderer,
     pub scene: &'a mut Scene,
@@ -410,13 +450,14 @@ pub struct FrameBuilder<'a> {
     pub ui: &'a mut UiState,
     pub tabs: &'a [TabInfo<'a>],
     pub active: usize,
-    pub term: Option<&'a Terminal>,
-    pub selection: Option<Selection>,
+    pub panes: &'a [PaneView<'a>],
     pub blink_on: bool,
     pub splash: Option<SplashInfo>,
+    pub overlays: FrameOverlays<'a>,
     colors: Colors,
     new_hits: Vec<HitBox>,
     quad_clip: Option<Rect>,
+    ui_layer: bool,
 }
 
 impl<'a> FrameBuilder<'a> {
@@ -433,10 +474,10 @@ impl<'a> FrameBuilder<'a> {
         ui: &'a mut UiState,
         tabs: &'a [TabInfo<'a>],
         active: usize,
-        term: Option<&'a Terminal>,
-        selection: Option<Selection>,
+        panes: &'a [PaneView<'a>],
         blink_on: bool,
         splash: Option<SplashInfo>,
+        overlays: FrameOverlays<'a>,
     ) -> Self {
         let colors = Colors::new(theme);
         Self {
@@ -451,13 +492,14 @@ impl<'a> FrameBuilder<'a> {
             ui,
             tabs,
             active,
-            term,
-            selection,
+            panes,
             blink_on,
             splash,
+            overlays,
             colors,
             new_hits: Vec::new(),
             quad_clip: None,
+            ui_layer: false,
         }
     }
 
@@ -509,7 +551,11 @@ impl<'a> FrameBuilder<'a> {
             }
             quad = quad.clipped(clip.tuple());
         }
-        self.scene.quad(quad);
+        if self.ui_layer {
+            self.scene.ui_quad(quad);
+        } else {
+            self.scene.quad(quad);
+        }
     }
 
     fn quad(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
@@ -555,7 +601,7 @@ impl<'a> FrameBuilder<'a> {
             return;
         }
         let line_height = font_size * 1.35;
-        self.scene.text(TextItem {
+        let item = TextItem {
             x,
             y,
             font_size,
@@ -569,7 +615,12 @@ impl<'a> FrameBuilder<'a> {
             }],
             width: None,
             clip,
-        });
+        };
+        if self.ui_layer {
+            self.scene.ui_text(item);
+        } else {
+            self.scene.text(item);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -628,14 +679,40 @@ impl<'a> FrameBuilder<'a> {
             return;
         }
 
+        self.ui_layer = false;
         self.draw_topbar();
         let term_rect = self.layout.term;
-        self.ui.term_rect = Some(term_rect);
-        self.draw_terminal(term_rect);
+        let c_bg = self.colors.bg;
+        self.quad(
+            term_rect.x,
+            term_rect.y,
+            term_rect.w,
+            term_rect.h,
+            col(c_bg, self.layout.bg_alpha),
+        );
+        let panes = self.panes;
+        for pane in panes.iter().filter(|pane| !pane.focused) {
+            self.draw_terminal(pane.rect, pane.term, pane.selection, false);
+        }
+        for pane in panes.iter().filter(|pane| pane.focused) {
+            self.draw_terminal(pane.rect, pane.term, pane.selection, true);
+        }
+        self.ui_layer = true;
+        self.draw_split_handles();
         if let Some(panel) = self.layout.panel {
             self.draw_settings(panel);
         }
+        if self.overlays.search.is_some() {
+            self.draw_search_bar();
+        }
+        if self.overlays.palette.is_some() {
+            self.draw_palette();
+        }
+        if self.overlays.paste_confirm {
+            self.draw_paste_modal();
+        }
         self.draw_tooltip();
+        self.ui_layer = false;
         // Rounded window outline.
         let border_w = 1.0 * self.s();
         let radius = self.layout.corner_radius;
@@ -1187,18 +1264,14 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
-    fn draw_terminal(&mut self, term_rect: Rect) {
+    fn draw_terminal(
+        &mut self,
+        term_rect: Rect,
+        term: &Terminal,
+        selection: Option<Selection>,
+        focused: bool,
+    ) {
         let s = self.s();
-        let Some(term) = self.term else {
-            self.quad(
-                term_rect.x,
-                term_rect.y,
-                term_rect.w,
-                term_rect.h,
-                col(self.colors.bg, self.layout.bg_alpha),
-            );
-            return;
-        };
         let c_bg = term.theme_default_bg();
         self.quad(
             term_rect.x,
@@ -1226,7 +1299,6 @@ impl<'a> FrameBuilder<'a> {
             rows,
             clip,
         };
-        self.ui.grid = Some(grid);
 
         // Region that stays visible if the settings panel overlays the terminal.
         let mut var_clip = clip;
@@ -1255,12 +1327,15 @@ impl<'a> FrameBuilder<'a> {
                 };
             }
         }
-        if let Some(grid) = &mut self.ui.grid {
+        if focused {
+            let mut grid = grid;
             grid.clip = var_clip;
+            self.ui.grid = Some(grid);
+            self.ui.term_rect = Some(term_rect);
         }
         let exclude_tip = self.ui.tooltip_rect;
 
-        let sel = self.selection.map(|sel| sel.normalized());
+        let sel = selection.map(|sel| sel.normalized());
         let scroll = term.scroll_offset;
         let cursor = term.cursor_position();
         let cursor_color = term.theme_cursor();
@@ -1433,6 +1508,26 @@ impl<'a> FrameBuilder<'a> {
                 if selected {
                     self.quad(x, row_y, cw, cell_h, col(sel_bg, 0.32));
                 }
+                // Scrollback search highlights (current match is warmer).
+                if focused && !self.overlays.search_matches.is_empty() {
+                    let abs_row = if term.alt_active() {
+                        term.scrolled_lines + row as u64
+                    } else {
+                        term.scrolled_lines.saturating_sub(scroll as u64) + row as u64
+                    };
+                    for (mi, m) in self.overlays.search_matches.iter().enumerate() {
+                        if m.abs_row == abs_row && col_i >= m.start && col_i < m.end {
+                            let current = self.overlays.search_current == Some(mi);
+                            let color = if current {
+                                [1.0, 0.62, 0.12, 0.48]
+                            } else {
+                                [1.0, 0.86, 0.25, 0.28]
+                            };
+                            self.quad(x, row_y, cw, cell_h, color);
+                            break;
+                        }
+                    }
+                }
 
                 // Decorations.
                 let deco_color = if cell.underline_color != Color::Default {
@@ -1576,6 +1671,9 @@ impl<'a> FrameBuilder<'a> {
             );
         }
 
+        if !focused {
+            return;
+        }
         // IME preedit sits on top of the cursor cell until committed.
         if !self.ui.preedit.is_empty() {
             let cx = ox + cursor.0 as f32 * cell_w;
@@ -1630,6 +1728,344 @@ impl<'a> FrameBuilder<'a> {
                 }
             }
         }
+    }
+
+    fn draw_split_handles(&mut self) {
+        let handles = self.overlays.split_handles.to_vec();
+        for handle in handles {
+            let thickness = (2.0 * self.s()).max(1.0);
+            let (x, y, w, h) = if handle.columns {
+                (
+                    handle.rect.x - thickness,
+                    handle.rect.y,
+                    thickness * 2.0,
+                    handle.rect.h,
+                )
+            } else {
+                (
+                    handle.rect.x,
+                    handle.rect.y - thickness,
+                    handle.rect.w,
+                    thickness * 2.0,
+                )
+            };
+            self.quad(x, y, w, h, self.colors.border);
+        }
+    }
+
+    fn draw_search_bar(&mut self) {
+        let Some(search) = self.overlays.search.as_ref() else {
+            return;
+        };
+        let s = self.s();
+        let query = search.query.clone();
+        let (case_sensitive, regex, count, current) = (
+            search.case_sensitive,
+            search.regex,
+            search.count,
+            search.current,
+        );
+        let area = self.layout.term;
+        let w = (430.0 * s).min((area.w - 24.0 * s).max(120.0));
+        let h = 40.0 * s;
+        let x = area.right() - w - 12.0 * s;
+        let y = area.y + 10.0 * s;
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            9.0 * s,
+            col(self.colors.panel_bg, 0.97),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        self.register(Rect::new(x, y, w, h), HitAction::SearchBar, None);
+        let flags = format!(
+            "{}{}",
+            if case_sensitive { "Aa " } else { "" },
+            if regex { ".*" } else { "" }
+        );
+        let counter = if query.is_empty() {
+            String::new()
+        } else if count == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", current + 1, count)
+        };
+        let pad = 12.0 * s;
+        let font = 13.0 * s;
+        let text_color = col(self.colors.fg, 0.96);
+        let msg = self.msg();
+        let shown = if query.is_empty() {
+            msg.search_placeholder.to_string()
+        } else {
+            query.clone()
+        };
+        let color = if query.is_empty() {
+            self.colors.muted
+        } else {
+            text_color
+        };
+        let counter_w = self.measure_w(&counter, FontFamily::Ui, font);
+        let clip = Some((x + pad, y, x + w - pad, y + h));
+        self.text(
+            x + pad,
+            y + (h - font * 1.35) * 0.5,
+            font,
+            color,
+            FontFamily::Ui,
+            &shown,
+            false,
+            clip,
+        );
+        if !flags.trim().is_empty() || !counter.is_empty() {
+            let label = if counter.is_empty() {
+                flags.clone()
+            } else if flags.trim().is_empty() {
+                counter.clone()
+            } else {
+                format!("{flags} {counter}")
+            };
+            let label_w = self.measure_w(&label, FontFamily::Ui, font * 0.88);
+            self.text(
+                x + w - pad - label_w,
+                y + (h - font * 0.88 * 1.35) * 0.5,
+                font * 0.88,
+                self.colors.muted,
+                FontFamily::Ui,
+                &label,
+                false,
+                clip,
+            );
+            let _ = counter_w;
+        }
+    }
+
+    fn draw_palette(&mut self) {
+        let Some(palette) = self.overlays.palette.as_ref() else {
+            return;
+        };
+        let s = self.s();
+        let query = palette.query.clone();
+        let items = palette.items.clone();
+        let selected = palette.selected;
+        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
+        let w = (560.0 * s).min((self.layout.width - 32.0 * s).max(200.0));
+        let row_h = 32.0 * s;
+        let max_rows = items.len().clamp(1, 8);
+        let h = 52.0 * s + max_rows as f32 * row_h + 10.0 * s;
+        let x = (self.layout.width - w) * 0.5;
+        let y = (self.layout.height * 0.18).max(24.0 * s);
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            12.0 * s,
+            col(self.colors.panel_bg, 0.98),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let pad = 16.0 * s;
+        let font = 14.0 * s;
+        let msg = self.msg();
+        let shown = if query.is_empty() {
+            msg.palette_placeholder.to_string()
+        } else {
+            query.clone()
+        };
+        let clip = Some((x + pad, y, x + w - pad, y + h));
+        self.text(
+            x + pad,
+            y + 10.0 * s,
+            font,
+            if query.is_empty() {
+                self.colors.muted
+            } else {
+                col(self.colors.fg, 0.98)
+            },
+            FontFamily::Ui,
+            &shown,
+            false,
+            clip,
+        );
+        let divider_y = y + 50.0 * s;
+        self.quad(
+            x + pad,
+            divider_y,
+            w - 2.0 * pad,
+            1.0 * self.s(),
+            self.colors.border,
+        );
+        if items.is_empty() {
+            self.text(
+                x + pad,
+                divider_y + 10.0 * s,
+                13.0 * s,
+                self.colors.muted,
+                FontFamily::Ui,
+                msg.palette_empty,
+                false,
+                clip,
+            );
+            return;
+        }
+        let first = if selected >= 8 { selected + 1 - 8 } else { 0 };
+        let visible = items.len().saturating_sub(first).min(8);
+        for row in 0..visible {
+            let index = first + row;
+            let label = items[index].clone();
+            let ry = divider_y + 6.0 * s + row as f32 * row_h;
+            let rect = Rect::new(x + 8.0 * s, ry, w - 16.0 * s, row_h);
+            if index == selected {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    7.0 * s,
+                    self.colors.accent_bg,
+                );
+            }
+            let text_y = ry + (row_h - 13.0 * s * 1.35) * 0.5;
+            self.text(
+                rect.x + 10.0 * s,
+                text_y,
+                13.0 * s,
+                col(self.colors.fg, 0.97),
+                FontFamily::Ui,
+                &label,
+                false,
+                Some((x + pad, ry, x + w - pad, ry + row_h)),
+            );
+            self.register(rect, HitAction::PaletteItem(index), None);
+        }
+        if items.len() > 8 {
+            let status = format!(
+                "{} / {}   {}",
+                selected + 1,
+                items.len(),
+                self.msg().palette_hint
+            );
+            self.text(
+                x + pad,
+                y + h - 20.0 * s,
+                11.0 * s,
+                self.colors.muted,
+                FontFamily::Ui,
+                &status,
+                false,
+                clip,
+            );
+        }
+    }
+
+    fn draw_paste_modal(&mut self) {
+        let s = self.s();
+        let area = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
+        self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.45]);
+        let w = (430.0 * s).min((self.layout.width - 28.0 * s).max(200.0));
+        let h = 176.0 * s;
+        let x = (self.layout.width - w) * 0.5;
+        let y = (self.layout.height - h) * 0.5;
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            12.0 * s,
+            col(self.colors.panel_bg, 0.99),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let pad = 18.0 * s;
+        let clip = Some((x + pad, y, x + w - pad, y + h));
+        let msg = self.msg();
+        self.text(
+            x + pad,
+            y + 16.0 * s,
+            15.0 * s,
+            col(self.colors.fg, 0.98),
+            FontFamily::Ui,
+            msg.paste_title,
+            true,
+            clip,
+        );
+        self.text(
+            x + pad,
+            y + 44.0 * s,
+            12.5 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            msg.paste_line1,
+            false,
+            clip,
+        );
+        self.text(
+            x + pad,
+            y + 62.0 * s,
+            12.5 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            msg.paste_line2,
+            false,
+            clip,
+        );
+        let btn_w = (w - 2.0 * pad - 10.0 * s) * 0.5;
+        let btn_h = 34.0 * s;
+        let btn_y = y + h - btn_h - 16.0 * s;
+        let paste_rect = Rect::new(x + pad, btn_y, btn_w, btn_h);
+        let cancel_rect = Rect::new(x + pad + btn_w + 10.0 * s, btn_y, btn_w, btn_h);
+        let hover_paste = self.hovered(&paste_rect);
+        self.rounded(
+            paste_rect.x,
+            paste_rect.y,
+            paste_rect.w,
+            paste_rect.h,
+            8.0 * s,
+            if hover_paste {
+                self.colors.accent_bg
+            } else {
+                self.colors.control_bg
+            },
+        );
+        self.text(
+            paste_rect.x + 14.0 * s,
+            paste_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
+            13.0 * s,
+            col(self.colors.fg, 0.98),
+            FontFamily::Ui,
+            msg.paste_confirm,
+            false,
+            clip,
+        );
+        self.register(paste_rect, HitAction::PasteConfirm, None);
+        let hover_cancel = self.hovered(&cancel_rect);
+        self.rounded(
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            8.0 * s,
+            if hover_cancel {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            },
+        );
+        self.text(
+            cancel_rect.x + 14.0 * s,
+            cancel_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
+            13.0 * s,
+            col(self.colors.fg, 0.96),
+            FontFamily::Ui,
+            msg.paste_cancel,
+            false,
+            clip,
+        );
+        self.register(cancel_rect, HitAction::PasteCancel, None);
     }
 
     fn draw_settings(&mut self, panel: Rect) {

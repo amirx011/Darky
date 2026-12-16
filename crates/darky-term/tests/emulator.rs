@@ -795,6 +795,19 @@ fn prompt_markers_are_absolute_lines() {
 }
 
 #[test]
+fn shell_integration_marks_track_prompt_command_and_output() {
+    let mut t = Terminal::new(20, 4, 10);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07");
+    let kinds: Vec<char> = t.shell_marks().iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, vec!['A', 'B', 'C', 'D']);
+    let c_line = t.shell_marks().iter().find(|(k, _)| *k == 'C').unwrap().1;
+    let d_line = t.shell_marks().iter().find(|(k, _)| *k == 'D').unwrap().1;
+    assert!(d_line > c_line);
+    assert!(!t.prompt_markers.contains(&c_line));
+    assert!(t.prompt_markers.contains(&0));
+}
+
+#[test]
 fn wide_cells_never_leave_orphans_after_edits() {
     let mut t = Terminal::new(8, 2, 10);
     t.feed("a中b".as_bytes());

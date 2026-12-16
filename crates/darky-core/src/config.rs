@@ -96,6 +96,43 @@ pub fn save_config(raw: &str) -> Result<(), String> {
     save_config_to(&config_path(), raw)
 }
 
+/// Session snapshot lives next to the config file.
+pub fn session_path() -> PathBuf {
+    config_path().with_file_name("session.json")
+}
+
+pub fn load_session_from(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()
+}
+
+pub fn load_session() -> Option<String> {
+    load_session_from(&session_path())
+}
+
+pub fn save_session_to(path: &Path, raw: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
+    {
+        let mut file = fs::File::create(&tmp)
+            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+        file.write_all(raw.as_bytes())
+            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("could not flush {}: {err}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("could not replace {}: {err}", path.display())
+    })
+}
+
+pub fn save_session(raw: &str) -> Result<(), String> {
+    save_session_to(&session_path(), raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +160,24 @@ mod tests {
         assert!(save_config_to(&path, "{not json").is_err());
         assert!(save_config_to(&path, "[1,2,3]").is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn session_roundtrips_atomically() {
+        let path = temp_path("session");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        let raw = r#"{"version":1,"tabs":[{"cwd":"/tmp"}]}"#;
+        save_session_to(&path, raw).unwrap();
+        assert_eq!(load_session_from(&path).as_deref(), Some(raw));
+        let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
+        assert!(!tmp.exists());
+        save_session_to(&path, r#"{"version":1,"tabs":[]}"#).unwrap();
+        assert_eq!(
+            load_session_from(&path).as_deref(),
+            Some(r#"{"version":1,"tabs":[]}"#)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
