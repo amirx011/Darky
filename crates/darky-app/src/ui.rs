@@ -1318,7 +1318,7 @@ impl<'a> FrameBuilder<'a> {
                     continue;
                 }
             }
-            self.scene.images.push(ImageDraw {
+            let draw = ImageDraw {
                 image_id: image.id,
                 x: px,
                 y: py,
@@ -1326,7 +1326,12 @@ impl<'a> FrameBuilder<'a> {
                 h: dh,
                 uv: [src_x, src_y, src_x + src_w, src_y + src_h],
                 alpha: 1.0,
-            });
+            };
+            if placement.z_index < 0 {
+                self.scene.images_below.push(draw);
+            } else {
+                self.scene.images.push(draw);
+            }
         }
 
         let mut run: Option<TermRun> = None;

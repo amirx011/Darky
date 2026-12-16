@@ -155,8 +155,10 @@ pub struct Scene {
     pub quads: Vec<Quad>,
     /// Text items positioned in physical pixels.
     pub texts: Vec<TextItem>,
-    /// Kitty graphics placements.
+    /// Kitty graphics placements drawn in front of text.
     pub images: Vec<ImageDraw>,
+    /// Kitty graphics placements with a negative z-index (behind text).
+    pub images_below: Vec<ImageDraw>,
     /// Quads drawn above everything (tooltips, cursor bar, window borders).
     pub overlays: Vec<Quad>,
 }
@@ -170,6 +172,7 @@ impl Scene {
         self.quads.clear();
         self.texts.clear();
         self.images.clear();
+        self.images_below.clear();
         self.overlays.clear();
     }
 

@@ -10,7 +10,7 @@ use glyphon::{
     SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 use std::collections::HashMap;
-use wgpu::util::DeviceExt;
+use std::hash::Hash;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
@@ -51,6 +51,91 @@ pub struct Renderer {
     pub mono_family: String,
     pub ui_family: String,
     installed_cache: HashMap<String, bool>,
+
+    // Per-frame GPU instance buffers are reused and grown in place.
+    quad_buffer: GrowBuffer,
+    overlay_buffer: GrowBuffer,
+    image_buffer: GrowBuffer,
+    below_image_buffer: GrowBuffer,
+    // Shaped text buffers keyed by their content so unchanged rows never get
+    // re-shaped. Position and clipping are applied per frame in `TextArea`.
+    shaped: HashMap<ShapedKey, ShapedEntry>,
+    frame: u64,
+    viewport_size: (u32, u32),
+}
+
+/// A vertex buffer kept alive across frames and resized only when a frame
+/// needs more room, so steady-state rendering performs no allocations.
+struct GrowBuffer {
+    buffer: wgpu::Buffer,
+    capacity: u64,
+    label: &'static str,
+    usage: BufferUsages,
+}
+
+impl GrowBuffer {
+    fn new(device: &Device, label: &'static str, usage: BufferUsages) -> Self {
+        let capacity = 4096;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage: usage | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity,
+            label,
+            usage,
+        }
+    }
+
+    fn write(&mut self, device: &Device, queue: &Queue, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let needed = bytes.len() as u64;
+        if needed > self.capacity {
+            let mut capacity = self.capacity.max(4096);
+            while capacity < needed {
+                capacity = capacity.saturating_mul(2);
+            }
+            self.capacity = capacity;
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: capacity,
+                usage: self.usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.buffer, 0, bytes);
+    }
+
+    fn slice(&self, len: u64) -> wgpu::BufferSlice<'_> {
+        self.buffer.slice(..len)
+    }
+}
+
+struct ShapedEntry {
+    buffer: Buffer,
+    last_used: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapedKey {
+    family: String,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    width_bits: Option<u32>,
+    spans: Vec<ShapedSpan>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapedSpan {
+    text: String,
+    color_bits: [u32; 4],
+    bold: bool,
+    italic: bool,
 }
 
 struct Offscreen {
@@ -422,6 +507,21 @@ impl Renderer {
             mono_family: "JetBrainsMono Nerd Font".to_string(),
             ui_family: "DejaVu Sans".to_string(),
             installed_cache: HashMap::new(),
+            quad_buffer: GrowBuffer::new(device, "darky quad instances", BufferUsages::VERTEX),
+            overlay_buffer: GrowBuffer::new(
+                device,
+                "darky overlay instances",
+                BufferUsages::VERTEX,
+            ),
+            image_buffer: GrowBuffer::new(device, "darky image instances", BufferUsages::VERTEX),
+            below_image_buffer: GrowBuffer::new(
+                device,
+                "darky background image instances",
+                BufferUsages::VERTEX,
+            ),
+            shaped: HashMap::new(),
+            frame: 0,
+            viewport_size: (0, 0),
         }
     }
 
@@ -637,60 +737,91 @@ impl Renderer {
         // Derive physical pixel rects for the full screen.
         let _ = &self.quad_layout;
 
-        // Prepare text buffers.
+        // Shape only text that changed since the previous frame. The cache
+        // key covers everything shaping depends on; position and clip stay
+        // in the per-frame TextArea.
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
+        if self.shaped.len() > 512 && frame % 120 == 0 {
+            self.shaped
+                .retain(|_, entry| frame.saturating_sub(entry.last_used) < 60);
+        }
         let mono_name = self.mono_family.clone();
         let ui_name = self.ui_family.clone();
         let mono_installed = self.is_installed(&mono_name);
         let ui_installed = self.is_installed(&ui_name);
-        let mut buffers: Vec<Buffer> = Vec::with_capacity(scene.texts.len());
+        let mut keys: Vec<ShapedKey> = Vec::with_capacity(scene.texts.len());
         for item in &scene.texts {
-            let family_name: &str = match item.family {
-                FontFamily::Mono => &mono_name,
-                FontFamily::Ui => &ui_name,
+            let (family_name, installed) = match item.family {
+                FontFamily::Mono => (&mono_name, mono_installed),
+                FontFamily::Ui => (&ui_name, ui_installed),
             };
-            let installed = match item.family {
-                FontFamily::Mono => mono_installed,
-                FontFamily::Ui => ui_installed,
+            let key = ShapedKey {
+                family: family_name.clone(),
+                font_size_bits: item.font_size.to_bits(),
+                line_height_bits: item.line_height.to_bits(),
+                width_bits: item.width.map(f32::to_bits),
+                spans: item
+                    .spans
+                    .iter()
+                    .map(|span| ShapedSpan {
+                        text: span.text.clone(),
+                        color_bits: span.color.map(f32::to_bits),
+                        bold: span.bold,
+                        italic: span.italic,
+                    })
+                    .collect(),
             };
-            let family = pick_family(family_name, installed, item.family == FontFamily::Mono);
-            let metrics = Metrics::new(item.font_size, item.line_height);
-            let mut buffer = Buffer::new(&mut self.font_system, metrics);
-            buffer.set_wrap(Wrap::None);
-            if let Some(w) = item.width {
-                buffer.set_size(Some(w), None);
+            if let Some(entry) = self.shaped.get_mut(&key) {
+                entry.last_used = frame;
             } else {
-                buffer.set_size(None, None);
+                let family = pick_family(family_name, installed, item.family == FontFamily::Mono);
+                let metrics = Metrics::new(item.font_size, item.line_height);
+                let mut buffer = Buffer::new(&mut self.font_system, metrics);
+                buffer.set_wrap(Wrap::None);
+                if let Some(w) = item.width {
+                    buffer.set_size(Some(w), None);
+                } else {
+                    buffer.set_size(None, None);
+                }
+                let default_attrs = Attrs::new().family(family);
+                let spans: Vec<(&str, Attrs)> = item
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        let mut attrs =
+                            Attrs::new().family(family).color(glyphon_color(span.color));
+                        if span.bold {
+                            attrs = attrs.weight(Weight(700));
+                        }
+                        if span.italic {
+                            attrs = attrs.style(Style::Italic);
+                        }
+                        (span.text.as_str(), attrs)
+                    })
+                    .collect();
+                buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
+                buffer.shape_until_scroll(&mut self.font_system, false);
+                self.shaped.insert(
+                    key.clone(),
+                    ShapedEntry {
+                        buffer,
+                        last_used: frame,
+                    },
+                );
             }
-            let default_attrs = Attrs::new().family(family);
-            let spans: Vec<(&str, Attrs)> = item
-                .spans
-                .iter()
-                .map(|span| {
-                    let mut attrs = Attrs::new().family(family).color(glyphon_color(span.color));
-                    if span.bold {
-                        attrs = attrs.weight(Weight(700));
-                    }
-                    if span.italic {
-                        attrs = attrs.style(Style::Italic);
-                    }
-                    (span.text.as_str(), attrs)
-                })
-                .collect();
-            buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
-            buffer.shape_until_scroll(&mut self.font_system, false);
-            buffers.push(buffer);
+            keys.push(key);
         }
-
-        self.viewport.update(queue, Resolution { width, height });
 
         let text_areas: Vec<TextArea> = scene
             .texts
             .iter()
-            .zip(buffers.iter())
-            .map(|(item, buffer)| {
+            .zip(keys.iter())
+            .filter_map(|(item, key)| {
+                let entry = self.shaped.get(key)?;
                 let clip = item.clip.unwrap_or((0.0, 0.0, width as f32, height as f32));
-                TextArea {
-                    buffer,
+                Some(TextArea {
+                    buffer: &entry.buffer,
                     left: item.x,
                     top: item.y,
                     scale: 1.0,
@@ -702,9 +833,14 @@ impl Renderer {
                     },
                     default_color: Color::rgb(255, 255, 255),
                     custom_glyphs: &[],
-                }
+                })
             })
             .collect();
+
+        if self.viewport_size != (width, height) {
+            self.viewport.update(queue, Resolution { width, height });
+            self.viewport_size = (width, height);
+        }
 
         let has_text = !scene.texts.is_empty();
         if has_text {
@@ -721,33 +857,21 @@ impl Renderer {
             }
         }
 
-        // Quad instance buffers.
-        let quad_instances: Vec<QuadInstance> =
-            scene.quads.iter().copied().map(quad_instance).collect();
-        let overlay_instances: Vec<QuadInstance> =
-            scene.overlays.iter().copied().map(quad_instance).collect();
-        let quad_buffer = if quad_instances.is_empty() {
-            None
-        } else {
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("darky quad instances"),
-                    contents: bytemuck::cast_slice(&quad_instances),
-                    usage: BufferUsages::VERTEX,
-                }),
-            )
-        };
-        let overlay_buffer = if overlay_instances.is_empty() {
-            None
-        } else {
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("darky overlay instances"),
-                    contents: bytemuck::cast_slice(&overlay_instances),
-                    usage: BufferUsages::VERTEX,
-                }),
-            )
-        };
+        // Reuse the persistent instance buffers; only upload when non-empty.
+        let quad_count = scene.quads.len() as u32;
+        if quad_count > 0 {
+            let quad_instances: Vec<QuadInstance> =
+                scene.quads.iter().copied().map(quad_instance).collect();
+            self.quad_buffer
+                .write(device, queue, bytemuck::cast_slice(&quad_instances));
+        }
+        let overlay_count = scene.overlays.len() as u32;
+        if overlay_count > 0 {
+            let overlay_instances: Vec<QuadInstance> =
+                scene.overlays.iter().copied().map(quad_instance).collect();
+            self.overlay_buffer
+                .write(device, queue, bytemuck::cast_slice(&overlay_instances));
+        }
 
         // Image instances (only those whose texture exists).
         let mut image_instances: Vec<ImageInstance> = Vec::new();
@@ -765,17 +889,34 @@ impl Renderer {
             });
             image_owners.push(draw.image_id);
         }
-        let image_buffer = if image_instances.is_empty() {
-            None
-        } else {
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("darky image instances"),
-                    contents: bytemuck::cast_slice(&image_instances),
-                    usage: BufferUsages::VERTEX,
-                }),
-            )
-        };
+        let image_count = image_instances.len() as u32;
+        if image_count > 0 {
+            self.image_buffer
+                .write(device, queue, bytemuck::cast_slice(&image_instances));
+        }
+
+        // Negative z-index placements: uploaded to their own buffer and
+        // drawn before the glyphs.
+        let mut below_instances: Vec<ImageInstance> = Vec::new();
+        let mut below_owners: Vec<u32> = Vec::new();
+        for draw in &scene.images_below {
+            if !self.images.contains_key(&draw.image_id) {
+                continue;
+            }
+            below_instances.push(ImageInstance {
+                pos: [draw.x, draw.y],
+                size: [draw.w, draw.h],
+                uv: draw.uv,
+                alpha: draw.alpha,
+                _pad: [0.0; 3],
+            });
+            below_owners.push(draw.image_id);
+        }
+        let below_count = below_instances.len() as u32;
+        if below_count > 0 {
+            self.below_image_buffer
+                .write(device, queue, bytemuck::cast_slice(&below_instances));
+        }
 
         let offscreen = self.offscreen.as_ref().expect("offscreen created");
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
@@ -803,18 +944,18 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            if let Some(buffer) = &quad_buffer {
+            if quad_count > 0 {
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..6, 0..quad_instances.len() as u32);
+                pass.set_vertex_buffer(0, self.quad_buffer.slice(0));
+                pass.draw(0..6, 0..quad_count);
             }
 
-            if let Some(buffer) = &image_buffer {
+            if below_count > 0 {
                 pass.set_pipeline(&self.image_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                for (index, owner) in image_owners.iter().enumerate() {
+                pass.set_vertex_buffer(0, self.below_image_buffer.slice(0));
+                for (index, owner) in below_owners.iter().enumerate() {
                     if let Some(gpu_image) = self.images.get(owner) {
                         pass.set_bind_group(1, &gpu_image.bind_group, &[]);
                         pass.draw(0..6, index as u32..index as u32 + 1);
@@ -831,11 +972,23 @@ impl Renderer {
                 }
             }
 
-            if let Some(buffer) = &overlay_buffer {
+            if image_count > 0 {
+                pass.set_pipeline(&self.image_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.image_buffer.slice(0));
+                for (index, owner) in image_owners.iter().enumerate() {
+                    if let Some(gpu_image) = self.images.get(owner) {
+                        pass.set_bind_group(1, &gpu_image.bind_group, &[]);
+                        pass.draw(0..6, index as u32..index as u32 + 1);
+                    }
+                }
+            }
+
+            if overlay_count > 0 {
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..6, 0..overlay_instances.len() as u32);
+                pass.set_vertex_buffer(0, self.overlay_buffer.slice(0));
+                pass.draw(0..6, 0..overlay_count);
             }
         }
 

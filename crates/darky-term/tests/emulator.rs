@@ -411,8 +411,15 @@ fn responses_queries_and_dcs() {
         "{response:?}"
     );
     t.feed(b"\x1bP+q544e\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1+r544E=6461726B79\x1b\\");
+    t.feed(b"\x1bP+q524742;5463;544e\x1b\\");
     let response = t.take_responses();
-    assert_eq!(response, b"\x1bP0+r\x1b\\");
+    // RGB -> 8/8/8, Tc is a boolean, unknown/other? Tn resolves too.
+    let text = String::from_utf8_lossy(&response).into_owned();
+    assert!(text.contains("\x1bP1+r524742=382F382F38\x1b\\"), "{text:?}");
+    assert!(text.contains("\x1bP1+r5463\x1b\\"), "{text:?}");
+    t.feed(b"\x1bP+q58595a\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP0+r58595A\x1b\\");
     t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], true);
     t.feed(b"\x1b[?996n");
     assert_eq!(t.take_responses(), b"\x1b[?996;2n");
@@ -810,6 +817,61 @@ fn wide_cells_never_leave_orphans_after_edits() {
     t.feed("z中".as_bytes());
     t.feed(b"\x1b[1;2H\x1b[K");
     assert_wide_consistent(&t);
+}
+
+#[test]
+fn xtgettcap_reports_implemented_capabilities() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1bP+q536D756C78\x1b\\");
+    let response = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    // Smulx (wavy underline) exposes a value.
+    assert!(response.starts_with("\x1bP1+r536D756C78="), "{response:?}");
+    t.feed(b"\x1bP+q544e\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1bP1+r544E=6461726B79\x1b\\");
+}
+
+#[test]
+fn decslrm_margins_bound_editing_and_cursor() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b[1;1H0123456789");
+    t.feed(b"\x1b[?69h\x1b[3;7s");
+    assert_eq!(t.cursor_position(), (2, 0));
+    t.feed(b"\x1b[?69$p");
+    let response = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert_eq!(response, "\x1b[?69;1$y");
+    // ICH inside the margins shifts only columns 3..7.
+    t.feed(b"\x1b[2@");
+    assert_eq!(row_text(&t, 0), "01  234789");
+    // EL 2 clears only the margins, keeping columns outside them.
+    t.feed(b"\x1b[1;1H\x1b[2K");
+    assert_eq!(row_text(&t, 0), "01     789");
+    // Cursor left/right clamp to the margins while active.
+    t.feed(b"\x1b[1;1H\x1b[C\x1b[D\x1b[D");
+    assert_eq!(t.cursor_position(), (2, 0));
+    t.feed(b"\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C");
+    assert_eq!(t.cursor_position(), (6, 0));
+    // CR returns to the left margin.
+    t.feed(b"\r");
+    assert_eq!(t.cursor_position(), (2, 0));
+    // Disabling ?69 restores the full width.
+    t.feed(b"\x1b[?69l\x1b[1;1H\x1b[2K");
+    assert_eq!(row_text(&t, 0), "");
+}
+
+#[test]
+fn decslrm_rejects_invalid_or_disabled_margins() {
+    let mut t = Terminal::new(10, 2, 10);
+    // Without ?69 the CSI s is treated as save-cursor, margins stay full.
+    t.feed(b"\x1b[1;1H\x1b[3;7sX");
+    assert_eq!(row_text(&t, 0), "X");
+    // Inverted margins are ignored.
+    t.feed(b"\x1b[?69h\x1b[7;3sY");
+    assert_eq!(row_text(&t, 0), "XY");
+    // Resize resets margins.
+    t.feed(b"\x1b[3;7s");
+    t.resize(10, 3);
+    t.feed(b"\x1b[1;1H\x1b[2K");
+    assert_eq!(row_text(&t, 0), "");
 }
 
 #[test]

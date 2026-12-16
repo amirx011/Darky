@@ -20,7 +20,7 @@ use i18n::{detect_lang, fmt_num, messages, Lang};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, HitAction, HitBox, MeasureCache, Rect, SliderKind, SplashInfo,
     UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
@@ -152,6 +152,13 @@ struct App {
     last_cols: usize,
     last_rows: usize,
     last_cell_px: (u32, u32),
+    config_stamp: Option<(SystemTime, u64)>,
+    next_config_poll: Instant,
+}
+
+fn config_stamp() -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(app_config::config_path()).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 fn effective_mono(config: &Config) -> String {
@@ -243,6 +250,7 @@ impl App {
             .unwrap_or_else(|| Config::defaults(&presets));
         let lang = detect_lang();
         let now = Instant::now();
+        let config_stamp = config_stamp();
 
         let mut splash = None;
         let mut save_dirty = false;
@@ -307,6 +315,8 @@ impl App {
             last_cols: 80,
             last_rows: 24,
             last_cell_px: (8, 16),
+            config_stamp,
+            next_config_poll: now + Duration::from_millis(500),
         }
     }
 
@@ -332,6 +342,30 @@ impl App {
         if let Err(err) = app_config::save_config(&json) {
             eprintln!("darky: could not save config: {err}");
         }
+        self.config_stamp = config_stamp();
+    }
+
+    /// Pick up edits to `config.json` (manual or from `darky-theme`) without
+    /// restarting the app.
+    fn poll_config(&mut self, now: Instant) -> bool {
+        if now < self.next_config_poll {
+            return false;
+        }
+        self.next_config_poll = now + Duration::from_millis(500);
+        if self.save_dirty {
+            return false;
+        }
+        let stamp = config_stamp();
+        if stamp == self.config_stamp {
+            return false;
+        }
+        self.config_stamp = stamp;
+        let Some(raw) = app_config::load_config() else {
+            return false;
+        };
+        self.config = Config::from_json(&raw, &self.presets);
+        self.apply_config();
+        true
     }
 
     fn blink_on(&self, now: Instant) -> bool {
@@ -2001,6 +2035,13 @@ impl ApplicationHandler for App {
                 wake = wake.min(deadline);
             }
         }
+
+        if self.save_deadline.is_none() && now >= self.next_config_poll {
+            if self.poll_config(now) {
+                self.request_redraw();
+            }
+        }
+        wake = wake.min(self.next_config_poll);
 
         if self.splash.is_some() {
             if self.splash.as_ref().unwrap().alpha(now).is_none() {

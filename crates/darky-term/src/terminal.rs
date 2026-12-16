@@ -152,6 +152,10 @@ pub struct Terminal {
     /// OSC 133 markers as absolute lines (scrollback + screen).
     pub prompt_markers: Vec<u64>,
     pub key_stack: Vec<Vec<u8>>,
+    /// DECSLRM state: left margin (inclusive) and right margin (exclusive).
+    slrm_enabled: bool,
+    left_margin: usize,
+    right_margin: usize,
 }
 
 const DEFAULT_FG: Rgb = [243, 247, 253];
@@ -218,6 +222,9 @@ impl Terminal {
             light_theme: false,
             prompt_markers: Vec::new(),
             key_stack: Vec::new(),
+            slrm_enabled: false,
+            left_margin: 0,
+            right_margin: cols,
         }
     }
 
@@ -274,6 +281,8 @@ impl Terminal {
         }
         self.cols = cols;
         self.rows = rows;
+        self.left_margin = 0;
+        self.right_margin = cols;
         self.primary.resize(cols, rows, &pen);
         self.alt.resize(cols, rows, &pen);
         self.tab_stops = (0..cols).map(|i| i % 8 == 0).collect();
@@ -499,13 +508,23 @@ impl Terminal {
             self.do_wrap();
         }
         let cols = self.cols;
+        let (left_m, right_m) = self.horizontal_margins();
         let x = self.active_screen().cursor_x;
-        if width == 2 && x + 2 > cols {
+        if x < left_m || x >= right_m {
+            let screen = self.active_screen_mut();
+            screen.cursor_x = if x < left_m {
+                left_m
+            } else {
+                right_m.saturating_sub(1)
+            };
+        }
+        let x = self.active_screen().cursor_x;
+        if width == 2 && x + 2 > right_m {
             if self.auto_wrap {
                 self.do_wrap();
             } else {
                 let screen = self.active_screen_mut();
-                screen.cursor_x = cols.saturating_sub(2);
+                screen.cursor_x = right_m.saturating_sub(2).max(left_m);
             }
         }
         let x = self.active_screen().cursor_x;
@@ -544,8 +563,8 @@ impl Terminal {
                 line.cells[x + width] = Cell::blank(&pen);
             }
             screen.cursor_x += width;
-            if screen.cursor_x >= cols {
-                screen.cursor_x = cols.saturating_sub(1);
+            if screen.cursor_x >= right_m {
+                screen.cursor_x = right_m.saturating_sub(1).min(cols.saturating_sub(1));
                 screen.wrap_next = auto_wrap;
             }
             line.wrapped = false;
@@ -634,10 +653,11 @@ impl Terminal {
 
     fn do_wrap(&mut self) {
         let y = self.active_screen().cursor_y;
+        let left = self.horizontal_margins().0;
         {
             let screen = self.active_screen_mut();
             screen.wrap_next = false;
-            screen.cursor_x = 0;
+            screen.cursor_x = left;
             if let Some(line) = screen.lines.get_mut(y) {
                 line.wrapped = true;
             }
@@ -762,8 +782,9 @@ impl Terminal {
                 self.mark_row(y);
             }
             0x0d => {
+                let left = self.horizontal_margins().0;
                 let s = self.active_screen_mut();
-                s.cursor_x = 0;
+                s.cursor_x = left;
                 s.wrap_next = false;
             }
             0x0e => {
@@ -826,6 +847,10 @@ impl Terminal {
         let top = self.active_screen().scroll_top;
         let bottom = self.active_screen().scroll_bottom.min(rows - 1);
         let (mut x, mut y) = (x.min(cols - 1), y.min(rows - 1));
+        let (left_m, right_m) = self.horizontal_margins();
+        if self.slrm_enabled {
+            x = x.clamp(left_m, right_m.saturating_sub(1));
+        }
         if origin {
             y = (y + top).min(bottom);
         }
@@ -845,7 +870,12 @@ impl Terminal {
         let rows = self.rows;
         let top = self.active_screen().scroll_top;
         let bottom = self.active_screen().scroll_bottom.min(rows - 1);
-        let nx = (x as i32 + dx).clamp(0, cols.saturating_sub(1) as i32) as usize;
+        let (left_m, right_m) = self.horizontal_margins();
+        let nx = if self.slrm_enabled {
+            (x as i32 + dx).clamp(left_m as i32, right_m.saturating_sub(1) as i32) as usize
+        } else {
+            (x as i32 + dx).clamp(0, cols.saturating_sub(1) as i32) as usize
+        };
         let mut ny = (y as i32 + dy).clamp(0, rows.saturating_sub(1) as i32) as usize;
         if ny < top {
             ny = top;
@@ -888,6 +918,18 @@ impl Terminal {
             s.cursor_y = 0;
             s.pen = Pen::default();
             s.wrap_next = false;
+        }
+    }
+
+    /// Active horizontal margins as `(left, right)` with right exclusive.
+    fn horizontal_margins(&self) -> (usize, usize) {
+        if self.slrm_enabled
+            && self.left_margin < self.right_margin
+            && self.right_margin <= self.cols
+        {
+            (self.left_margin, self.right_margin)
+        } else {
+            (0, self.cols)
         }
     }
 
@@ -964,11 +1006,11 @@ impl Terminal {
 
     fn erase_line(&mut self, mode: u16) {
         let (x, y) = self.cursor_position();
-        let cols = self.cols;
+        let (left, right) = self.horizontal_margins();
         match mode {
-            0 => self.erase_cells(y, x, cols),
-            1 => self.erase_cells(y, 0, x + 1),
-            2 => self.erase_cells(y, 0, cols),
+            0 => self.erase_cells(y, x.max(left), right),
+            1 => self.erase_cells(y, left, (x + 1).min(right)),
+            2 => self.erase_cells(y, left, right),
             _ => {}
         }
     }
@@ -1036,6 +1078,9 @@ impl Terminal {
         self.mouse_mode = MouseMode::Off;
         self.mouse_encoding = MouseEncoding::X10;
         self.kitty_keyboard = KittyKeyboardState::default();
+        self.slrm_enabled = false;
+        self.left_margin = 0;
+        self.right_margin = cols;
         self.graphics.clear();
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
@@ -1070,6 +1115,9 @@ impl Terminal {
         self.active_screen_mut().scroll_top = 0;
         self.active_screen_mut().scroll_bottom = self.rows - 1;
         self.active_screen_mut().saved_cursor = None;
+        self.slrm_enabled = false;
+        self.left_margin = 0;
+        self.right_margin = self.cols;
     }
 
     pub(crate) fn esc_dispatch(&mut self, intermediates: &[u8], final_byte: u8) {
@@ -1188,19 +1236,22 @@ impl Terminal {
                 // ICH
                 let count = p(0, 1);
                 let (x, y) = self.cursor_position();
-                let cols = self.cols;
+                let (left, right) = self.horizontal_margins();
                 let pen = self.erase_pen();
                 let screen = self.active_screen_mut();
                 if let Some(line) = screen.lines.get_mut(y) {
                     let len = line.cells.len();
-                    let limit = cols.min(len).saturating_sub(count);
-                    if x < limit {
+                    let right = right.min(len);
+                    let left = left.min(right);
+                    let limit = right.saturating_sub(count).max(left);
+                    if x >= left && x < limit {
                         let shifted = line.cells[x..limit].to_vec();
                         line.cells[x + count..limit + count].clone_from_slice(&shifted);
                     }
-                    let blank_end = (x + count).min(cols).min(len);
-                    if x < blank_end {
-                        for cell in &mut line.cells[x..blank_end] {
+                    let blank_start = x.max(left);
+                    let blank_end = (x.saturating_add(count)).min(right);
+                    if blank_start < blank_end {
+                        for cell in &mut line.cells[blank_start..blank_end] {
                             *cell = Cell::blank(&pen);
                         }
                     }
@@ -1291,12 +1342,15 @@ impl Terminal {
                 // DCH
                 let count = p(0, 1);
                 let (x, y) = self.cursor_position();
-                let cols = self.cols;
+                let (left, right) = self.horizontal_margins();
                 let pen = self.erase_pen();
                 let screen = self.active_screen_mut();
                 if let Some(line) = screen.lines.get_mut(y) {
-                    for i in x..cols {
-                        line.cells[i] = if i + count < cols {
+                    let len = line.cells.len();
+                    let right = right.min(len);
+                    let start = x.max(left.min(right));
+                    for i in start..right {
+                        line.cells[i] = if i + count < right {
                             line.cells[i + count].clone()
                         } else {
                             Cell::blank(&pen)
@@ -1317,7 +1371,8 @@ impl Terminal {
             b'X' => {
                 let count = p(0, 1);
                 let (x, y) = self.cursor_position();
-                let end = (x + count).min(self.cols);
+                let (_, right) = self.horizontal_margins();
+                let end = (x + count).min(right);
                 self.erase_cells(y, x, end);
             }
             b'Z' => self.tab_backward(p(0, 1)),
@@ -1459,7 +1514,28 @@ impl Terminal {
                 }
             }
             b's' => {
-                if params.is_empty() && intermediates.is_empty() {
+                if intermediates.is_empty() && self.slrm_enabled && !params.is_empty() {
+                    // DECSLRM: CSI Pl ; Pr s (1-based, inclusive).
+                    let left =
+                        params.first().and_then(|g| g.first()).copied().unwrap_or(0) as usize;
+                    let right =
+                        params.get(1).and_then(|g| g.first()).copied().unwrap_or(0) as usize;
+                    let left = if left == 0 { 1 } else { left };
+                    let right = if right == 0 {
+                        self.cols
+                    } else {
+                        right.min(self.cols)
+                    };
+                    if left < right && right <= self.cols {
+                        let left0 = left - 1;
+                        self.left_margin = left0;
+                        self.right_margin = right;
+                        let s = self.active_screen_mut();
+                        s.cursor_x = left0;
+                        s.cursor_y = 0;
+                        s.wrap_next = false;
+                    }
+                } else if params.is_empty() && intermediates.is_empty() {
                     self.save_cursor();
                 }
             }
@@ -1617,6 +1693,7 @@ impl Terminal {
         match mode {
             1 => on(self.app_cursor_keys),
             6 => on(self.active_screen().origin_mode),
+            69 => on(self.slrm_enabled),
             7 => on(self.auto_wrap),
             12 => on(self.cursor_blink),
             25 => on(self.cursor_visible),
@@ -1661,6 +1738,13 @@ impl Terminal {
                 s.wrap_next = false;
             }
             7 => self.auto_wrap = on,
+            69 => {
+                self.slrm_enabled = on;
+                if !on {
+                    self.left_margin = 0;
+                    self.right_margin = self.cols;
+                }
+            }
             12 => self.cursor_blink = on,
             25 => self.cursor_visible = on,
             47 => {
@@ -2040,9 +2124,35 @@ impl Terminal {
     }
 
     pub(crate) fn dcs_dispatch(&mut self, bytes: &[u8]) {
-        if bytes.starts_with(b"+q") {
-            // XTGETTCAP: Darky does not expose terminfo capabilities.
-            self.responses.extend_from_slice(b"\x1bP0+r\x1b\\");
+        if let Some(query) = bytes.strip_prefix(b"+q") {
+            // XTGETTCAP: names and values are hex encoded, one reply per name.
+            for name_hex in query.split(|b| *b == b';').filter(|part| !part.is_empty()) {
+                let Some(name) = decode_hex(name_hex) else {
+                    self.responses.extend_from_slice(b"\x1bP0+r\x1b\\");
+                    continue;
+                };
+                let upper = String::from_utf8_lossy(&name).to_ascii_uppercase();
+                match xtgettcap_value(&upper) {
+                    Some(Some(value)) => {
+                        self.responses.extend_from_slice(b"\x1bP1+r");
+                        self.responses.extend_from_slice(&encode_hex(&name));
+                        self.responses.push(b'=');
+                        self.responses
+                            .extend_from_slice(&encode_hex(value.as_bytes()));
+                        self.responses.extend_from_slice(b"\x1b\\");
+                    }
+                    Some(None) => {
+                        self.responses.extend_from_slice(b"\x1bP1+r");
+                        self.responses.extend_from_slice(&encode_hex(&name));
+                        self.responses.extend_from_slice(b"\x1b\\");
+                    }
+                    None => {
+                        self.responses.extend_from_slice(b"\x1bP0+r");
+                        self.responses.extend_from_slice(&encode_hex(&name));
+                        self.responses.extend_from_slice(b"\x1b\\");
+                    }
+                }
+            }
         }
     }
 
@@ -2106,6 +2216,51 @@ fn line_is_blank(line: &Line) -> bool {
     line.cells
         .iter()
         .all(|c| c.ch == ' ' && c.extra.is_none() && c.bg == Color::Default)
+}
+
+fn decode_hex(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(nibble(bytes[i])? << 4 | nibble(bytes[i + 1])?);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn encode_hex(bytes: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize]);
+        out.push(DIGITS[(byte & 0x0f) as usize]);
+    }
+    out
+}
+
+/// XTGETTCAP answers for capabilities Darky really implements. `Some(None)`
+/// is a true boolean capability, `Some(Some(value))` a string/number one.
+fn xtgettcap_value(name: &str) -> Option<Option<&'static str>> {
+    match name {
+        "TN" => Some(Some("darky")),
+        "CY" => Some(None),
+        "RGB" => Some(Some("8/8/8")),
+        "TC" => Some(None),
+        "SYNC" => Some(None),
+        "SMULX" => Some(Some("\x1b[4:%p1%dm")),
+        "SETULC" => Some(Some("\x1b[58:2::%p1%d:%p2%d:%p3%dm")),
+        "CO" | "COLORS" => Some(Some("256")),
+        _ => None,
+    }
 }
 
 /// A width-2 cell must be followed by its spacer and a spacer must be
