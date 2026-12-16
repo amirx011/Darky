@@ -149,9 +149,7 @@ fn major_minor(version: &str) -> Option<(i32, i32)> {
 
 fn version_at_least(version: &str, required: (i32, i32)) -> bool {
     match major_minor(version) {
-        Some((major, minor)) => {
-            major > required.0 || (major == required.0 && minor >= required.1)
-        }
+        Some((major, minor)) => major > required.0 || (major == required.0 && minor >= required.1),
         None => false,
     }
 }
@@ -349,7 +347,9 @@ pub fn theme_konsole(pal: &Palette, _opacity: &str) {
     if scheme.is_file() {
         let mut installed = false;
         for src in app::darky_glob(&themes, ".colorscheme") {
-            let Some(name) = src.file_name() else { continue };
+            let Some(name) = src.file_name() else {
+                continue;
+            };
             let dest = dir.join(name);
             let tmp = app::tmp_suffix(&dest, ".darky-tmp");
             if app::copy_file(&src, &tmp) && fs::rename(&tmp, &dest).is_ok() {
@@ -359,10 +359,7 @@ pub fn theme_konsole(pal: &Palette, _opacity: &str) {
             }
         }
         if installed {
-            app::success(&format!(
-                "Konsole: {} colour scheme installed.",
-                pal.name
-            ));
+            app::success(&format!("Konsole: {} colour scheme installed.", pal.name));
         } else {
             app::warn(&format!(
                 "Konsole: could not install {}.colorscheme.",
@@ -382,10 +379,7 @@ pub fn theme_konsole(pal: &Palette, _opacity: &str) {
             }
         }
         if installed {
-            app::success(&format!(
-                "Konsole: {} colour scheme installed.",
-                pal.name
-            ));
+            app::success(&format!("Konsole: {} colour scheme installed.", pal.name));
         } else {
             app::warn(&format!(
                 "Konsole: could not install {}.colorscheme.",
@@ -652,16 +646,12 @@ fn alacritty_ensure_general_import(path: &Path, import_path: &str) -> bool {
     let mut general: Option<(usize, usize)> = None;
     for (index, line) in lines.iter().enumerate() {
         if let Some(header) = gen_hdr {
-            if index > header
-                && sections[index] == "[general]"
-                && is_import_start(line, false)
-            {
+            if index > header && sections[index] == "[general]" && is_import_start(line, false) {
                 general = Some((index, toml_statement_end(&lines, index)));
                 break;
             }
         }
-        if line.starts_with("general.import") {
-            let rest = &line["general.import".len()..];
+        if let Some(rest) = line.strip_prefix("general.import") {
             if rest.trim_start().starts_with('=') {
                 general = Some((index, toml_statement_end(&lines, index)));
                 break;
@@ -804,8 +794,7 @@ pub fn theme_alacritty(pal: &Palette, opacity: &str) {
 
     // Alacritty 0.14+: import belongs to the [general] table.
     if general {
-        if !alacritty_has_top_level_import(&main_cfg)
-            && app::file_contains(&main_cfg, "darky.toml")
+        if !alacritty_has_top_level_import(&main_cfg) && app::file_contains(&main_cfg, "darky.toml")
         {
             app::success("Alacritty: theme already imported via [general].import.");
             return;
@@ -848,7 +837,10 @@ pub fn theme_alacritty(pal: &Palette, opacity: &str) {
     } else {
         // No import yet: it has to be a top-level key, so put it first.
         let content = app::read_lossy(&main_cfg);
-        if write_text(&main_cfg, &format!("import = [\"{import_path}\"]\n\n{content}")) {
+        if write_text(
+            &main_cfg,
+            &format!("import = [\"{import_path}\"]\n\n{content}"),
+        ) {
             app::success("Alacritty: theme imported into alacritty.toml.");
         } else {
             app::warn(&format!(
@@ -952,8 +944,7 @@ pub fn theme_wezterm(pal: &Palette, opacity: &str) {
     write_wezterm_hook(&dir);
 
     // One single line is prepended, so it is trivial to remove again.
-    let hook_line =
-        "dofile(os.getenv('HOME') .. '/.config/wezterm/darky-hook.lua') -- Darky theme";
+    let hook_line = "dofile(os.getenv('HOME') .. '/.config/wezterm/darky-hook.lua') -- Darky theme";
     if prepend_line(&cfg, hook_line) {
         app::success("WezTerm: theme written and hooked into wezterm.lua.");
     } else {
@@ -976,7 +967,11 @@ pub fn theme_ghostty(pal: &Palette, opacity: &str) {
     ];
     for index in 0..8 {
         lines.push(format!("palette = {index}=#{}", pal.colors[index]));
-        lines.push(format!("palette = {}=#{}", index + 8, pal.colors[index + 8]));
+        lines.push(format!(
+            "palette = {}=#{}",
+            index + 8,
+            pal.colors[index + 8]
+        ));
     }
     lines.push(format!("font-family = {font}"));
     lines.push("font-size = 11".to_string());
@@ -1045,11 +1040,11 @@ pub fn theme_foot(pal: &Palette, opacity: &str) {
     if foot_supports_blur() {
         lines.push("blur=yes".to_string());
     }
-    for index in 0..8 {
-        lines.push(format!("regular{index}={}", pal.colors[index]));
+    for (index, color) in pal.colors.iter().take(8).enumerate() {
+        lines.push(format!("regular{index}={color}"));
     }
-    for index in 0..8 {
-        lines.push(format!("bright{index}={}", pal.colors[index + 8]));
+    for (index, color) in pal.colors.iter().skip(8).take(8).enumerate() {
+        lines.push(format!("bright{index}={color}"));
     }
     lines.push("[main]".to_string());
     lines.push(format!("font={font}:size=11"));
@@ -1141,9 +1136,8 @@ pub fn theme_blackbox(pal: &Palette, _opacity: &str) {
                 .contains("com.raggesilver.blackbox")
         {
             flavor = "flatpak";
-            schemes_dir = app::home().join(
-                ".var/app/com.raggesilver.BlackBox/data/blackbox/schemes",
-            );
+            schemes_dir =
+                app::home().join(".var/app/com.raggesilver.BlackBox/data/blackbox/schemes");
             gs = vec![
                 "flatpak".to_string(),
                 "run".to_string(),
@@ -1208,10 +1202,10 @@ pub fn theme_blackbox(pal: &Palette, _opacity: &str) {
         ],
     );
 
-    let dark = gs_capture(&gs, &["get", "com.raggesilver.BlackBox", "theme-dark"])
-        .replace('\'', "");
-    let light = gs_capture(&gs, &["get", "com.raggesilver.BlackBox", "theme-light"])
-        .replace('\'', "");
+    let dark =
+        gs_capture(&gs, &["get", "com.raggesilver.BlackBox", "theme-dark"]).replace('\'', "");
+    let light =
+        gs_capture(&gs, &["get", "com.raggesilver.BlackBox", "theme-light"]).replace('\'', "");
     if dark == pal.name && light == pal.name {
         app::success(&format!("BlackBox: {} set as the active theme.", pal.name));
     } else {
@@ -1345,43 +1339,25 @@ pub fn theme_tilix(pal: &Palette, _opacity: &str) {
 
     let _ = command_quiet(
         "gsettings",
-        &[
-            "set",
-            &path,
-            "foreground-color",
-            &format!("'#{}'", pal.fg),
-        ],
+        &["set", &path, "foreground-color", &format!("'#{}'", pal.fg)],
     );
     let _ = command_quiet(
         "gsettings",
-        &[
-            "set",
-            &path,
-            "background-color",
-            &format!("'#{}'", pal.bg),
-        ],
+        &["set", &path, "background-color", &format!("'#{}'", pal.bg)],
     );
     let _ = command_quiet("gsettings", &["set", &path, "palette", &palette]);
     let _ = command_quiet("gsettings", &["set", &path, "use-theme-colors", "false"]);
     // Tilix stores transparency as percent transparent: 12 => 88% opacity.
     let _ = command_quiet(
         "gsettings",
-        &[
-            "set",
-            &path,
-            "background-transparency-percent",
-            "int32 12",
-        ],
+        &["set", &path, "background-transparency-percent", "int32 12"],
     );
 
     let background = command_capture("gsettings", &["get", &path, "background-color"])
         .replace('\'', "")
         .to_ascii_lowercase();
     if background == format!("#{}", pal.bg.to_ascii_lowercase()) {
-        app::success(&format!(
-            "Tilix: {} applied to profile {uuid}.",
-            pal.name
-        ));
+        app::success(&format!("Tilix: {} applied to profile {uuid}.", pal.name));
     } else {
         app::warn("Tilix: scheme written but the profile colours could not be set.");
     }
@@ -1441,7 +1417,10 @@ pub fn theme_gnome_terminal(pal: &Palette, _opacity: &str) {
             format!("'#{}'", pal.bg),
         ),
         (format!("{base}/:{uuid}/palette"), palette),
-        (format!("{base}/:{uuid}/use-theme-colors"), "false".to_string()),
+        (
+            format!("{base}/:{uuid}/use-theme-colors"),
+            "false".to_string(),
+        ),
         (format!("{base}/:{uuid}/bold-is-bright"), "true".to_string()),
         (
             format!("{base}/:{uuid}/background-transparency-percent"),
@@ -1525,10 +1504,7 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
     );
     if write_text(&preset, &content) {
         app::remove_darky_glob(&dir, ".desktop", Some(&preset));
-        app::success(&format!(
-            "XFCE4-terminal: {} preset installed.",
-            pal.name
-        ));
+        app::success(&format!("XFCE4-terminal: {} preset installed.", pal.name));
     } else {
         app::warn("XFCE4-terminal: could not write the colour preset.");
         return;
@@ -1552,10 +1528,7 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
         "color-palette",
     ] {
         let (_, value) = xfconf_get(&format!("/{property}"));
-        let joined = value
-            .lines()
-            .collect::<Vec<_>>()
-            .join(";");
+        let joined = value.lines().collect::<Vec<_>>().join(";");
         let key = format!("XFCE_PREV_{}", property.replace('-', "_"));
         extra_save(&key, &joined);
     }
@@ -1574,18 +1547,8 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
     }
 
     xfconf_set(&["-p", "/color-foreground", "-s", &format!("#{}", pal.fg)]);
-    xfconf_set(&[
-        "-p",
-        "/color-background",
-        "-s",
-        &format!("#{}", pal.bg),
-    ]);
-    xfconf_set(&[
-        "-p",
-        "/color-cursor",
-        "-s",
-        &format!("#{}", pal.cursor),
-    ]);
+    xfconf_set(&["-p", "/color-background", "-s", &format!("#{}", pal.bg)]);
+    xfconf_set(&["-p", "/color-cursor", "-s", &format!("#{}", pal.cursor)]);
 
     // Glass look: transparent background mode + 88% opacity ("darkness").
     if has_mode {
@@ -1629,10 +1592,7 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
         extra_save("XFCE_PALETTE_TYPE", "array");
         // Older versions use a string array: rebuild it.
         xfconf_set(&["-p", "/color-palette", "-r"]);
-        let mut args: Vec<String> = vec![
-            "-p".to_string(),
-            "/color-palette".to_string(),
-        ];
+        let mut args: Vec<String> = vec!["-p".to_string(), "/color-palette".to_string()];
         for color in &pal.colors {
             args.push("-t".to_string());
             args.push("string".to_string());
@@ -1731,10 +1691,7 @@ pub fn theme_terminator(pal: &Palette, opacity: &str) {
         ));
         app::info("Terminator: open a new window to see the colours.");
     } else {
-        app::warn(&format!(
-            "Terminator: could not update {}.",
-            cfg.display()
-        ));
+        app::warn(&format!("Terminator: could not update {}.", cfg.display()));
     }
 }
 
@@ -1952,7 +1909,7 @@ pub fn run_terminal_writers(terminals: &[String], pal: &Palette, opacity: &str) 
     let mut writers: Vec<&str> = Vec::new();
     for terminal in terminals {
         let writer = theme::writer_alias(terminal);
-        if !writers.iter().any(|existing| *existing == writer) {
+        if !writers.contains(&writer) {
             writers.push(writer);
         }
     }
@@ -1960,9 +1917,7 @@ pub fn run_terminal_writers(terminals: &[String], pal: &Palette, opacity: &str) 
     for writer in writers {
         match writer_for(writer) {
             Some(function) => function(pal, opacity),
-            None => app::warn(&format!(
-                "No theme writer for '{writer}'. Skipping."
-            )),
+            None => app::warn(&format!("No theme writer for '{writer}'. Skipping.")),
         }
     }
 }
@@ -1971,10 +1926,7 @@ pub fn run_terminal_writers(terminals: &[String], pal: &Palette, opacity: &str) 
 /// installed terminal. Returns whether any terminal was themed.
 pub fn install_terminal_theme(terminals: &[String], pal: &Palette, opacity: &str) -> bool {
     println!();
-    println!(
-        "{}{}Step 3: Terminal Theme{}",
-        app::BOLD, "━━━ ", app::RESET
-    );
+    println!("{}━━━ Step 3: Terminal Theme{}", app::BOLD, app::RESET);
     if terminals.is_empty() {
         app::warn("No supported terminal found (konsole/kitty/alacritty/wezterm/foot/ghostty/blackbox/tilix/gnome-terminal/xfce4-terminal/terminator/xterm).");
         app::warn("Skipping terminal theme.");

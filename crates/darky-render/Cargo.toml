@@ -1,12 +1,14 @@
 [package]
 name = "darky-render"
 version = "0.2.0"
+rust-version = "1.90"
 edition = "2021"
 description = "Native wgpu/glyphon terminal renderer for Darky"
 license = "MIT"
 
 [dependencies]
 darky-term = { path = "../darky-term" }
+bytemuck = { version = "1", features = ["derive"] }
 glyphon = "0.12"
 wgpu = "30"
 serde = { version = "1", features = ["derive"] }

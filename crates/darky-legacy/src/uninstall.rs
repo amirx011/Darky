@@ -112,7 +112,10 @@ fn remove_matching_where(path: &Path, pred: impl Fn(&str) -> bool) -> bool {
 }
 
 fn has_line_starting_with(path: &Path, prefix: &str) -> bool {
-    path.is_file() && app::lines_of(path).iter().any(|line| line.starts_with(prefix))
+    path.is_file()
+        && app::lines_of(path)
+            .iter()
+            .any(|line| line.starts_with(prefix))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -141,7 +144,11 @@ fn spawn_detached(program: &str) -> bool {
 /// package and Darky's glass rules), then reconfigure KWin live.
 pub fn remove_rounded_corners() -> bool {
     println!();
-    println!("{}━━━ Step 1: KDE Rounded Corners ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 1: KDE Rounded Corners ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
 
     let kwc = if app::cmd_exists("kwriteconfig6") {
         Some("kwriteconfig6")
@@ -203,20 +210,19 @@ pub fn remove_rounded_corners() -> bool {
     kwin::remove_kwin_glass();
 
     // Leftover COPR package from an older version of this installer.
-    if manager() == "dnf" && distro::pkg_installed(&manager(), "kwin-effect-roundcorners") {
-        if app::ask("  Remove the leftover 'kwin-effect-roundcorners' package?") {
-            if distro::remove_pkg(&manager(), "kwin-effect-roundcorners") {
-                app::success("kwin-effect-roundcorners removed.");
-            } else {
-                app::warn("Could not remove kwin-effect-roundcorners.");
-            }
+    if manager() == "dnf"
+        && distro::pkg_installed(&manager(), "kwin-effect-roundcorners")
+        && app::ask("  Remove the leftover 'kwin-effect-roundcorners' package?")
+    {
+        if distro::remove_pkg(&manager(), "kwin-effect-roundcorners") {
+            app::success("kwin-effect-roundcorners removed.");
+        } else {
+            app::warn("Could not remove kwin-effect-roundcorners.");
         }
     }
 
     for bus in ["qdbus", "qdbus6"] {
-        if app::cmd_exists(bus)
-            && app::run_quiet(bus, &["org.kde.KWin", "/KWin", "reconfigure"])
-        {
+        if app::cmd_exists(bus) && app::run_quiet(bus, &["org.kde.KWin", "/KWin", "reconfigure"]) {
             app::success("KWin reconfigured live.");
             break;
         }
@@ -291,8 +297,7 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
     }
 
     // Konsole — every Darky colour scheme (blue/orange/purple/green) + profile.
-    if konsole_dir.join("Darky.profile").is_file()
-        || has_darky_files(&konsole_dir, ".colorscheme")
+    if konsole_dir.join("Darky.profile").is_file() || has_darky_files(&konsole_dir, ".colorscheme")
     {
         let _ = fs::remove_file(konsole_dir.join("Darky.profile"));
         remove_darky_files(&konsole_dir, ".colorscheme");
@@ -349,9 +354,7 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
         if wcfg.is_file() {
             let meaningful = app::lines_of(&wcfg).iter().any(|line| {
                 let trimmed = line.trim();
-                !trimmed.is_empty()
-                    && !trimmed.starts_with("--")
-                    && !is_wezterm_stub(trimmed)
+                !trimmed.is_empty() && !trimmed.starts_with("--") && !is_wezterm_stub(trimmed)
             });
             if !meaningful {
                 let _ = fs::remove_file(&wcfg);
@@ -437,9 +440,7 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
         }
     }
     // Without a saved snapshot, at least stop pointing at the deleted scheme.
-    if !blackbox_flat_removed
-        && extra("BLACKBOX_FLAVOR").is_empty()
-        && app::cmd_exists("gsettings")
+    if !blackbox_flat_removed && extra("BLACKBOX_FLAVOR").is_empty() && app::cmd_exists("gsettings")
     {
         app::run_quiet(
             "gsettings",
@@ -607,8 +608,7 @@ pub fn remove_starship_inner(force_confirm: bool) -> bool {
             }
             // Try without sudo first: user-local installs don't need it.
             let removed = fs::remove_file(&bin).is_ok();
-            let removed = removed
-                || app::run_quiet("sudo", &["rm", "-f", &bin.to_string_lossy()]);
+            let removed = removed || app::run_quiet("sudo", &["rm", "-f", &bin.to_string_lossy()]);
             if removed {
                 app::success(&format!("Removed binary: {}", bin.display()));
             } else {
@@ -621,11 +621,7 @@ pub fn remove_starship_inner(force_confirm: bool) -> bool {
     // `# Darky`-tagged lines are definitely ours. Untagged ones are removed too
     // unless Starship existed before Darky: then the user's own init line must
     // survive, because uninstall keeps the binary in that case.
-    for rc in [
-        home.join(".bashrc"),
-        home.join(".zshrc"),
-        fish_rc.clone(),
-    ] {
+    for rc in [home.join(".bashrc"), home.join(".zshrc"), fish_rc.clone()] {
         if !rc.is_file() {
             continue;
         }
@@ -668,7 +664,11 @@ pub fn remove_darky_cli() -> bool {
 /// [`remove_darky_cli`] with the confirmation prompt optionally skipped.
 pub fn remove_darky_cli_inner(force_confirm: bool) -> bool {
     println!();
-    println!("{}━━━ Step 4b: darky-theme command ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 4b: darky-theme command ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
 
     let home = app::home();
     let lib = home.join(".local/share/darky");
@@ -702,8 +702,7 @@ pub fn remove_darky_cli_inner(force_confirm: bool) -> bool {
         return true;
     }
 
-    if !force_confirm
-        && !app::ask("  Remove the darky command and its ~/.local/share/darky files?")
+    if !force_confirm && !app::ask("  Remove the darky command and its ~/.local/share/darky files?")
     {
         app::warn("Skipped darky command removal.");
         return true;
@@ -741,7 +740,11 @@ pub fn remove_darky_configs() -> bool {
 /// [`remove_darky_configs`] with the confirmation prompt optionally skipped.
 pub fn remove_darky_configs_inner(force_confirm: bool) -> bool {
     println!();
-    println!("{}━━━ Step 4: Darky Config Files ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 4: Darky Config Files ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
 
     let home = app::home();
     let ffdir = home.join(".config/fastfetch");
@@ -788,12 +791,8 @@ pub fn remove_darky_configs_inner(force_confirm: bool) -> bool {
     // installer snapshots each file it overwrites, so restore all three.
     for name in ["config.jsonc", "config-startup.jsonc", "bat.txt"] {
         let backup = ffdir.join(format!("{name}.darky-backup"));
-        if backup.is_file() {
-            if fs::rename(&backup, ffdir.join(name)).is_ok() {
-                app::success(&format!(
-                    "Previous {name} restored (ml4w or other setup)."
-                ));
-            }
+        if backup.is_file() && fs::rename(&backup, ffdir.join(name)).is_ok() {
+            app::success(&format!("Previous {name} restored (ml4w or other setup)."));
         }
     }
 
@@ -852,7 +851,10 @@ pub fn remove_darky_terminal(force_confirm: bool) -> bool {
         if fs::rename(&backup, &cfg).is_ok() {
             app::success("Previous Darky config restored.");
         } else {
-            app::warn(&format!("Could not restore {}.darky-backup.", cfg.display()));
+            app::warn(&format!(
+                "Could not restore {}.darky-backup.",
+                cfg.display()
+            ));
         }
     } else {
         // rmdir semantics: only remove it when nothing else lives there.
@@ -904,13 +906,15 @@ pub fn restore_terminal_setup() -> bool {
     }
 
     let prev = state::state_get("CURRENT_TERMINAL");
-    let prev = if prev.is_empty() { "unknown".into() } else { prev };
+    let prev = if prev.is_empty() {
+        "unknown".into()
+    } else {
+        prev
+    };
     app::info(&format!("Previous terminal: {prev}"));
 
     if !app::ask("  Restore your previous terminal setup?") {
-        app::warn(
-            "Skipped terminal restore. The saved state is kept in ~/.config/darky-backup.",
-        );
+        app::warn("Skipped terminal restore. The saved state is kept in ~/.config/darky-backup.");
         KEEP_STATE.store(true, Ordering::Relaxed);
         return true;
     }
@@ -989,7 +993,11 @@ pub fn restore_only() -> bool {
     }
 
     let prev = state::state_get("CURRENT_TERMINAL");
-    let prev = if prev.is_empty() { "unknown".into() } else { prev };
+    let prev = if prev.is_empty() {
+        "unknown".into()
+    } else {
+        prev
+    };
     app::info(&format!("Saved previous terminal: {prev}"));
     app::info(&format!("Saved at: {}", state::state_get("SAVED_AT")));
 
@@ -1149,10 +1157,7 @@ fn find_darky_quoted(s: &str) -> Option<(usize, usize)> {
     while let Some(pos) = s[idx..].find('"') {
         let start = idx + pos;
         let after = start + 1;
-        let Some(rel) = s[after..].find('"') else {
-            return None;
-        };
-        let end = after + rel;
+        let end = after + s[after..].find('"')?;
         if s[after..end].ends_with("darky.toml") {
             return Some((start, end));
         }
@@ -1207,8 +1212,7 @@ fn is_wezterm_stub(line: &str) -> bool {
     }
     let bytes = inner.as_bytes();
     let quote = bytes[0];
-    (quote == b'"' || quote == b'\'' || quote == b'.')
-        && &inner[1..inner.len() - 1] == "wezterm"
+    (quote == b'"' || quote == b'\'' || quote == b'.') && &inner[1..inner.len() - 1] == "wezterm"
 }
 
 /// `^URxvt[*]font:[[:space:]]*xft:JetBrains Mono`

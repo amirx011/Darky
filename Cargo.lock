@@ -359,7 +359,6 @@ name = "darky"
 version = "0.2.0"
 dependencies = [
  "arboard",
- "base64",
  "darky-core",
  "darky-render",
  "darky-term",
@@ -374,9 +373,7 @@ dependencies = [
 name = "darky-core"
 version = "0.2.0"
 dependencies = [
- "base64",
  "portable-pty",
- "serde",
  "serde_json",
 ]
 
@@ -391,6 +388,7 @@ dependencies = [
 name = "darky-render"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "darky-term",
  "glyphon",
  "serde",

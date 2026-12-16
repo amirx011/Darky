@@ -19,8 +19,8 @@ use wgpu::{
     LoadOp, MultisampleState, Operations, PipelineCompilationOptions, PipelineLayoutDescriptor,
     PrimitiveState, PrimitiveTopology, Queue, RenderPassColorAttachment, RenderPassDescriptor,
     RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, SurfaceConfiguration,
-    SurfaceColorSpace, Texture, TextureDescriptor, TextureDimension, TextureFormat,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, SurfaceColorSpace,
+    SurfaceConfiguration, Texture, TextureDescriptor, TextureDimension, TextureFormat,
     TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
@@ -50,6 +50,7 @@ pub struct Renderer {
     images: HashMap<u32, GpuImage>,
     pub mono_family: String,
     pub ui_family: String,
+    installed_cache: HashMap<String, bool>,
 }
 
 struct Offscreen {
@@ -62,13 +63,11 @@ struct Offscreen {
 struct GpuImage {
     _texture: Texture,
     bind_group: BindGroup,
-    width: u32,
-    height: u32,
-    pixels_len: usize,
+    generation: u64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct QuadInstance {
     pos: [f32; 2],
     size: [f32; 2],
@@ -79,20 +78,13 @@ struct QuadInstance {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ImageInstance {
     pos: [f32; 2],
     size: [f32; 2],
     uv: [f32; 4],
     alpha: f32,
-}
-
-fn to_bytes<T: Copy>(slice: &[T]) -> Vec<u8> {
-    let size = std::mem::size_of::<T>();
-    let ptr = slice.as_ptr() as *const u8;
-    // Safety: all instance structs are `#[repr(C)]` with no padding holes
-    // beyond what is explicitly zeroed.
-    unsafe { std::slice::from_raw_parts(ptr, slice.len() * size) }.to_vec()
+    _pad: [f32; 3],
 }
 
 /// Convert an sRGB channel (0..=1) to linear light. The offscreen target and
@@ -116,9 +108,19 @@ fn linear_color(color: [f32; 4]) -> [f32; 4] {
 }
 
 fn quad_instance(quad: Quad) -> QuadInstance {
+    // Axis-aligned rectangles snap to whole pixels so neighbours never leave seams.
+    let (x, y, w, h) = if quad.radius <= 0.0 && quad.border <= 0.0 {
+        let x0 = quad.x.round();
+        let y0 = quad.y.round();
+        let x1 = (quad.x + quad.w).round().max(x0 + 1.0);
+        let y1 = (quad.y + quad.h).round().max(y0 + 1.0);
+        (x0, y0, x1 - x0, y1 - y0)
+    } else {
+        (quad.x, quad.y, quad.w, quad.h)
+    };
     QuadInstance {
-        pos: [quad.x, quad.y],
-        size: [quad.w, quad.h],
+        pos: [x, y],
+        size: [w, h],
         color: linear_color(quad.color),
         params: [quad.radius, quad.border, 0.0, 0.0],
         border_color: linear_color(quad.border_color),
@@ -127,8 +129,14 @@ fn quad_instance(quad: Quad) -> QuadInstance {
 }
 
 fn glyphon_color(color: [f32; 4]) -> Color {
-    let c = |v: f32| (linear(v) * 255.0).round().clamp(0.0, 255.0) as u8;
-    Color::rgba(c(color[0]), c(color[1]), c(color[2]), (color[3].clamp(0.0, 1.0) * 255.0).round() as u8)
+    // glyphon (ColorMode::Accurate) expects sRGB input and converts itself.
+    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color::rgba(
+        c(color[0]),
+        c(color[1]),
+        c(color[2]),
+        (color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
 }
 
 impl Renderer {
@@ -185,24 +193,21 @@ impl Renderer {
             ],
         });
 
-        let quad_pipeline_layout =
-            device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("darky quad pipeline layout"),
-                bind_group_layouts: &[Some(&globals_layout)],
-                immediate_size: 0,
-            });
-        let image_pipeline_layout =
-            device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("darky image pipeline layout"),
-                bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
-                immediate_size: 0,
-            });
-        let composite_pipeline_layout =
-            device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("darky composite pipeline layout"),
-                bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
-                immediate_size: 0,
-            });
+        let quad_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("darky quad pipeline layout"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            immediate_size: 0,
+        });
+        let image_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("darky image pipeline layout"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let composite_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("darky composite pipeline layout"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
 
         let quad_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("darky quad shader"),
@@ -416,7 +421,21 @@ impl Renderer {
             images: HashMap::new(),
             mono_family: "JetBrainsMono Nerd Font".to_string(),
             ui_family: "DejaVu Sans".to_string(),
+            installed_cache: HashMap::new(),
         }
+    }
+
+    fn is_installed(&mut self, name: &str) -> bool {
+        if let Some(v) = self.installed_cache.get(name) {
+            return *v;
+        }
+        let found = self
+            .font_system
+            .db()
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == name));
+        self.installed_cache.insert(name.to_string(), found);
+        found
     }
 
     fn ensure_offscreen(&mut self, device: &Device, width: u32, height: u32) {
@@ -464,19 +483,10 @@ impl Renderer {
         });
     }
 
-    pub fn upload_images(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        images: &[(u32, &Image)],
-    ) {
+    pub fn upload_images(&mut self, device: &Device, queue: &Queue, images: &[(u32, &Image)]) {
         for (id, image) in images {
             let needs_upload = match self.images.get(id) {
-                Some(existing) => {
-                    existing.width != image.width
-                        || existing.height != image.height
-                        || existing.pixels_len != image.pixels.len()
-                }
+                Some(existing) => existing.generation != image.generation,
                 None => true,
             };
             if !needs_upload || image.width == 0 || image.height == 0 {
@@ -535,9 +545,7 @@ impl Renderer {
                 GpuImage {
                     _texture: texture,
                     bind_group,
-                    width: image.width,
-                    height: image.height,
-                    pixels_len: image.pixels.len(),
+                    generation: image.generation,
                 },
             );
         }
@@ -553,7 +561,12 @@ impl Renderer {
             FontFamily::Mono => &mono,
             FontFamily::Ui => &ui,
         };
-        let attrs = Attrs::new().family(Family::Name(family_name));
+        let installed = self.is_installed(family_name);
+        let attrs = Attrs::new().family(pick_family(
+            family_name,
+            installed,
+            family == FontFamily::Mono,
+        ));
         let metrics = Metrics::new(font_size, font_size * 1.35);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::None);
@@ -567,7 +580,8 @@ impl Renderer {
 
     /// Measure the advance width of a single glyph (used for the terminal cell).
     pub fn measure_cell(&mut self, mono_family: &str, font_size: f32) -> (f32, f32) {
-        let attrs = Attrs::new().family(Family::Name(mono_family));
+        let installed = self.is_installed(mono_family);
+        let attrs = Attrs::new().family(pick_family(mono_family, installed, true));
         let metrics = Metrics::new(font_size, font_size * 1.2);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::None);
@@ -597,7 +611,7 @@ impl Renderer {
         height: u32,
         scene: &Scene,
         images: &[(u32, &Image)],
-        background: [f32; 3],
+        _background: [f32; 3],
         opacity: f32,
         corner_radius: f32,
         transparent: bool,
@@ -607,19 +621,19 @@ impl Renderer {
         self.ensure_offscreen(device, width, height);
         self.upload_images(device, queue, images);
 
-        let effective_opacity = if transparent { opacity.clamp(0.3, 1.0) } else { 1.0 };
-        let effective_radius = if transparent {
-            corner_radius
+        let effective_opacity = if transparent {
+            opacity.clamp(0.6, 1.0)
         } else {
-            0.0
+            1.0
         };
+        let effective_radius = if transparent { corner_radius } else { 0.0 };
         let globals: [f32; 4] = [
             width as f32,
             height as f32,
             effective_opacity,
             effective_radius,
         ];
-        queue.write_buffer(&self.globals_buffer, 0, to_bytes(&globals).as_slice());
+        queue.write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&globals));
 
         // Derive physical pixel rects for the full screen.
         let _ = &self.quad_layout;
@@ -627,12 +641,19 @@ impl Renderer {
         // Prepare text buffers.
         let mono_name = self.mono_family.clone();
         let ui_name = self.ui_family.clone();
+        let mono_installed = self.is_installed(&mono_name);
+        let ui_installed = self.is_installed(&ui_name);
         let mut buffers: Vec<Buffer> = Vec::with_capacity(scene.texts.len());
         for item in &scene.texts {
             let family_name: &str = match item.family {
                 FontFamily::Mono => &mono_name,
                 FontFamily::Ui => &ui_name,
             };
+            let installed = match item.family {
+                FontFamily::Mono => mono_installed,
+                FontFamily::Ui => ui_installed,
+            };
+            let family = pick_family(family_name, installed, item.family == FontFamily::Mono);
             let metrics = Metrics::new(item.font_size, item.line_height);
             let mut buffer = Buffer::new(&mut self.font_system, metrics);
             buffer.set_wrap(Wrap::None);
@@ -641,14 +662,12 @@ impl Renderer {
             } else {
                 buffer.set_size(None, None);
             }
-            let default_attrs = Attrs::new().family(Family::Name(family_name));
+            let default_attrs = Attrs::new().family(family);
             let spans: Vec<(&str, Attrs)> = item
                 .spans
                 .iter()
                 .map(|span| {
-                    let mut attrs = Attrs::new()
-                        .family(Family::Name(family_name))
-                        .color(glyphon_color(span.color));
+                    let mut attrs = Attrs::new().family(family).color(glyphon_color(span.color));
                     if span.bold {
                         attrs = attrs.weight(Weight(700));
                     }
@@ -658,32 +677,19 @@ impl Renderer {
                     (span.text.as_str(), attrs)
                 })
                 .collect();
-            buffer.set_rich_text(
-                spans,
-                &default_attrs,
-                Shaping::Advanced,
-                None,
-            );
+            buffer.set_rich_text(spans, &default_attrs, Shaping::Advanced, None);
             buffer.shape_until_scroll(&mut self.font_system, false);
             buffers.push(buffer);
         }
 
-        self.viewport.update(
-            queue,
-            Resolution {
-                width,
-                height,
-            },
-        );
+        self.viewport.update(queue, Resolution { width, height });
 
         let text_areas: Vec<TextArea> = scene
             .texts
             .iter()
             .zip(buffers.iter())
             .map(|(item, buffer)| {
-                let clip = item
-                    .clip
-                    .unwrap_or((0.0, 0.0, width as f32, height as f32));
+                let clip = item.clip.unwrap_or((0.0, 0.0, width as f32, height as f32));
                 TextArea {
                     buffer,
                     left: item.x,
@@ -703,7 +709,7 @@ impl Renderer {
 
         let has_text = !scene.texts.is_empty();
         if has_text {
-            let _ = self.text_renderer.prepare(
+            if let Err(err) = self.text_renderer.prepare(
                 device,
                 queue,
                 &mut self.font_system,
@@ -711,30 +717,37 @@ impl Renderer {
                 &self.viewport,
                 text_areas,
                 &mut self.swash_cache,
-            );
+            ) {
+                eprintln!("darky: text prepare failed: {err:?}");
+            }
         }
 
         // Quad instance buffers.
-        let quad_instances: Vec<QuadInstance> = scene.quads.iter().copied().map(quad_instance).collect();
+        let quad_instances: Vec<QuadInstance> =
+            scene.quads.iter().copied().map(quad_instance).collect();
         let overlay_instances: Vec<QuadInstance> =
             scene.overlays.iter().copied().map(quad_instance).collect();
         let quad_buffer = if quad_instances.is_empty() {
             None
         } else {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("darky quad instances"),
-                contents: &to_bytes(&quad_instances),
-                usage: BufferUsages::VERTEX,
-            }))
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("darky quad instances"),
+                    contents: bytemuck::cast_slice(&quad_instances),
+                    usage: BufferUsages::VERTEX,
+                }),
+            )
         };
         let overlay_buffer = if overlay_instances.is_empty() {
             None
         } else {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("darky overlay instances"),
-                contents: &to_bytes(&overlay_instances),
-                usage: BufferUsages::VERTEX,
-            }))
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("darky overlay instances"),
+                    contents: bytemuck::cast_slice(&overlay_instances),
+                    usage: BufferUsages::VERTEX,
+                }),
+            )
         };
 
         // Image instances (only those whose texture exists).
@@ -749,17 +762,20 @@ impl Renderer {
                 size: [draw.w, draw.h],
                 uv: draw.uv,
                 alpha: draw.alpha,
+                _pad: [0.0; 3],
             });
             image_owners.push(draw.image_id);
         }
         let image_buffer = if image_instances.is_empty() {
             None
         } else {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("darky image instances"),
-                contents: &to_bytes(&image_instances),
-                usage: BufferUsages::VERTEX,
-            }))
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("darky image instances"),
+                    contents: bytemuck::cast_slice(&image_instances),
+                    usage: BufferUsages::VERTEX,
+                }),
+            )
         };
 
         let offscreen = self.offscreen.as_ref().expect("offscreen created");
@@ -775,12 +791,10 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(wgpu::Color {
-                            r: linear(background[0]) as f64,
-                            g: linear(background[1]) as f64,
-                            b: linear(background[2]) as f64,
-                            a: 1.0,
-                        }),
+                        // The terminal/topbar quads paint the background with
+                        // their own alpha; starting transparent avoids
+                        // double-blending it and keeps text fully opaque.
+                        load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: StoreOp::Store,
                     },
                 })],
@@ -810,7 +824,12 @@ impl Renderer {
             }
 
             if has_text {
-                let _ = self.text_renderer.render(&self.atlas, &self.viewport, &mut pass);
+                if let Err(err) = self
+                    .text_renderer
+                    .render(&self.atlas, &self.viewport, &mut pass)
+                {
+                    eprintln!("darky: text render failed: {err:?}");
+                }
             }
 
             if let Some(buffer) = &overlay_buffer {
@@ -850,13 +869,20 @@ impl Renderer {
 
     pub fn needs_redraw_on_image_change(&self, images: &[(u32, &Image)]) -> bool {
         images.iter().any(|(id, image)| match self.images.get(id) {
-            Some(existing) => {
-                existing.width != image.width
-                    || existing.height != image.height
-                    || existing.pixels_len != image.pixels.len()
-            }
+            Some(existing) => existing.generation != image.generation,
             None => true,
         })
+    }
+}
+
+fn pick_family(name: &str, installed: bool, mono: bool) -> Family<'_> {
+    if mono && name.eq_ignore_ascii_case("monospace") {
+        return Family::Monospace;
+    }
+    match (installed, mono) {
+        (true, _) => Family::Name(name),
+        (false, true) => Family::Monospace,
+        (false, false) => Family::SansSerif,
     }
 }
 
@@ -881,7 +907,10 @@ pub fn configure_surface(
         .contains(&CompositeAlphaMode::PreMultiplied)
     {
         CompositeAlphaMode::PreMultiplied
-    } else if caps.alpha_modes.contains(&CompositeAlphaMode::PostMultiplied) {
+    } else if caps
+        .alpha_modes
+        .contains(&CompositeAlphaMode::PostMultiplied)
+    {
         CompositeAlphaMode::PostMultiplied
     } else {
         CompositeAlphaMode::Auto
@@ -910,4 +939,3 @@ pub fn configure_surface(
     surface.configure(device, &config);
     (config, transparent)
 }
-

@@ -18,15 +18,30 @@ pub fn detect_current_terminal() -> String {
     let known = |t: &str| {
         matches!(
             t,
-            "konsole" | "kitty" | "alacritty" | "wezterm" | "foot" | "ghostty" | "xterm"
-                | "terminator" | "tilix" | "gnome-terminal" | "xfce4-terminal" | "urxvt" | "st"
+            "konsole"
+                | "kitty"
+                | "alacritty"
+                | "wezterm"
+                | "foot"
+                | "ghostty"
+                | "xterm"
+                | "terminator"
+                | "tilix"
+                | "gnome-terminal"
+                | "xfce4-terminal"
+                | "urxvt"
+                | "st"
         ) || t.starts_with("blackbox")
     };
     if let Some(ppid) = app::parent_pid() {
         let t = app::capture_trim("ps", &["-o", "comm=", "-p", &ppid.to_string()]);
         let t = t.trim().to_string();
         if !t.is_empty() && known(&t) {
-            return if t.starts_with("blackbox") { "blackbox".into() } else { t };
+            return if t.starts_with("blackbox") {
+                "blackbox".into()
+            } else {
+                t
+            };
         }
     }
     if let Some(term) = app::env_nonempty("TERMINAL") {
@@ -37,18 +52,38 @@ pub fn detect_current_terminal() -> String {
             .unwrap_or("")
             .to_string();
         if !t.is_empty() && known(&t) {
-            return if t.starts_with("blackbox") { "blackbox".into() } else { t };
+            return if t.starts_with("blackbox") {
+                "blackbox".into()
+            } else {
+                t
+            };
         }
     }
     if app::cmd_exists("konsole") && app::env_nonempty("KDE_FULL_SESSION").is_some() {
         return "konsole".into();
     }
     for t in [
-        "konsole", "kitty", "alacritty", "wezterm", "foot", "ghostty", "blackbox-terminal",
-        "tilix", "gnome-terminal", "xfce4-terminal", "terminator", "xterm", "urxvt", "st",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "foot",
+        "ghostty",
+        "blackbox-terminal",
+        "tilix",
+        "gnome-terminal",
+        "xfce4-terminal",
+        "terminator",
+        "xterm",
+        "urxvt",
+        "st",
     ] {
         if app::cmd_exists(t) {
-            return if t == "blackbox-terminal" { "blackbox".into() } else { t.into() };
+            return if t == "blackbox-terminal" {
+                "blackbox".into()
+            } else {
+                t.into()
+            };
         }
     }
     String::new()
@@ -58,11 +93,17 @@ pub fn save_terminal_state(terminals: &[String]) -> bool {
     let dir = state_dir();
     let state = dir.join("terminal-state");
     if fs::create_dir_all(&dir).is_err() {
-        app::warn(&format!("Could not create {} — terminal state not saved.", dir.display()));
+        app::warn(&format!(
+            "Could not create {} — terminal state not saved.",
+            dir.display()
+        ));
         return false;
     }
     if state.is_file() {
-        app::info(&format!("Terminal state already saved ({}) — keeping the original.", state.display()));
+        app::info(&format!(
+            "Terminal state already saved ({}) — keeping the original.",
+            state.display()
+        ));
         let cur = detect_current_terminal();
         if !cur.is_empty() {
             if let Ok(text) = fs::read_to_string(&state) {
@@ -90,12 +131,26 @@ pub fn save_terminal_state(terminals: &[String]) -> bool {
     if app::cmd_exists("kwriteconfig6") || app::cmd_exists("kreadconfig6") {
         konsole_default = app::capture_trim(
             "kreadconfig6",
-            &["--file", &konsolerc.to_string_lossy(), "--group", "Desktop Entry", "--key", "DefaultProfile"],
+            &[
+                "--file",
+                &konsolerc.to_string_lossy(),
+                "--group",
+                "Desktop Entry",
+                "--key",
+                "DefaultProfile",
+            ],
         );
     } else if app::cmd_exists("kreadconfig5") {
         konsole_default = app::capture_trim(
             "kreadconfig5",
-            &["--file", &konsolerc.to_string_lossy(), "--group", "Desktop Entry", "--key", "DefaultProfile"],
+            &[
+                "--file",
+                &konsolerc.to_string_lossy(),
+                "--group",
+                "Desktop Entry",
+                "--key",
+                "DefaultProfile",
+            ],
         );
     }
     if konsole_default.is_empty() && konsolerc.is_file() {
@@ -115,7 +170,10 @@ pub fn save_terminal_state(terminals: &[String]) -> bool {
         format!("CURRENT_TERMINAL={current}"),
         format!("KONSOLE_DEFAULT_PROFILE={konsole_default}"),
         format!("ML4W_TERMINAL={}", ml4w.display()),
-        format!("ML4W_TERMINAL_EXISTS={}", if ml4w.is_file() { "yes" } else { "no" }),
+        format!(
+            "ML4W_TERMINAL_EXISTS={}",
+            if ml4w.is_file() { "yes" } else { "no" }
+        ),
         format!("TERMINALS={}", terminals.join(" ")),
     ];
     if !app::write_lines(&state, &lines) {
@@ -146,7 +204,11 @@ pub fn save_terminal_state(terminals: &[String]) -> bool {
     save_theme_snapshot();
     app::success(&format!(
         "Terminal state saved: {} → {}",
-        if current.is_empty() { "unknown terminal" } else { &current },
+        if current.is_empty() {
+            "unknown terminal"
+        } else {
+            &current
+        },
         state.display()
     ));
     true
@@ -177,7 +239,9 @@ pub fn save_theme_snapshot() -> bool {
             if !konsole_scheme.is_empty() {
                 for cs in [
                     home.join(format!(".local/share/konsole/{konsole_scheme}.colorscheme")),
-                    home.join(format!(".local/share/color-schemes/{konsole_scheme}.colorscheme")),
+                    home.join(format!(
+                        ".local/share/color-schemes/{konsole_scheme}.colorscheme"
+                    )),
                 ] {
                     if cs.is_file() {
                         let _ = fs::copy(&cs, themes.join(cs.file_name().unwrap()));
@@ -199,26 +263,45 @@ pub fn save_theme_snapshot() -> bool {
         }
     }
     let alacritty = home.join(".config/alacritty/alacritty.toml");
-    let alacritty_theme = if alacritty.is_file() && app::file_contains(&alacritty, "[colors]") { "custom" } else { "" };
+    let alacritty_theme = if alacritty.is_file() && app::file_contains(&alacritty, "[colors]") {
+        "custom"
+    } else {
+        ""
+    };
     let foot = home.join(".config/foot/foot.ini");
-    let foot_theme = if foot.is_file() && app::file_contains(&foot, "[colors]") { "custom" } else { "" };
+    let foot_theme = if foot.is_file() && app::file_contains(&foot, "[colors]") {
+        "custom"
+    } else {
+        ""
+    };
     let xres = home.join(".Xresources");
     let xterm_theme = if xres.is_file() {
         let mut found = "";
         for line in app::lines_of(&xres) {
             if let Some(rest) = line.strip_prefix('*') {
                 let rest = rest.trim_start_matches('.');
-                if rest.starts_with("foreground:") || rest.starts_with("background:") || rest.starts_with("color") {
-                    if rest.split(':').next().map(|k| k.starts_with("color") && k[5..].chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
-                        || rest.starts_with("foreground:") || rest.starts_with("background:") {
-                        found = "custom";
-                        break;
-                    }
+                if (rest.starts_with("foreground:")
+                    || rest.starts_with("background:")
+                    || rest.starts_with("color"))
+                    && (rest
+                        .split(':')
+                        .next()
+                        .map(|k| {
+                            k.starts_with("color") && k[5..].chars().all(|c| c.is_ascii_digit())
+                        })
+                        .unwrap_or(false)
+                        || rest.starts_with("foreground:")
+                        || rest.starts_with("background:"))
+                {
+                    found = "custom";
+                    break;
                 }
             }
         }
         found
-    } else { "" };
+    } else {
+        ""
+    };
     let now = app::capture_trim("date", &["+%Y-%m-%d %H:%M:%S"]);
     let lines = vec![
         "# Darky — colour themes used BEFORE theming".to_string(),
@@ -269,7 +352,15 @@ fn set_default_profile_kwrite(saved: &str) -> bool {
         if app::cmd_exists(kw) {
             return app::run_quiet(
                 kw,
-                &["--file", &rc.to_string_lossy(), "--group", "Desktop Entry", "--key", "DefaultProfile", saved],
+                &[
+                    "--file",
+                    &rc.to_string_lossy(),
+                    "--group",
+                    "Desktop Entry",
+                    "--key",
+                    "DefaultProfile",
+                    saved,
+                ],
             );
         }
     }
@@ -303,11 +394,16 @@ pub fn restore_theme_only() -> bool {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.extension().and_then(|s| s.to_str()) == Some("colorscheme") {
-                let dest = home.join(".local/share/konsole").join(p.file_name().unwrap());
+                let dest = home
+                    .join(".local/share/konsole")
+                    .join(p.file_name().unwrap());
                 if app::copy_file(&p, &dest) {
                     did = true;
                 } else {
-                    app::warn(&format!("Could not restore {}.", p.file_name().unwrap().to_string_lossy()));
+                    app::warn(&format!(
+                        "Could not restore {}.",
+                        p.file_name().unwrap().to_string_lossy()
+                    ));
                 }
             }
         }
@@ -326,7 +422,10 @@ pub fn restore_theme_only() -> bool {
     }
     for (file, target) in [
         ("kitty.conf", home.join(".config/kitty/kitty.conf")),
-        ("alacritty.toml", home.join(".config/alacritty/alacritty.toml")),
+        (
+            "alacritty.toml",
+            home.join(".config/alacritty/alacritty.toml"),
+        ),
         ("foot.ini", home.join(".config/foot/foot.ini")),
         (".Xresources", home.join(".Xresources")),
     ] {
@@ -348,7 +447,8 @@ pub fn restore_theme_only() -> bool {
 }
 
 fn xfconf_get(channel: &str, prop: &str) -> Option<String> {
-    app::run_capture("xfconf-query", &["-c", channel, "-p", prop]).map(|s| s.trim_end_matches('\n').to_string())
+    app::run_capture("xfconf-query", &["-c", channel, "-p", prop])
+        .map(|s| s.trim_end_matches('\n').to_string())
 }
 
 fn xfconf_set(channel: &str, prop: &str, val: &str) -> bool {
@@ -420,8 +520,7 @@ pub fn restore_extras() -> bool {
                 ("background-transparency-percent", "TILIX_PREV_TRANSPARENCY"),
             ] {
                 if let Some(prev) = extra_get(ek) {
-                    if !prev.is_empty()
-                        && app::run_quiet("gsettings", &["set", &path, key, &prev])
+                    if !prev.is_empty() && app::run_quiet("gsettings", &["set", &path, key, &prev])
                     {
                         did = true;
                     }
@@ -431,13 +530,18 @@ pub fn restore_extras() -> bool {
     }
     // GNOME Terminal
     if let Some(prev) = extra_get("GNOME_TERMINAL_PREV_DEFAULT") {
-        if !prev.is_empty() && app::cmd_exists("dconf") {
-            if app::run_quiet(
+        if !prev.is_empty()
+            && app::cmd_exists("dconf")
+            && app::run_quiet(
                 "dconf",
-                &["write", "/org/gnome/terminal/legacy/profiles:/default", &prev],
-            ) {
-                did = true;
-            }
+                &[
+                    "write",
+                    "/org/gnome/terminal/legacy/profiles:/default",
+                    &prev,
+                ],
+            )
+        {
+            did = true;
         }
     }
     // Terminator snapshot wins over created marker
@@ -447,10 +551,10 @@ pub fn restore_extras() -> bool {
         if app::copy_file(&term_orig, &home.join(".config/terminator/config")) {
             did = true;
         }
-    } else if extra_get("TERMINATOR_CREATED").as_deref() == Some("yes") {
-        if fs::remove_file(home.join(".config/terminator/config")).is_ok() {
-            did = true;
-        }
+    } else if extra_get("TERMINATOR_CREATED").as_deref() == Some("yes")
+        && fs::remove_file(home.join(".config/terminator/config")).is_ok()
+    {
+        did = true;
     }
     // XFCE4
     if app::cmd_exists("xfconf-query")
@@ -470,9 +574,15 @@ pub fn restore_extras() -> bool {
         if let Some(val) = extra_get("XFCE_PREV_color_palette") {
             if !val.is_empty() {
                 if extra_get("XFCE_PALETTE_TYPE").as_deref() == Some("array") {
-                    let _ = app::run_quiet("xfconf-query", &["-c", "xfce4-terminal", "-p", "/color-palette", "-r"]);
+                    let _ = app::run_quiet(
+                        "xfconf-query",
+                        &["-c", "xfce4-terminal", "-p", "/color-palette", "-r"],
+                    );
                     let mut args: Vec<String> = vec![
-                        "-c".into(), "xfce4-terminal".into(), "-p".into(), "/color-palette".into(),
+                        "-c".into(),
+                        "xfce4-terminal".into(),
+                        "-p".into(),
+                        "/color-palette".into(),
                     ];
                     for c in val.split(';') {
                         if !c.is_empty() {
@@ -484,7 +594,16 @@ pub fn restore_extras() -> bool {
                     }
                 } else if app::run_quiet(
                     "xfconf-query",
-                    &["-c", "xfce4-terminal", "-p", "/color-palette", "-t", "string", "-s", &val],
+                    &[
+                        "-c",
+                        "xfce4-terminal",
+                        "-p",
+                        "/color-palette",
+                        "-t",
+                        "string",
+                        "-s",
+                        &val,
+                    ],
                 ) {
                     did = true;
                 }
@@ -492,7 +611,11 @@ pub fn restore_extras() -> bool {
         }
         for (prop, ek, ty) in [
             ("/background-mode", "XFCE_PREV_background_mode", "string"),
-            ("/background-darkness", "XFCE_PREV_background_darkness", "double"),
+            (
+                "/background-darkness",
+                "XFCE_PREV_background_darkness",
+                "double",
+            ),
         ] {
             if let Some(val) = extra_get(ek) {
                 if val == "__DARKY_UNSET__" {
@@ -506,7 +629,17 @@ pub fn restore_extras() -> bool {
                         }
                     } else if app::run_quiet(
                         "xfconf-query",
-                        &["-c", "xfce4-terminal", "-p", prop, "-n", "-t", ty, "-s", &val],
+                        &[
+                            "-c",
+                            "xfce4-terminal",
+                            "-p",
+                            prop,
+                            "-n",
+                            "-t",
+                            ty,
+                            "-s",
+                            &val,
+                        ],
                     ) {
                         did = true;
                     }
@@ -528,7 +661,10 @@ pub fn restore_terminal_state() -> bool {
     for (name, target) in [
         ("konsolerc", home.join(".config/konsolerc")),
         ("kitty.conf", home.join(".config/kitty/kitty.conf")),
-        ("alacritty.toml", home.join(".config/alacritty/alacritty.toml")),
+        (
+            "alacritty.toml",
+            home.join(".config/alacritty/alacritty.toml"),
+        ),
         ("wezterm.lua", home.join(".config/wezterm/wezterm.lua")),
         ("foot.ini", home.join(".config/foot/foot.ini")),
         (".Xresources", home.join(".Xresources")),
@@ -559,7 +695,10 @@ pub fn restore_terminal_state() -> bool {
     }
     let mut ml4w = state_get("ML4W_TERMINAL");
     if ml4w.is_empty() {
-        ml4w = home.join(".config/ml4w/settings/terminal.sh").to_string_lossy().into();
+        ml4w = home
+            .join(".config/ml4w/settings/terminal.sh")
+            .to_string_lossy()
+            .into();
     }
     let orig = state_dir().join("terminal.sh.darky-orig");
     if orig.is_file() {
@@ -574,9 +713,15 @@ pub fn restore_terminal_state() -> bool {
         app::info("No previous terminal recorded — nothing to relaunch.");
         return true;
     }
-    let cmd = if term == "blackbox" { "blackbox-terminal".to_string() } else { term.clone() };
+    let cmd = if term == "blackbox" {
+        "blackbox-terminal".to_string()
+    } else {
+        term.clone()
+    };
     if !app::cmd_exists(&cmd) && !(term == "blackbox" && app::cmd_exists("flatpak")) {
-        app::warn(&format!("'{term}' is no longer installed. Open your terminal manually."));
+        app::warn(&format!(
+            "'{term}' is no longer installed. Open your terminal manually."
+        ));
         return true;
     }
     if app::env_nonempty("DISPLAY").is_none() && app::env_nonempty("WAYLAND_DISPLAY").is_none() {
@@ -585,8 +730,20 @@ pub fn restore_terminal_state() -> bool {
     }
     app::info(&format!("Reopening your previous terminal ({term})..."));
     let known = [
-        "konsole", "kitty", "alacritty", "wezterm", "foot", "ghostty", "blackbox", "tilix",
-        "gnome-terminal", "xfce4-terminal", "terminator", "xterm", "urxvt", "st",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "foot",
+        "ghostty",
+        "blackbox",
+        "tilix",
+        "gnome-terminal",
+        "xfce4-terminal",
+        "terminator",
+        "xterm",
+        "urxvt",
+        "st",
     ];
     if !known.contains(&term.as_str()) {
         app::warn(&format!("Don't know how to relaunch '{term}'."));

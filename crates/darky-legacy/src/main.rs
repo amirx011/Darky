@@ -3,7 +3,10 @@ use std::path::Path;
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
-    let argv0 = raw.first().cloned().unwrap_or_else(|| "darky-legacy".into());
+    let argv0 = raw
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "darky-legacy".into());
     let base = Path::new(&argv0)
         .file_name()
         .and_then(|s| s.to_str())
@@ -100,7 +103,9 @@ fn main() {
             println!("Usage:");
             println!("  darky-legacy install [options]   install themes and shell integration");
             println!("  darky-legacy uninstall [options] restore the previous terminal setup");
-            println!("  darky-legacy theme <command>     theme switcher (installed as darky-theme)");
+            println!(
+                "  darky-legacy theme <command>     theme switcher (installed as darky-theme)"
+            );
             println!("  darky-legacy watch               background desktop light/dark watcher");
             println!();
             install::usage();

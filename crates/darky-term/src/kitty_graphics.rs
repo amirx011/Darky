@@ -5,11 +5,18 @@ use base64::Engine as _;
 use std::collections::HashMap;
 use std::io::Cursor;
 
+const MAX_IMAGE_DIM: u32 = 16_384;
+const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024; // one RGBA image
+const MAX_TOTAL_BYTES: usize = 320 * 1024 * 1024; // all images in one terminal
+const MAX_PAYLOAD_B64: usize = 180 * 1024 * 1024; // chunked transfer in flight
+
 #[derive(Clone, Debug)]
 pub struct Image {
     pub id: u32,
     pub width: u32,
     pub height: u32,
+    /// Bumped whenever the pixels are replaced so the GPU copy gets refreshed.
+    pub generation: u64,
     /// Tightly packed RGBA8 pixels.
     pub pixels: Vec<u8>,
 }
@@ -21,6 +28,9 @@ pub struct Placement {
     /// Anchor cell (top-left) at the time the placement was created.
     pub cell_x: usize,
     pub cell_y: usize,
+    /// Absolute line (scrollback + screen) at creation time, so the image
+    /// scrolls with the text and stays put while output arrives.
+    pub abs_row: u64,
     /// Pixel offsets inside the anchor cell.
     pub x_offset: i32,
     pub y_offset: i32,
@@ -46,6 +56,7 @@ struct ChunkState {
 pub struct KittyGraphics {
     next_placement_id: u32,
     next_image_id: u32,
+    next_generation: u64,
     pub images: HashMap<u32, Image>,
     pub placements: Vec<Placement>,
     chunk: Option<ChunkState>,
@@ -93,7 +104,7 @@ impl KittyGraphics {
 
     /// Parse an APC payload (without the leading `ESC _` or trailing `ESC \`).
     /// `cursor` is the current cursor cell, used to anchor placements.
-    pub fn handle_apc(&mut self, payload: &[u8], cursor: (usize, usize)) {
+    pub fn handle_apc(&mut self, payload: &[u8], cursor: (usize, usize), abs_row: u64) {
         if payload.first() != Some(&b'G') {
             return;
         }
@@ -130,6 +141,11 @@ impl KittyGraphics {
             state.control = control.clone();
         }
         state.payload.push_str(&data);
+        if state.payload.len() > MAX_PAYLOAD_B64 {
+            self.chunk = None;
+            self.reply(None, quiet, false, "EFBIG:payload too large");
+            return;
+        }
         if more {
             return;
         }
@@ -205,12 +221,24 @@ impl KittyGraphics {
                 } else {
                     self.next_image_id()
                 };
+                let used: usize = self
+                    .images
+                    .iter()
+                    .filter(|(k, _)| **k != id)
+                    .map(|(_, img)| img.pixels.len())
+                    .sum();
+                if used + pixels.len() > MAX_TOTAL_BYTES {
+                    self.reply(Some(id), quiet, false, "ENOSPC:image quota exceeded");
+                    return;
+                }
+                self.next_generation += 1;
                 self.images.insert(
                     id,
                     Image {
                         id,
                         width,
                         height,
+                        generation: self.next_generation,
                         pixels,
                     },
                 );
@@ -219,6 +247,7 @@ impl KittyGraphics {
                         id,
                         placement_id,
                         cursor,
+                        abs_row,
                         x_offset,
                         y_offset,
                         requested_cols,
@@ -231,10 +260,16 @@ impl KittyGraphics {
                         cursor_moved,
                     );
                 }
-                self.reply(Some(id), quiet, true, "OK");
+                if image_id != 0 {
+                    self.reply(Some(id), quiet, true, "OK");
+                }
             }
             "p" => {
-                let id = if image_id != 0 { image_id } else { self.next_image_id() };
+                let id = if image_id != 0 {
+                    image_id
+                } else {
+                    self.next_image_id()
+                };
                 if !self.images.contains_key(&id) {
                     self.reply(Some(id), quiet, false, "ENOENT:unknown image");
                     return;
@@ -243,6 +278,7 @@ impl KittyGraphics {
                     id,
                     placement_id,
                     cursor,
+                    abs_row,
                     x_offset,
                     y_offset,
                     requested_cols,
@@ -254,18 +290,20 @@ impl KittyGraphics {
                     z_index,
                     cursor_moved,
                 );
-                self.reply(Some(id), quiet, true, "OK");
+                if image_id != 0 {
+                    self.reply(Some(id), quiet, true, "OK");
+                }
             }
             "d" => {
                 let what = get("d").unwrap_or("a");
                 match what {
-                    "a" => self.clear(),
-                    "i" => {
+                    "a" | "A" => self.clear(),
+                    "i" | "I" => {
                         let id = image_id;
                         self.images.remove(&id);
                         self.placements.retain(|p| p.image_id != id);
                     }
-                    "p" => {
+                    "p" | "P" => {
                         self.placements.retain(|p| {
                             if placement_id != 0 {
                                 p.placement_id != placement_id
@@ -276,9 +314,8 @@ impl KittyGraphics {
                             }
                         });
                     }
-                    "c" => {
-                        self.placements
-                            .retain(|p| (p.cell_x, p.cell_y) != cursor);
+                    "c" | "C" => {
+                        self.placements.retain(|p| (p.cell_x, p.cell_y) != cursor);
                     }
                     _ => {}
                 }
@@ -302,6 +339,7 @@ impl KittyGraphics {
         image_id: u32,
         placement_id: u32,
         cursor: (usize, usize),
+        abs_row: u64,
         x_offset: i32,
         y_offset: i32,
         cols: u32,
@@ -319,16 +357,26 @@ impl KittyGraphics {
             self.next_placement_id()
         };
         let image = self.images.get(&image_id);
-        let (w, h) = image
-            .map(|img| (img.width, img.height))
-            .unwrap_or((0, 0));
-        let src_w = if src_w == 0 { w.saturating_sub(src_x) } else { src_w };
-        let src_h = if src_h == 0 { h.saturating_sub(src_y) } else { src_h };
+        let (w, h) = image.map(|img| (img.width, img.height)).unwrap_or((0, 0));
+        let src_w = if src_w == 0 {
+            w.saturating_sub(src_x)
+        } else {
+            src_w
+        };
+        let src_h = if src_h == 0 {
+            h.saturating_sub(src_y)
+        } else {
+            src_h
+        };
+        if self.placements.len() >= 1024 {
+            self.placements.remove(0);
+        }
         self.placements.push(Placement {
             image_id,
             placement_id: pid,
             cell_x: cursor.0,
             cell_y: cursor.1,
+            abs_row,
             x_offset,
             y_offset,
             cols,
@@ -343,20 +391,25 @@ impl KittyGraphics {
     }
 }
 
-fn decode_raw(bytes: &[u8], format: u32, width: Option<&str>, height: Option<&str>) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_raw(
+    bytes: &[u8],
+    format: u32,
+    width: Option<&str>,
+    height: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
     let w: u32 = width?.parse().ok()?;
     let h: u32 = height?.parse().ok()?;
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
         return None;
     }
     let pixels = (w as usize).checked_mul(h as usize)?;
     let expected = pixels.checked_mul(if format == 24 { 3 } else { 4 })?;
-    if bytes.len() != expected {
+    if expected > MAX_IMAGE_BYTES || bytes.len() != expected {
         return None;
     }
     let mut rgba = Vec::with_capacity(pixels * 4);
     if format == 24 {
-        for chunk in bytes.chunks_exact(3) {
+        for chunk in bytes.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
         }
     } else {
@@ -366,9 +419,27 @@ fn decode_raw(bytes: &[u8], format: u32, width: Option<&str>, height: Option<&st
 }
 
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut decoder = png::Decoder::new_with_limits(
+        Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_IMAGE_BYTES,
+        },
+    );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    {
+        let hdr = reader.info();
+        if hdr.width == 0
+            || hdr.height == 0
+            || hdr.width > MAX_IMAGE_DIM
+            || hdr.height > MAX_IMAGE_DIM
+        {
+            return None;
+        }
+    }
+    if reader.output_buffer_size() > MAX_IMAGE_BYTES {
+        return None;
+    }
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let data = &buf[..info.buffer_size()];
@@ -377,12 +448,12 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(data),
         png::ColorType::Rgb => {
-            for chunk in data.chunks_exact(3) {
+            for chunk in data.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for chunk in data.chunks_exact(2) {
+            for chunk in data.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
         }

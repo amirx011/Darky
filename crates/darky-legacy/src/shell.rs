@@ -225,18 +225,18 @@ pub fn install_shell(state: &mut ShellState, manager: &str) -> bool {
     println!();
     println!("{}━━━ Step 0: Shell ━━━{}", app::BOLD, app::RESET);
     println!();
-    println!("  {}Which shell do you want to use?{}", app::BOLD, app::RESET);
+    println!(
+        "  {}Which shell do you want to use?{}",
+        app::BOLD,
+        app::RESET
+    );
     println!("  {}1){} Zsh  (recommended)", app::CYAN, app::RESET);
     println!("  {}2){} Bash", app::CYAN, app::RESET);
     println!("  {}3){} Fish", app::CYAN, app::RESET);
     println!();
 
     loop {
-        print!(
-            "{}  Enter choice [1/2/3]: {}",
-            app::BOLD,
-            app::RESET
-        );
+        print!("{}  Enter choice [1/2/3]: {}", app::BOLD, app::RESET);
         let _ = io::stdout().flush();
         let answer = read_choice();
         match answer.as_str() {
@@ -450,10 +450,7 @@ fn strip_launcher_shell(line: &str) -> String {
         }
         i += 1;
     }
-    chars[..cut]
-        .iter()
-        .filter(|c| !c.is_whitespace())
-        .collect()
+    chars[..cut].iter().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn is_bare_name(name: &str) -> bool {
@@ -532,9 +529,7 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
              fi\n"
         );
         if fs::write(&bridge, content).is_ok() {
-            app::success(&format!(
-                "ml4w bash loader will hand over to {chosen}."
-            ));
+            app::success(&format!("ml4w bash loader will hand over to {chosen}."));
         } else {
             app::warn(&format!("Could not write {}.", bridge.display()));
         }
@@ -551,10 +546,7 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
         }
         if !app::file_contains(&zshrc, "starship init zsh") && app::cmd_exists("starship") {
             if !app::file_contains(&zshrc, ".local/bin") {
-                let _ = append(
-                    &zshrc,
-                    "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky",
-                );
+                let _ = append(&zshrc, "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky");
             }
             if append(&zshrc, "eval \"$(starship init zsh)\"  # Darky") {
                 app::success("Starship init added to ~/.zshrc.");
@@ -578,10 +570,8 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
                 app::warn(&format!("Could not write to {}.", zshrc.display()));
             }
         }
-    } else if chosen == "fish" {
-        if !writers::setup_fish(None) {
-            app::warn("Step 'fish setup' did not finish cleanly — continuing with the rest.");
-        }
+    } else if chosen == "fish" && !writers::setup_fish(None) {
+        app::warn("Step 'fish setup' did not finish cleanly — continuing with the rest.");
     }
 
     // 5) Carry personal settings across shells.
@@ -608,11 +598,7 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
     // 6) A stale zoxide init line would trigger command-not-found install
     //    prompts in every new terminal.
     if chosen == "zsh" || chosen == "bash" {
-        if let Some(rc) = state
-            .shell_rc
-            .clone()
-            .or_else(|| shell_rc_path(&chosen))
-        {
+        if let Some(rc) = state.shell_rc.clone().or_else(|| shell_rc_path(&chosen)) {
             guard_stale_zoxide_init(&rc);
         }
     }
@@ -664,7 +650,11 @@ fn ident_prefix(s: &str) -> Option<(&str, &str)> {
 pub fn is_block_start(line: &str) -> bool {
     let t = line.trim_start();
     if let Some(rest) = t.strip_prefix("function") {
-        if rest.chars().next().map(char::is_whitespace).unwrap_or(false)
+        if rest
+            .chars()
+            .next()
+            .map(char::is_whitespace)
+            .unwrap_or(false)
             && ident_prefix(rest.trim_start()).is_some()
         {
             return true;
@@ -714,7 +704,12 @@ pub fn is_block_end(line: &str) -> bool {
 pub fn block_name_from_line(line: &str) -> Option<String> {
     let t = line.trim_start();
     if let Some(rest) = t.strip_prefix("function") {
-        if rest.chars().next().map(char::is_whitespace).unwrap_or(false) {
+        if rest
+            .chars()
+            .next()
+            .map(char::is_whitespace)
+            .unwrap_or(false)
+        {
             if let Some((name, _)) = ident_prefix(rest.trim_start()) {
                 return Some(name.to_string());
             }
@@ -735,7 +730,12 @@ pub fn block_name_from_line(line: &str) -> Option<String> {
 fn matches_definition(line: &str, name: &str) -> bool {
     let mut t = line.trim_start();
     if let Some(rest) = t.strip_prefix("function") {
-        if rest.chars().next().map(char::is_whitespace).unwrap_or(false) {
+        if rest
+            .chars()
+            .next()
+            .map(char::is_whitespace)
+            .unwrap_or(false)
+        {
             t = rest.trim_start();
         }
     }
@@ -755,7 +755,12 @@ fn matches_function_name(line: &str, name: &str) -> bool {
     let Some(rest) = t.strip_prefix("function") else {
         return false;
     };
-    if !rest.chars().next().map(char::is_whitespace).unwrap_or(false) {
+    if !rest
+        .chars()
+        .next()
+        .map(char::is_whitespace)
+        .unwrap_or(false)
+    {
         return false;
     }
     let rest = rest.trim_start();
@@ -940,9 +945,7 @@ pub fn migrate_shell_config(from: &str, to: &str) -> bool {
     println!();
 
     if !app::ask(&format!("  Copy your {from} settings into {to}?")) {
-        app::warn(&format!(
-            "Skipped. Your {from} config was left untouched."
-        ));
+        app::warn(&format!("Skipped. Your {from} config was left untouched."));
         return true;
     }
 
@@ -1074,12 +1077,9 @@ fn ensure_ssh_gpg_agent(from: &str, to: &str, to_rc: &Path) {
     let ssh_dir = app::home().join(".ssh");
     if ssh_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&ssh_dir) {
-            has_keys = entries.flatten().any(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("id_")
-            });
+            has_keys = entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("id_"));
         }
     }
     if !has_keys && app::home().join(".gnupg").is_dir() {
@@ -1273,7 +1273,10 @@ pub fn apply_konsole_profile(pal: &Palette) -> bool {
 
     if !file_has_line(&konsolerc, &target) {
         let mut lines = app::lines_of(&konsolerc);
-        if let Some(pos) = lines.iter().position(|line| line.starts_with("DefaultProfile=")) {
+        if let Some(pos) = lines
+            .iter()
+            .position(|line| line.starts_with("DefaultProfile="))
+        {
             for line in lines.iter_mut() {
                 if line.starts_with("DefaultProfile=") {
                     *line = target.clone();
@@ -1291,10 +1294,7 @@ pub fn apply_konsole_profile(pal: &Palette) -> bool {
     }
 
     if file_has_line(&konsolerc, &target) {
-        app::success(&format!(
-            "{} set as default Konsole profile.",
-            pal.name
-        ));
+        app::success(&format!("{} set as default Konsole profile.", pal.name));
         return true;
     }
 
@@ -1308,11 +1308,7 @@ pub fn apply_konsole_profile(pal: &Palette) -> bool {
 /// `apply_shell_rc`: syntax-check the rc with the chosen shell.
 pub fn apply_shell_rc(state: &mut ShellState) -> bool {
     let chosen = state.chosen_shell.clone();
-    let Some(rc) = state
-        .shell_rc
-        .clone()
-        .or_else(|| shell_rc_path(&chosen))
-    else {
+    let Some(rc) = state.shell_rc.clone().or_else(|| shell_rc_path(&chosen)) else {
         return true;
     };
     let rc_arg = rc.to_string_lossy().into_owned();
@@ -1322,10 +1318,7 @@ pub fn apply_shell_rc(state: &mut ShellState) -> bool {
             if app::run_quiet("fish", &["-n", &rc_arg]) {
                 app::success(&format!("Shell config checked ({}).", rc.display()));
             } else {
-                app::warn(&format!(
-                    "Fish config has errors — check {}.",
-                    rc.display()
-                ));
+                app::warn(&format!("Fish config has errors — check {}.", rc.display()));
             }
         }
         return true;
@@ -1340,10 +1333,7 @@ pub fn apply_shell_rc(state: &mut ShellState) -> bool {
             if app::run_quiet("zsh", &["-n", &rc_arg]) {
                 app::success(&format!("Shell config checked ({}).", rc.display()));
             } else {
-                app::warn(&format!(
-                    "Zsh config has errors — check {}.",
-                    rc.display()
-                ));
+                app::warn(&format!("Zsh config has errors — check {}.", rc.display()));
             }
         }
         return true;
@@ -1441,10 +1431,19 @@ pub fn relaunch_terminal(state: &ShellState) {
 
 // ─── Cleanup ──────────────────────────────────
 
-/// `cleanup`: remove the installer's temp directory (and only that one).
+/// `cleanup`: remove only the unique checkout this run created.
 pub fn cleanup() -> bool {
-    let tmp = "/tmp/darky-install";
-    fs::remove_dir_all(tmp).is_ok() || !Path::new(tmp).exists()
+    let from_env = app::env_nonempty("DARKY_TMP_DIR").map(std::path::PathBuf::from);
+    let dir = from_env.as_ref().and_then(|legacy| {
+        let name = legacy.file_name()?.to_str()?;
+        let root = legacy.parent()?;
+        let root_name = root.file_name()?.to_str()?;
+        (name == "legacy" && root_name.starts_with("darky-install-")).then(|| root.to_path_buf())
+    });
+    match dir {
+        Some(path) => fs::remove_dir_all(&path).is_ok() || !path.exists(),
+        None => true,
+    }
 }
 
 // ─── Uninstall: restore the original shell ────
@@ -1489,9 +1488,7 @@ fn contains_before(line: &str, first: &str, second: &str) -> bool {
 
 fn is_darky_path_export(line: &str) -> bool {
     let prefix = "export PATH=\"";
-    line.starts_with(prefix)
-        && line.ends_with("# Darky")
-        && line[prefix.len()..].contains('"')
+    line.starts_with(prefix) && line.ends_with("# Darky") && line[prefix.len()..].contains('"')
 }
 
 fn unguard_zoxide_line(line: &str) -> Option<String> {
@@ -1523,10 +1520,7 @@ pub fn remove_migrated_config() -> bool {
                         rc.display()
                     ));
                 } else {
-                    app::warn(&format!(
-                        "Could not restore {} from backup.",
-                        rc.display()
-                    ));
+                    app::warn(&format!("Could not restore {} from backup.", rc.display()));
                 }
             } else {
                 let mut lines = app::lines_of(&rc);
@@ -1541,10 +1535,7 @@ pub fn remove_migrated_config() -> bool {
                     |line| line == "fi",
                 );
                 app::write_lines(&rc, &lines);
-                app::success(&format!(
-                    "Removed migrated block from {}.",
-                    rc.display()
-                ));
+                app::success(&format!("Removed migrated block from {}.", rc.display()));
             }
             let _ = fs::remove_file(&backup);
         }
@@ -1609,9 +1600,7 @@ pub fn remove_shell(manager: &str) -> bool {
         } else {
             let current = getent_shell();
             if current == old_shell {
-                app::success(&format!(
-                    "Shell is already set to original ({old_shell})."
-                ));
+                app::success(&format!("Shell is already set to original ({old_shell})."));
                 let _ = fs::remove_file(&backup_file);
                 restore_login_shell = false;
             } else if !app::ask(&format!("  Restore original shell ({old_shell})?")) {
@@ -1631,18 +1620,13 @@ pub fn remove_shell(manager: &str) -> bool {
                             ));
                         }
                         _ => {
-                            app::info(
-                                "NixOS: set your login shell back in configuration.nix.",
-                            );
+                            app::info("NixOS: set your login shell back in configuration.nix.");
                             app::info(&format!("Original shell was: {old_shell}"));
                         }
                     }
                     app::info("Then run: sudo nixos-rebuild switch");
                     let _ = fs::remove_file(&backup_file);
-                } else if app::run_quiet(
-                    "sudo",
-                    &["chsh", "-s", &old_shell, &user()],
-                ) {
+                } else if app::run_quiet("sudo", &["chsh", "-s", &old_shell, &user()]) {
                     app::success(&format!(
                         "Default shell restored to {old_shell}. Takes effect on next login."
                     ));
@@ -1658,11 +1642,9 @@ pub fn remove_shell(manager: &str) -> bool {
     // Undo the ml4w terminal launcher override.
     let ml4w = app::home().join(".config/ml4w/settings/terminal.sh");
     let ml4w_backup = app::tmp_suffix(&ml4w, ".darky-backup");
-    if ml4w_backup.is_file() {
-        if fs::rename(&ml4w_backup, &ml4w).is_ok() {
-            add_exec(&ml4w);
-            app::success("ml4w terminal launcher restored.");
-        }
+    if ml4w_backup.is_file() && fs::rename(&ml4w_backup, &ml4w).is_ok() {
+        add_exec(&ml4w);
+        app::success("ml4w terminal launcher restored.");
     }
 
     remove_migrated_config();

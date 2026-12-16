@@ -55,6 +55,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
       - name: Install native Linux build dependencies
         run: |
           sudo apt-get update
@@ -64,6 +67,10 @@ jobs:
             libxi-dev libxrandr-dev libxcb1-dev \
             libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
             libfontconfig1-dev libfreetype6-dev
+      - name: Formatting and lints
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests (emulator, renderer, core, legacy)
         run: cargo test --workspace --locked
       - name: Build release binary

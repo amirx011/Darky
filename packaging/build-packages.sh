@@ -278,11 +278,17 @@ EOF
     else
         toolsdir="$OUT/.tools"
         tool="$toolsdir/squashfs-root/AppRun"
+        tool_url="${APPIMAGETOOL_URL:-https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage}"
+        tool_sha="${APPIMAGETOOL_SHA256:-ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0}"
         if [ ! -x "$tool" ]; then
             mkdir -p "$toolsdir"
-            if [ ! -s "$toolsdir/appimagetool-x86_64.AppImage" ]; then
-                curl -fsSL --retry 3 -o "$toolsdir/appimagetool-x86_64.AppImage" \
-                    https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+            if ! printf '%s  %s\n' "$tool_sha" "$toolsdir/appimagetool-x86_64.AppImage" | sha256sum -c - >/dev/null 2>&1; then
+                rm -f "$toolsdir/appimagetool-x86_64.AppImage"
+                curl -fsSL --retry 3 -o "$toolsdir/appimagetool-x86_64.AppImage" "$tool_url"
+                if ! printf '%s  %s\n' "$tool_sha" "$toolsdir/appimagetool-x86_64.AppImage" | sha256sum -c -; then
+                    echo "AppImage: appimagetool checksum mismatch" >&2
+                    exit 1
+                fi
             fi
             chmod +x "$toolsdir/appimagetool-x86_64.AppImage"
             (cd "$toolsdir" && ./appimagetool-x86_64.AppImage --appimage-extract >/dev/null)

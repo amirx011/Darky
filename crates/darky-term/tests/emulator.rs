@@ -1,6 +1,6 @@
 use darky_term::terminal::{
-    KITTY_KB_DISAMBIGUATE, KITTY_KEY_BACKSPACE, KITTY_KEY_ENTER, KITTY_KEY_ESCAPE,
-    KITTY_KEY_LEFT, KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
+    KITTY_KB_DISAMBIGUATE, KITTY_KEY_BACKSPACE, KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_LEFT,
+    KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
 };
 use darky_term::{
     Color, CursorShape, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal, UnderlineStyle,
@@ -63,7 +63,7 @@ fn wraps_on_margin_and_handles_controls() {
     t.feed(b"abcdef");
     assert_eq!(row_text(&t, 0), "abcd");
     assert_eq!(row_text(&t, 1), "ef");
-    assert_eq!(t.lines()[0].wrapped, true);
+    assert!(t.lines()[0].wrapped);
     assert_eq!(t.cursor_position(), (2, 1));
     t.feed(b"\r\nX");
     assert_eq!(row_text(&t, 2), "X");
@@ -129,7 +129,13 @@ fn sgr_attributes_and_extended_colors() {
     assert!(cells[6].attrs.reverse && cells[6].attrs.hidden && cells[6].attrs.strike);
     assert!(!cells[7].attrs.reverse && !cells[7].attrs.hidden && !cells[7].attrs.strike);
     // Default vs indexed vs RGB resolution against a custom theme.
-    t.set_theme_colors([250, 250, 250], [10, 20, 30], [255, 0, 0], [[0u8; 3]; 16], false);
+    t.set_theme_colors(
+        [250, 250, 250],
+        [10, 20, 30],
+        [255, 0, 0],
+        [[0u8; 3]; 16],
+        false,
+    );
     assert_eq!(t.rgb_for(Color::Default), [250, 250, 250]);
     assert_eq!(t.bg_rgb_for(Color::Default), [10, 20, 30]);
     assert_eq!(t.rgb_for(Color::Rgb(1, 2, 3)), [1, 2, 3]);
@@ -218,7 +224,10 @@ fn osc_title_cwd_hyperlinks_clipboard_and_shell_markers() {
     assert_eq!(row_text(&t, 0), "link tail");
     let cell = &t.lines()[0].cells[0];
     assert_eq!(cell.hyperlink, Some(7));
-    assert_eq!(t.hyperlinks.get(&7).map(String::as_str), Some("https://example.com"));
+    assert_eq!(
+        t.hyperlinks.get(&7).map(String::as_str),
+        Some("https://example.com")
+    );
     assert_eq!(t.lines()[0].cells[5].hyperlink, None);
     t.feed(b"\x1b]52;c;aGVsbG8=\x07");
     assert_eq!(t.take_clipboard_requests(), vec![b"hello".to_vec()]);
@@ -397,10 +406,13 @@ fn responses_queries_and_dcs() {
     assert!(t.take_responses().starts_with(b"\x1b]10;rgb:"));
     t.feed(b"\x1b]11;#010203\x07\x1b]11;?\x07");
     let response = t.take_responses();
-    assert!(response.starts_with(b"\x1b]11;rgb:0101/0202/0303\x1b\\"), "{response:?}");
+    assert!(
+        response.starts_with(b"\x1b]11;rgb:0101/0202/0303\x1b\\"),
+        "{response:?}"
+    );
     t.feed(b"\x1bP+q544e\x1b\\");
     let response = t.take_responses();
-    assert!(response.starts_with(b"\x1bP1$r0;1m\x1b\\"), "{response:?}");
+    assert_eq!(response, b"\x1bP0+r\x1b\\");
     t.set_theme_colors([1, 2, 3], [4, 5, 6], [7, 8, 9], [[0u8; 3]; 16], true);
     t.feed(b"\x1b[?996n");
     assert_eq!(t.take_responses(), b"\x1b[?996;2n");
@@ -419,7 +431,8 @@ fn kitty_graphics_transfer_placement_and_delete() {
     assert_eq!(t.graphics.placements.len(), 1);
     let placement = &t.graphics.placements[0];
     assert_eq!((placement.cell_x, placement.cell_y), (1, 1));
-    assert!(t.take_responses().starts_with(b"\x1b_Gi=1;OK\x1b\\"));
+    // The client did not supply `i=`, so the protocol forbids a reply.
+    assert!(t.take_responses().is_empty());
 
     // PNG transfer with explicit placement and chunked payload.
     let png = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgEpH7DwABpAE8k4sOtwAAAABJRU5ErkJggg==";
@@ -437,7 +450,10 @@ fn kitty_graphics_transfer_placement_and_delete() {
     assert_eq!(t.graphics.placements.len(), 2);
     let p = t.graphics.placements.last().unwrap();
     assert_eq!(p.image_id, 42);
-    assert_eq!((p.cols, p.rows, p.x_offset, p.y_offset, p.z_index), (2, 1, 1, 2, -1));
+    assert_eq!(
+        (p.cols, p.rows, p.x_offset, p.y_offset, p.z_index),
+        (2, 1, 1, 2, -1)
+    );
     // Delete placements for image 42, keep image 1 + its placement.
     t.feed(b"\x1b_Ga=d,d=p,i=42\x1b\\");
     assert_eq!(t.graphics.placements.len(), 1);
@@ -456,7 +472,10 @@ fn kitty_graphics_transfer_placement_and_delete() {
     // Errors produce a response with an error code.
     t.feed(b"\x1b_Ga=t,f=24;i***\x1b\\");
     let response = t.take_responses();
-    assert!(String::from_utf8_lossy(&response).contains("EBADB64"), "{response:?}");
+    assert!(
+        String::from_utf8_lossy(&response).contains("EBADB64"),
+        "{response:?}"
+    );
 }
 
 #[test]
@@ -502,4 +521,136 @@ fn cursor_queries_origin_mode_and_tab_stops() {
     t.feed(b"\x1b[3g");
     t.feed(b"\t");
     assert_eq!(t.cursor_position(), (19, 3));
+}
+
+#[test]
+fn hostile_osc_strings_do_not_panic() {
+    let mut t = Terminal::new(80, 24, 100);
+    // Multibyte UTF-8 must never be split inside percent or hex decoding.
+    t.feed("\x1b]7;file:///tmp/%aé\x07".as_bytes());
+    t.feed("\x1b]11;#aébcd\x07".as_bytes());
+    t.feed("\x1b]4;1;#ééé\x07".as_bytes());
+    t.feed("\x1b]10;rgb:é/12/34\x07".as_bytes());
+    t.feed(b"\x1b]52;c;not-base64!\x07");
+    assert!(t.cwd.is_some());
+    assert!(t.default_bg == [0x15, 0x1c, 0x24] || t.default_bg != [0, 0, 0]);
+}
+
+#[test]
+fn kitty_graphics_rejects_oversized_images() {
+    let mut t = Terminal::new(80, 24, 100);
+    // 60000×60000 RGBA PNG header: valid signature/IHDR, but far beyond the cap.
+    t.feed(b"\x1b_Ga=t,f=100;");
+    t.feed(b"iVBORw0KGgoAAAANSUhEUgAA6mAAAOpgCAYAAACA0nVCAAAAAElFTkSuQmCC");
+    t.feed(b"\x1b\\");
+    assert!(t.graphics.images.is_empty());
+    // Raw RGBA with an enormous declared size is rejected before allocating.
+    t.feed(b"\x1b_Ga=t,f=32,s=20000,v=20000;AAAA\x1b\\");
+    assert!(t.graphics.images.is_empty());
+}
+
+#[test]
+fn ctrl_symbol_keys_map_to_control_bytes() {
+    let t = Terminal::new(10, 2, 10);
+    // Legacy encoding of Ctrl+<symbol> follows the C0 mapping, not xterm's
+    // `1;<mod><char>` fallback.
+    for (ch, byte) in [
+        (' ', 0x00u8),
+        ('/', 0x1f),
+        ('[', 0x1b),
+        ('\\', 0x1c),
+        (']', 0x1d),
+        ('^', 0x1e),
+        ('_', 0x1f),
+        ('@', 0x00),
+        ('?', 0x7f),
+        ('2', 0x00),
+        ('6', 0x1e),
+    ] {
+        let encoded = t.encode_key(&key(ch as u32, KITTY_MOD_CTRL, Some(&ch.to_string())));
+        assert_eq!(encoded, vec![byte], "Ctrl+{ch:?}");
+    }
+}
+
+#[test]
+fn window_pixel_queries_report_cell_and_screen_size() {
+    let mut t = Terminal::new(80, 24, 10);
+    t.cell_px = (9, 19);
+    t.screen_px = (720, 456);
+    t.feed(b"\x1b[14t");
+    assert_eq!(t.take_responses(), b"\x1b[4;456;720t");
+    t.feed(b"\x1b[16t");
+    assert_eq!(t.take_responses(), b"\x1b[6;19;9t");
+}
+
+#[test]
+fn kitty_placement_is_pinned_to_its_absolute_line() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b[3;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    let placed = t.graphics.placements[0].abs_row;
+    assert_eq!(placed, 2);
+    // Printing at the bottom pushes a line into the scrollback: the placement's
+    // absolute line stays valid while the viewport start moves.
+    t.feed(b"\x1b[3;1H\r\n\r\n");
+    assert_eq!(t.scrolled_lines, 2);
+    assert_eq!(t.graphics.placements[0].abs_row, placed);
+    // With C=1 the cursor advances past the image once placement finishes.
+    t.feed(b"\x1b[1;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,C=1,c=4;/wAAAP8A\x1b\\");
+    assert_eq!(t.cursor_position(), (4, 0));
+}
+
+#[test]
+fn hyperlinks_are_dropped_when_their_cells_are_gone() {
+    let mut t = Terminal::new(20, 2, 2);
+    for id in 0..4200u32 {
+        t.feed(format!("\x1b]8;id={id};https://example.com/{id}\x1b\\x\x1b]8;;\x1b\\").as_bytes());
+    }
+    assert!(
+        t.hyperlinks.len() < 4200,
+        "stale hyperlink targets were kept: {}",
+        t.hyperlinks.len()
+    );
+}
+
+#[test]
+fn random_input_never_panics() {
+    // Deterministic pseudo-random stream: a cheap stand-in for a fuzzer that
+    // runs in normal CI. Everything except panic-freedom is undefined here.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut t = Terminal::new(40, 10, 200);
+    let mut scratch = Vec::new();
+    for round in 0..400 {
+        let len = (next() % 2048) as usize;
+        scratch.clear();
+        for _ in 0..len {
+            scratch.push((next() & 0xff) as u8);
+        }
+        // Sprinkle in real escape-sequence heads so more of the parser is hit.
+        if round % 3 == 0 {
+            scratch.extend_from_slice(b"\x1b]8;id=1;https://x\x1b\\");
+        }
+        if round % 5 == 0 {
+            scratch.extend_from_slice(b"\x1b_Ga=t,f=32,s=2,v=2;AAAA\x1b\\");
+        }
+        if round % 7 == 0 {
+            scratch.extend_from_slice(b"\x1b[?1049h\x1b[2J\x1b[3;4r\x1b[1;31m");
+        }
+        t.feed(&scratch);
+        if round % 11 == 0 {
+            t.resize(1 + (next() % 120) as usize, 1 + (next() % 40) as usize);
+        }
+        if round % 13 == 0 {
+            t.feed(b"\x1b[S\x1b[T\n\x1bM");
+        }
+        t.take_responses();
+    }
 }

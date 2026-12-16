@@ -101,6 +101,7 @@ pub struct Config {
     pub cursor_blink: bool,
     pub shell: String,
     pub splash_seen: bool,
+    pub close_on_exit: bool,
 }
 
 impl Config {
@@ -118,6 +119,7 @@ impl Config {
             cursor_blink: d.cursor_blink,
             shell: d.shell.clone(),
             splash_seen: d.splash_seen,
+            close_on_exit: false,
         }
     }
 
@@ -141,7 +143,7 @@ impl Config {
             }
         }
         if let Some(v) = obj.get("opacity").and_then(|v| v.as_f64()) {
-            cfg.opacity = (v as f32).clamp(0.5, 1.0);
+            cfg.opacity = (v as f32).clamp(0.6, 1.0);
         }
         if let Some(v) = obj.get("fontFamily").and_then(|v| v.as_str()) {
             if !v.trim().is_empty() {
@@ -171,6 +173,9 @@ impl Config {
         if let Some(v) = obj.get("splashSeen").and_then(|v| v.as_bool()) {
             cfg.splash_seen = v;
         }
+        if let Some(v) = obj.get("closeOnExit").and_then(|v| v.as_bool()) {
+            cfg.close_on_exit = v;
+        }
         cfg
     }
 
@@ -199,8 +204,28 @@ impl Config {
             "cursorBlink": self.cursor_blink,
             "shell": self.shell,
             "splashSeen": self.splash_seen,
+            "closeOnExit": self.close_on_exit,
         });
         serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Like `to_json`, but keeps keys this version does not know about.
+    pub fn to_json_merged(&self, existing: Option<&str>) -> String {
+        let mut root = existing
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| match v {
+                serde_json::Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if let Ok(serde_json::Value::Object(known)) =
+            serde_json::from_str::<serde_json::Value>(&self.to_json())
+        {
+            for (k, v) in known {
+                root.insert(k, v);
+            }
+        }
+        serde_json::to_string(&serde_json::Value::Object(root)).unwrap_or_else(|_| self.to_json())
     }
 }
 

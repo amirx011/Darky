@@ -4,23 +4,17 @@ mod i18n;
 mod ui;
 
 use arboard::Clipboard;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use darky_core::config as app_config;
 use darky_core::pty::{PtyEvent, PtyManager};
-use darky_render::{
-    configure_surface, hex_to_rgb, presets, rgba, Config, FontFamily, ImageDraw, PresetFile, Renderer,
-    Scene, ThemeDef,
-};
+use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
 use darky_term::terminal::{
-    KITTY_KB_ASSOCIATED_TEXT, KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_DELETE,
-    KITTY_KEY_DOWN, KITTY_KEY_END, KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_F1,
-    KITTY_KEY_HOME, KITTY_KEY_INSERT, KITTY_KEY_LEFT, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP,
-    KITTY_KEY_RIGHT, KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
-    KITTY_MOD_SUPER,
+    KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END,
+    KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT,
+    KITTY_KEY_LEFT, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP, KITTY_KEY_RIGHT, KITTY_KEY_TAB,
+    KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
 };
 use darky_term::{
-    Color, CursorShape, Image, KeyEventType, KeyInput, MouseEncoding, MouseMode, Rgb, Terminal,
+    CursorShape, Image, KeyEventType, KeyInput, MouseEncoding, MouseMode, Rgb, Terminal,
 };
 use i18n::{detect_lang, fmt_num, messages, Lang};
 use std::collections::VecDeque;
@@ -32,12 +26,15 @@ use ui::{
     UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::cursor::{Cursor as WindowCursor, CursorIcon};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use winit::event::{
+    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::icon::{Icon, RgbaIcon};
 use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
 
 const SCROLLBACK_LINES: usize = 10_000;
 
@@ -71,7 +68,6 @@ struct Tab {
     exited: bool,
     title: String,
     cwd: String,
-    pending: Vec<u8>,
     selection: Option<Selection>,
 }
 
@@ -144,11 +140,14 @@ struct App {
     modifiers: ModifiersState,
     save_deadline: Option<Instant>,
     save_dirty: bool,
+    sync_started: Option<Instant>,
     next_cwd_poll: Instant,
     last_input: Instant,
     last_drawn_blink_phase: bool,
     selection_drag: bool,
     mouse_button_down: Option<u8>,
+    last_mouse_cell: Option<(usize, usize)>,
+    last_click: Option<(Instant, (usize, usize), u8)>,
     last_topbar_click: Option<Instant>,
     last_cols: usize,
     last_rows: usize,
@@ -156,8 +155,8 @@ struct App {
 
 fn effective_mono(config: &Config) -> String {
     let name = config.font_family.trim();
-    if name.is_empty() || name == "monospace" {
-        "JetBrainsMono Nerd Font".to_string()
+    if name.is_empty() {
+        "monospace".to_string()
     } else {
         name.to_string()
     }
@@ -198,11 +197,15 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => data.to_vec(),
         png::ColorType::Rgb => data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[1], px[2], 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[0], px[0], px[1]])
             .collect(),
         png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
@@ -217,12 +220,14 @@ fn logo_image(id: u32, bytes: &[u8]) -> Option<Image> {
         id,
         width,
         height,
+        generation: 0,
         pixels,
     })
 }
 
 fn window_icon() -> Option<Icon> {
-    let (width, height, rgba) = decode_png_rgba(include_bytes!("../../../assets/icons/128x128.png"))?;
+    let (width, height, rgba) =
+        decode_png_rgba(include_bytes!("../../../assets/icons/128x128.png"))?;
     let icon: Icon = RgbaIcon::new(rgba, width, height).ok()?.into();
     Some(icon)
 }
@@ -246,16 +251,19 @@ impl App {
             save_dirty = true;
         }
 
-        let ui = UiState {
-            ctrl_down: false,
-            ..Default::default()
-        };
+        let ui = UiState::default();
 
         let mut logos = Vec::new();
-        if let Some(img) = logo_image(LOGO_SMALL_ID, include_bytes!("../../../assets/icons/128x128.png")) {
+        if let Some(img) = logo_image(
+            LOGO_SMALL_ID,
+            include_bytes!("../../../assets/icons/128x128.png"),
+        ) {
             logos.push(img);
         }
-        if let Some(img) = logo_image(LOGO_BIG_ID, include_bytes!("../../../assets/icons/512x512.png")) {
+        if let Some(img) = logo_image(
+            LOGO_BIG_ID,
+            include_bytes!("../../../assets/icons/512x512.png"),
+        ) {
             logos.push(img);
         }
 
@@ -286,11 +294,14 @@ impl App {
                 None
             },
             save_dirty,
+            sync_started: None,
             next_cwd_poll: now + Duration::from_millis(450),
             last_input: now,
             last_drawn_blink_phase: true,
             selection_drag: false,
             mouse_button_down: None,
+            last_mouse_cell: None,
+            last_click: None,
             last_topbar_click: None,
             last_cols: 80,
             last_rows: 24,
@@ -314,7 +325,9 @@ impl App {
         }
         self.save_dirty = false;
         self.save_deadline = None;
-        if let Err(err) = app_config::save_config(&self.config.to_json()) {
+        let existing = app_config::load_config();
+        let json = self.config.to_json_merged(existing.as_deref());
+        if let Err(err) = app_config::save_config(&json) {
             eprintln!("darky: could not save config: {err}");
         }
     }
@@ -324,7 +337,7 @@ impl App {
             return true;
         }
         let elapsed = now.saturating_duration_since(self.last_input).as_millis() as u64;
-        (elapsed / 530) % 2 == 0
+        (elapsed / 530).is_multiple_of(2)
     }
 
     fn clipboard_store(&mut self, text: String) {
@@ -369,6 +382,7 @@ impl App {
                 tab.terminal
                     .set_theme_colors(fg, bg, cursor, palette, theme.light);
                 tab.terminal.cursor_shape = shape;
+                tab.terminal.default_cursor_shape = shape;
             }
         }
         self.request_redraw();
@@ -393,6 +407,11 @@ impl App {
             }
         };
 
+        let light_theme = self
+            .presets
+            .themes
+            .get(&self.config.theme)
+            .is_some_and(|t| t.light);
         let queued = Arc::clone(&self.pty_events);
         let proxy = self.proxy.clone();
         let pty_id = match self.pty.spawn(
@@ -400,9 +419,14 @@ impl App {
             None,
             cols as u16,
             rows as u16,
+            light_theme,
             move |event| {
                 if let Ok(mut queue) = queued.lock() {
                     queue.push_back((tab_id, event));
+                }
+                // Back-pressure: let the kernel buffer fill so the child slows down.
+                while queued.lock().map(|q| q.len() > 256).unwrap_or(false) {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
                 proxy.wake_up();
             },
@@ -427,7 +451,6 @@ impl App {
             exited,
             title,
             cwd: initial_cwd,
-            pending: Vec::new(),
             selection: None,
         };
         self.tabs.push(tab);
@@ -480,8 +503,6 @@ impl App {
                 if let Err(err) = pty.write_bytes(id, data) {
                     eprintln!("darky: write failed: {err}");
                 }
-            } else if !tab.exited {
-                tab.pending.extend_from_slice(data);
             }
         }
     }
@@ -527,17 +548,18 @@ impl App {
             };
             match event {
                 PtyEvent::Data { data } => {
-                    if let Ok(bytes) = STANDARD.decode(&data) {
-                        let scroll_before = self.tabs[index].terminal.scroll_offset;
-                        self.tabs[index].terminal.feed(&bytes);
-                        if scroll_before > 0 {
-                            self.tabs[index].terminal.scroll_offset =
-                                scroll_before.min(self.tabs[index].terminal.max_scroll_offset());
-                        }
+                    let term = &mut self.tabs[index].terminal;
+                    let (offset_before, pushed_before) = (term.scroll_offset, term.scrolled_lines);
+                    term.feed(&data);
+                    if offset_before > 0 {
+                        let pushed = (term.scrolled_lines - pushed_before) as usize;
+                        term.scroll_offset = (offset_before + pushed).min(term.max_scroll_offset());
                     }
                     self.process_tab_effects(index);
                 }
                 PtyEvent::Exit { code } => {
+                    let code =
+                        code.or_else(|| self.tabs[index].pty.and_then(|id| self.pty.exit_code(id)));
                     let suffix = match code {
                         Some(code) => format!(" ({})", fmt_num(lang, &code.to_string())),
                         None => String::new(),
@@ -565,8 +587,33 @@ impl App {
                 }
             }
         }
+        if self.config.close_on_exit {
+            let mut closed = false;
+            for index in (0..self.tabs.len()).rev() {
+                if self.tabs[index].exited {
+                    self.close_tab(index);
+                    closed = true;
+                }
+            }
+            if closed {
+                self.request_redraw();
+                return;
+            }
+        }
         self.last_input = now;
-        self.request_redraw();
+        let holding = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.terminal.synchronized_output);
+        if holding {
+            let started = *self.sync_started.get_or_insert(now);
+            if now.saturating_duration_since(started) > Duration::from_millis(150) {
+                self.request_redraw();
+            }
+        } else {
+            self.sync_started = None;
+            self.request_redraw();
+        }
     }
 
     fn poll_cwds(&mut self) -> bool {
@@ -601,27 +648,29 @@ impl App {
         }
         tab.terminal.resize(cols, rows);
         if let Some(pty_id) = tab.pty {
-            let _ = self
-                .pty
-                .resize(pty_id, cols as u16, rows as u16);
+            let _ = self.pty.resize(pty_id, cols as u16, rows as u16);
         }
     }
 
     fn selection_text(&self, tab: &Tab) -> Option<String> {
         let selection = tab.selection?.normalized();
         let ((r0, c0), (r1, c1)) = selection;
-        let scroll = tab.terminal.scroll_offset;
+        let start = tab
+            .terminal
+            .scrollback_len()
+            .saturating_sub(tab.terminal.scroll_offset);
         let mut out = String::new();
-        for row in r0..=r1 {
-            let line = tab.terminal.view_line(row, scroll)?;
-            let start = if row == r0 { c0 } else { 0 };
-            let end = if row == r1 {
+        for abs_row in r0..=r1 {
+            let row = abs_row.checked_sub(start)?;
+            let line = tab.terminal.view_line(row, tab.terminal.scroll_offset)?;
+            let start_col = if abs_row == r0 { c0 } else { 0 };
+            let end = if abs_row == r1 {
                 c1.min(line.cells.len().saturating_sub(1))
             } else {
                 line.cells.len().saturating_sub(1)
             };
             let mut row_text = String::new();
-            for col in start..=end {
+            for col in start_col..=end {
                 if let Some(cell) = line.cells.get(col) {
                     if cell.is_spacer() {
                         continue;
@@ -631,7 +680,7 @@ impl App {
             }
             let trimmed = row_text.trim_end_matches(' ');
             out.push_str(trimmed);
-            if row < r1 && !line.wrapped {
+            if abs_row < r1 && !line.wrapped {
                 out.push('\n');
             }
         }
@@ -643,7 +692,10 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
-        let text = self.tabs.get(self.active).and_then(|tab| self.selection_text(tab));
+        let text = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| self.selection_text(tab));
         if let Some(text) = text {
             self.clipboard_store(text);
             if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -660,7 +712,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+        let normalized = normalize_paste(&text);
         let bracketed = self
             .tabs
             .get(self.active)
@@ -700,7 +752,7 @@ impl App {
         let raw = min + (max - min) * t;
         match kind {
             SliderKind::Opacity => {
-                let value = ((raw * 100.0).round() / 100.0).clamp(0.5, 1.0);
+                let value = ((raw * 100.0).round() / 100.0).clamp(0.6, 1.0);
                 self.config.opacity = value;
                 self.config.preset = self
                     .presets
@@ -724,13 +776,11 @@ impl App {
         self.schedule_save();
     }
 
-    fn handle_hit(&mut self, hit: HitBox, _x: f32, y: f32, event_loop: &dyn ActiveEventLoop) {
-        if !matches!(hit.action, HitAction::ShellInput) {
-            if self.ui.shell_focus {
-                self.ui.shell_focus = false;
-                self.config.shell = self.ui.shell_buf.trim().to_string();
-                self.ui.shell_buf = self.config.shell.clone();
-            }
+    fn handle_hit(&mut self, hit: HitBox, _x: f32, _y: f32, event_loop: &dyn ActiveEventLoop) {
+        if !matches!(hit.action, HitAction::ShellInput) && self.ui.shell_focus {
+            self.ui.shell_focus = false;
+            self.config.shell = self.ui.shell_buf.trim().to_string();
+            self.ui.shell_buf = self.config.shell.clone();
         }
         match hit.action {
             HitAction::NewTab => {
@@ -799,12 +849,13 @@ impl App {
                 self.schedule_save();
                 self.request_redraw();
             }
+            HitAction::CloseOnExit => {
+                self.config.close_on_exit = !self.config.close_on_exit;
+                self.schedule_save();
+                self.request_redraw();
+            }
             HitAction::FontFamily => {
-                const FONTS: [&str; 3] = [
-                    "JetBrainsMono Nerd Font",
-                    "JetBrains Mono",
-                    "monospace",
-                ];
+                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
                 let current = self.config.font_family.as_str();
                 let next = match FONTS.iter().position(|f| *f == current) {
                     Some(i) => FONTS[(i + 1) % FONTS.len()],
@@ -831,7 +882,6 @@ impl App {
                 self.schedule_save();
             }
         }
-        let _ = y;
     }
 
     fn dismiss_splash(&mut self, now: Instant) {
@@ -855,6 +905,37 @@ impl App {
             PhysicalKey::Code(code) => Some(code),
             PhysicalKey::Unidentified(_) => None,
         };
+
+        if ctrl && !alt && !meta && pk == Some(KeyCode::Tab) && !self.tabs.is_empty() {
+            let n = self.tabs.len();
+            let next = if shift {
+                (self.active + n - 1) % n
+            } else {
+                (self.active + 1) % n
+            };
+            self.select_tab(next);
+            return true;
+        }
+
+        if shift && !ctrl && !alt && !meta {
+            let dir: isize = match pk {
+                Some(KeyCode::PageUp) => 1,
+                Some(KeyCode::PageDown) => -1,
+                _ => 0,
+            };
+            if dir != 0 {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    if !tab.terminal.alt_active() {
+                        let page = tab.terminal.rows.saturating_sub(1).max(1) as isize;
+                        let max = tab.terminal.max_scroll_offset() as isize;
+                        let next = (tab.terminal.scroll_offset as isize + dir * page).clamp(0, max);
+                        tab.terminal.scroll_offset = next as usize;
+                    }
+                }
+                self.request_redraw();
+                return true;
+            }
+        }
 
         if ctrl && shift {
             match pk {
@@ -893,11 +974,9 @@ impl App {
                 _ => {}
             }
         }
-        if (ctrl || meta) && !shift && !alt {
-            if pk == Some(KeyCode::Comma) {
-                self.toggle_settings();
-                return true;
-            }
+        if (ctrl || meta) && !shift && !alt && pk == Some(KeyCode::Comma) {
+            self.toggle_settings();
+            return true;
         }
         false
     }
@@ -910,7 +989,9 @@ impl App {
     fn handle_shell_key(&mut self, event: &KeyEvent) {
         let mods = self.modifiers;
         match &event.logical_key {
-            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+            Key::Named(NamedKey::Escape)
+            | Key::Named(NamedKey::Enter)
+            | Key::Named(NamedKey::Tab) => {
                 self.ui.shell_focus = false;
                 self.ui.shell_buf = self.config.shell.trim().to_string();
                 self.request_redraw();
@@ -947,12 +1028,13 @@ impl App {
                         self.request_redraw();
                     }
                 }
-            } else if mods.control_key() && pk == Some(KeyCode::KeyU) {
-                if !self.ui.shell_buf.is_empty() {
-                    self.ui.shell_buf.clear();
-                    self.commit_shell_buffer();
-                    self.request_redraw();
-                }
+            } else if mods.control_key()
+                && pk == Some(KeyCode::KeyU)
+                && !self.ui.shell_buf.is_empty()
+            {
+                self.ui.shell_buf.clear();
+                self.commit_shell_buffer();
+                self.request_redraw();
             }
             return;
         }
@@ -1019,6 +1101,7 @@ impl App {
     }
 
     fn handle_ime_commit(&mut self, text: &str) {
+        self.ui.preedit.clear();
         if self.splash.is_some() {
             self.dismiss_splash(Instant::now());
             return;
@@ -1071,6 +1154,17 @@ impl App {
         Some((col, row))
     }
 
+    fn mouse_report_cell_clamped(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((col, row))
+    }
+
     fn send_mouse_report(&mut self, button: u8, kind: MouseReport, col: usize, row: usize) {
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
@@ -1085,10 +1179,30 @@ impl App {
     }
 
     fn pointer_in_terminal(&self, x: f32, y: f32) -> bool {
-        self.ui
-            .term_rect
-            .is_some_and(|rect| rect.contains(x, y))
+        self.ui.term_rect.is_some_and(|rect| rect.contains(x, y))
             && self.ui.grid.is_some_and(|grid| grid.clip.contains(x, y))
+    }
+
+    fn resize_direction(&self, x: f32, y: f32) -> Option<ResizeDirection> {
+        let window = self.window.as_ref()?;
+        if window.is_maximized() {
+            return None;
+        }
+        let size = window.surface_size();
+        let (w, h) = (size.width as f32, size.height as f32);
+        let e = 6.0 * window.scale_factor() as f32;
+        let (l, r, t, b) = (x < e, x > w - e, y < e, y > h - e);
+        Some(match (l, r, t, b) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
     }
 
     fn handle_pointer_button(
@@ -1110,8 +1224,26 @@ impl App {
 
         match state {
             ElementState::Pressed => {
+                if button == Some(MouseButton::Left) {
+                    if let Some(dir) = self.resize_direction(x, y) {
+                        if let Some(window) = &self.window {
+                            let _ = window.drag_resize_window(dir);
+                        }
+                        return;
+                    }
+                }
                 if let Some(hit) = self.ui.hit_at(x, y).cloned() {
-                    self.handle_hit(hit, x, y, event_loop);
+                    match (button, &hit.action) {
+                        (Some(MouseButton::Left), _) => self.handle_hit(hit, x, y, event_loop),
+                        (Some(MouseButton::Middle), HitAction::SelectTab(i)) => {
+                            let i = *i;
+                            self.close_tab(i);
+                            if self.tabs.is_empty() {
+                                event_loop.exit();
+                            }
+                        }
+                        _ => {}
+                    }
                     return;
                 }
                 if self.ui.settings_open && self.ui.shell_focus {
@@ -1119,9 +1251,9 @@ impl App {
                 }
                 if self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y)) {
                     self.ui.shell_focus = false;
-                    let double = self
-                        .last_topbar_click
-                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(400));
+                    let double = self.last_topbar_click.is_some_and(|t| {
+                        now.saturating_duration_since(t) < Duration::from_millis(400)
+                    });
                     if double {
                         if let Some(window) = &self.window {
                             window.set_maximized(!window.is_maximized());
@@ -1138,9 +1270,20 @@ impl App {
                 if self.pointer_in_terminal(x, y) {
                     self.last_input = now;
                     self.ui.shell_focus = false;
-                    let mouse_mode = self.tabs.get(self.active).map(|tab| tab.terminal.mouse_mode);
+                    if button == Some(MouseButton::Left) && self.modifiers.control_key() {
+                        if let Some(url) = self.hyperlink_at(x, y) {
+                            open_url(&url);
+                            return;
+                        }
+                    }
+                    let mouse_mode = self
+                        .tabs
+                        .get(self.active)
+                        .map(|tab| tab.terminal.mouse_mode);
                     let bypass = self.modifiers.shift_key();
-                    if let (Some(mode), Some((col, row))) = (mouse_mode, self.mouse_report_cell(x, y)) {
+                    if let (Some(mode), Some((col, row))) =
+                        (mouse_mode, self.mouse_report_cell(x, y))
+                    {
                         if mode != MouseMode::Off && !bypass {
                             if let Some(button_code) = mouse_button_code(button) {
                                 self.mouse_button_down = Some(button_code);
@@ -1151,11 +1294,61 @@ impl App {
                         }
                     }
                     if let Some((row, col)) = self.grid_cell(x, y) {
+                        let count = match self.last_click {
+                            Some((at, cell, n))
+                                if now.saturating_duration_since(at)
+                                    < Duration::from_millis(400)
+                                    && cell == (row, col) =>
+                            {
+                                n.saturating_add(1).min(3)
+                            }
+                            _ => 1,
+                        };
+                        self.last_click = Some((now, (row, col), count));
                         if let Some(tab) = self.tabs.get_mut(self.active) {
-                            tab.selection = Some(Selection {
-                                anchor: (row, col),
-                                head: (row, col),
-                            });
+                            let abs = tab.terminal.absolute_row(row);
+                            let (anchor, head) = if self.modifiers.shift_key() {
+                                (
+                                    tab.selection.map(|sel| sel.anchor).unwrap_or((abs, col)),
+                                    (abs, col),
+                                )
+                            } else if count >= 2 {
+                                let line = tab
+                                    .terminal
+                                    .view_line(row, tab.terminal.scroll_offset)
+                                    .cloned();
+                                let Some(line) = line else {
+                                    return;
+                                };
+                                if count >= 3 {
+                                    ((abs, 0), (abs, line.cells.len().saturating_sub(1)))
+                                } else {
+                                    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                                    let clicked = line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
+                                    if !is_word(clicked) {
+                                        ((abs, col), (abs, col))
+                                    } else {
+                                        let mut start = col;
+                                        while start > 0
+                                            && line
+                                                .cells
+                                                .get(start - 1)
+                                                .is_some_and(|c| is_word(c.ch))
+                                        {
+                                            start -= 1;
+                                        }
+                                        let mut end = col;
+                                        while line.cells.get(end + 1).is_some_and(|c| is_word(c.ch))
+                                        {
+                                            end += 1;
+                                        }
+                                        ((abs, start), (abs, end))
+                                    }
+                                }
+                            } else {
+                                ((abs, col), (abs, col))
+                            };
+                            tab.selection = Some(Selection { anchor, head });
                         }
                         self.selection_drag = true;
                         self.request_redraw();
@@ -1168,10 +1361,10 @@ impl App {
                 }
                 if self.selection_drag && button == Some(MouseButton::Left) {
                     self.selection_drag = false;
-                    let empty = self.tabs.get(self.active).is_some_and(|tab| {
-                        tab.selection
-                            .is_some_and(|sel| sel.anchor == sel.head)
-                    });
+                    let empty = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.selection.is_some_and(|sel| sel.anchor == sel.head));
                     if empty {
                         if let Some(tab) = self.tabs.get_mut(self.active) {
                             tab.selection = None;
@@ -1181,7 +1374,7 @@ impl App {
                 }
                 if let Some(button_code) = self.mouse_button_down.take() {
                     if button == mouse_button_from_code(button_code) {
-                        if let Some((col, row)) = self.mouse_report_cell(x, y) {
+                        if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
                             self.send_mouse_report(button_code, MouseReport::Release, col, row);
                         }
                     }
@@ -1190,7 +1383,30 @@ impl App {
         }
     }
 
+    fn hyperlink_at(&self, x: f32, y: f32) -> Option<String> {
+        let (row, col) = self.grid_cell(x, y)?;
+        let tab = self.tabs.get(self.active)?;
+        let cell = tab
+            .terminal
+            .view_line(row, tab.terminal.scroll_offset)?
+            .cells
+            .get(col)?;
+        let id = cell.hyperlink?;
+        tab.terminal.hyperlinks.get(&id).cloned()
+    }
+
     fn handle_pointer_moved(&mut self, x: f32, y: f32) {
+        if let Some(window) = &self.window {
+            let over_link = self.modifiers.control_key() && self.hyperlink_at(x, y).is_some();
+            let icon = if over_link {
+                CursorIcon::Pointer
+            } else {
+                self.resize_direction(x, y)
+                    .map(CursorIcon::from)
+                    .unwrap_or(CursorIcon::Default)
+            };
+            window.set_cursor(WindowCursor::Icon(icon));
+        }
         let old_hover = self.ui.hover;
         self.ui.hover = Some((x, y));
         let mut redraw = old_hover != Some((x, y));
@@ -1209,9 +1425,10 @@ impl App {
         if self.selection_drag {
             if let Some((row, col)) = self.grid_cell(x, y) {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let abs = tab.terminal.absolute_row(row);
                     if let Some(selection) = &mut tab.selection {
-                        if selection.head != (row, col) {
-                            selection.head = (row, col);
+                        if selection.head != (abs, col) {
+                            selection.head = (abs, col);
                             redraw = true;
                         }
                     }
@@ -1219,10 +1436,18 @@ impl App {
             }
         }
 
-        let mouse_mode = self.tabs.get(self.active).map(|tab| tab.terminal.mouse_mode);
+        let mouse_mode = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.mouse_mode);
         let bypass = self.modifiers.shift_key();
         if let (Some(mode), Some((col, row))) = (mouse_mode, self.mouse_report_cell(x, y)) {
-            if mode != MouseMode::Off && !bypass {
+            if mode != MouseMode::Off
+                && !bypass
+                && self.last_mouse_cell != Some((col, row))
+                && (self.mouse_button_down.is_some() || mode == MouseMode::Move)
+            {
+                self.last_mouse_cell = Some((col, row));
                 if let Some(button_code) = self.mouse_button_down {
                     if matches!(mode, MouseMode::Drag | MouseMode::Move) {
                         self.send_mouse_report(button_code, MouseReport::Motion, col, row);
@@ -1265,7 +1490,10 @@ impl App {
         if lines == 0.0 {
             return;
         }
-        let mouse_mode = self.tabs.get(self.active).map(|tab| tab.terminal.mouse_mode);
+        let mouse_mode = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.mouse_mode);
         if mouse_mode.is_some_and(|mode| mode != MouseMode::Off) && !self.modifiers.shift_key() {
             if let Some((col, row)) = self.mouse_report_cell(x, y) {
                 let button = if lines > 0.0 { 64 } else { 65 };
@@ -1273,13 +1501,31 @@ impl App {
             }
             return;
         }
-        let scale = self.ui_scale();
+        if let Some((true, app_keys)) = self
+            .tabs
+            .get(self.active)
+            .map(|t| (t.terminal.alt_active(), t.terminal.app_cursor_keys))
+        {
+            // No scrollback on the alternate screen: let the app see arrow keys.
+            let key: &[u8] = match (lines > 0.0, app_keys) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let count = lines.abs().ceil().clamp(1.0, 5.0) as usize;
+            let data: Vec<u8> = key
+                .iter()
+                .copied()
+                .cycle()
+                .take(key.len() * count)
+                .collect();
+            self.send_active(&data);
+            return;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            if tab.terminal.alt_active() {
-                return;
-            }
             let max_scroll = tab.terminal.max_scroll_offset();
-            let delta_px = lines * 3.0 * scale;
+            let delta_px = lines * 3.0; // rows, not pixels
             let current = tab.terminal.scroll_offset as f32;
             let next = (current + delta_px).round().clamp(0.0, max_scroll as f32) as usize;
             if next != tab.terminal.scroll_offset {
@@ -1325,7 +1571,7 @@ impl App {
             self.splash = None;
         }
         let rtl = i18n::is_rtl(self.lang);
-        let layout = {
+        let mut layout = {
             let renderer = self.renderer.as_mut().unwrap();
             compute_layout(
                 renderer,
@@ -1337,6 +1583,41 @@ impl App {
                 rtl,
             )
         };
+        layout.corner_radius = if window.is_maximized() {
+            0.0
+        } else {
+            12.0 * scale
+        };
+        layout.bg_alpha = if self.gpu.as_ref().is_some_and(|g| g.transparent) {
+            self.config.opacity.clamp(0.6, 1.0)
+        } else {
+            1.0
+        };
+        if let Some(tab) = self.tabs.get(self.active) {
+            let (cx, cy) = tab.terminal.cursor_position();
+            let pad = layout.pad;
+            let x = pad + cx as f32 * layout.cell_w;
+            let y = layout.term.y + pad + cy as f32 * layout.cell_h;
+            #[allow(deprecated)]
+            window.set_ime_cursor_area(
+                Position::Physical(PhysicalPosition::new(x.round() as i32, y.round() as i32)),
+                Size::Physical(PhysicalSize::new(
+                    layout.cell_w.round().max(1.0) as u32,
+                    layout.cell_h.round().max(1.0) as u32,
+                )),
+            );
+        }
+        let corner_radius = layout.corner_radius;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.terminal.cell_px = (
+                layout.cell_w.round().max(1.0) as u32,
+                layout.cell_h.round().max(1.0) as u32,
+            );
+            tab.terminal.screen_px = (
+                (layout.cols as f32 * layout.cell_w).round() as u32,
+                (layout.rows as f32 * layout.cell_h).round() as u32,
+            );
+        }
         self.last_cols = layout.cols;
         self.last_rows = layout.rows;
         self.sync_terminal_size(layout.cols, layout.rows);
@@ -1374,7 +1655,26 @@ impl App {
             return;
         };
         let active_term = self.tabs.get(self.active).map(|tab| &tab.terminal);
-        let selection = self.tabs.get(self.active).and_then(|tab| tab.selection);
+        let selection = self.tabs.get(self.active).and_then(|tab| {
+            let sel = tab.selection?.normalized();
+            let rows = tab.terminal.rows;
+            let to_view = |abs: usize| -> usize {
+                tab.terminal
+                    .viewport_row(abs)
+                    .unwrap_or_else(|| {
+                        abs.saturating_sub(
+                            tab.terminal
+                                .scrollback_len()
+                                .saturating_sub(tab.terminal.scroll_offset),
+                        )
+                    })
+                    .min(rows.saturating_sub(1))
+            };
+            Some(Selection {
+                anchor: (to_view(sel.0 .0), sel.0 .1),
+                head: (to_view(sel.1 .0), sel.1 .1),
+            })
+        });
         {
             let builder = FrameBuilder::new(
                 self.renderer.as_mut().unwrap(),
@@ -1409,7 +1709,6 @@ impl App {
             bg[2] as f32 / 255.0,
         ];
         let opacity = self.config.opacity;
-        let corner_radius = 12.0 * scale;
 
         let gpu = self.gpu.as_mut().unwrap();
         let renderer = self.renderer.as_mut().unwrap();
@@ -1485,9 +1784,9 @@ impl ApplicationHandler for App {
         let window: Arc<dyn Window> = Arc::from(window);
         let window_id = window.id();
         let display_handle = event_loop.owned_display_handle();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            display_handle,
-        )));
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(display_handle),
+        ));
         let surface = match instance.create_surface(Arc::clone(&window)) {
             Ok(surface) => surface,
             Err(err) => {
@@ -1496,35 +1795,42 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })) {
-            Ok(adapter) => adapter,
-            Err(err) => {
-                eprintln!("darky: no compatible GPU adapter: {err}");
-                event_loop.exit();
-                return;
-            }
-        };
-        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("darky device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        })) {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("darky: could not create GPU device: {err}");
-                event_loop.exit();
-                return;
-            }
-        };
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })) {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    eprintln!("darky: no compatible GPU adapter: {err}");
+                    event_loop.exit();
+                    return;
+                }
+            };
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("darky device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("darky: could not create GPU device: {err}");
+                    event_loop.exit();
+                    return;
+                }
+            };
         let size = window.surface_size();
-        let (config, transparent) =
-            configure_surface(&surface, &adapter, &device, size.width.max(1), size.height.max(1));
+        let (config, transparent) = configure_surface(
+            &surface,
+            &adapter,
+            &device,
+            size.width.max(1),
+            size.height.max(1),
+        );
         let mut renderer = Renderer::new(&device, &queue, config.format);
         renderer.mono_family = effective_mono(&self.config);
         renderer.ui_family = "DejaVu Sans".to_string();
@@ -1556,8 +1862,11 @@ impl ApplicationHandler for App {
         self.request_redraw();
     }
 
-    fn proxy_wake_up(&mut self, _event_loop: &dyn ActiveEventLoop) {
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.drain_pty_events();
+        if self.config.close_on_exit && self.tabs.is_empty() {
+            event_loop.exit();
+        }
     }
 
     fn window_event(
@@ -1599,10 +1908,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
-                self.ui.ctrl_down = self.modifiers.control_key();
             }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(event, event_loop),
-            WindowEvent::Ime(Ime::Commit(text)) => self.handle_ime_commit(&text),
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                self.ui.preedit.clear();
+                self.handle_ime_commit(&text);
+                self.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                if self.ui.preedit != text {
+                    self.ui.preedit = text;
+                    self.request_redraw();
+                }
+            }
             WindowEvent::Ime(_) => {}
             WindowEvent::PointerMoved { position, .. } => {
                 self.handle_pointer_moved(position.x as f32, position.y as f32);
@@ -1659,6 +1977,16 @@ impl ApplicationHandler for App {
             } else {
                 self.request_redraw();
                 wake = wake.min(now + Duration::from_millis(16));
+            }
+        }
+
+        if let Some(started) = self.sync_started {
+            let deadline = started + Duration::from_millis(150);
+            if now >= deadline {
+                self.sync_started = None;
+                self.request_redraw();
+            } else {
+                wake = wake.min(deadline);
             }
         }
 
@@ -1736,7 +2064,11 @@ fn encode_mouse(
     let y = (row as u32 + 1).min(2047) as usize;
     match term.mouse_encoding {
         MouseEncoding::Sgr => {
-            let suffix = if kind == MouseReport::Release { 'm' } else { 'M' };
+            let suffix = if kind == MouseReport::Release {
+                'm'
+            } else {
+                'M'
+            };
             Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
         }
         MouseEncoding::Urxvt => {
@@ -1745,7 +2077,7 @@ fn encode_mouse(
         }
         MouseEncoding::X10 => {
             let mut out = vec![0x1b, b'[', b'M'];
-            out.push(32u8.saturating_add(cb).min(255));
+            out.push(32u8.saturating_add(cb));
             out.push((32 + x).min(255) as u8);
             out.push((32 + y).min(255) as u8);
             Some(out)
@@ -1984,7 +2316,8 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     let code = code.unwrap_or(0);
 
     let text = if kitty_active {
-        if !ctrl && !meta
+        if !ctrl
+            && !meta
             && !matches!(
                 logical_named,
                 Some(NamedKey::Enter)
@@ -2046,7 +2379,6 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
         KeyEventType::Press
     };
 
-    let _ = KITTY_KB_ASSOCIATED_TEXT;
     KeyInput {
         code,
         shifted,
@@ -2056,6 +2388,29 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
         event_type,
         keypad,
     }
+}
+
+/// Normalize clipboard text before sending it to the shell. Control characters
+/// other than CR/TAB are dropped so an embedded `ESC[201~` cannot terminate
+/// bracketed paste and turn the remainder into typed input.
+fn normalize_paste(text: &str) -> String {
+    text.replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|&c| c == '\r' || c == '\t' || !c.is_control())
+        .collect()
+}
+
+fn open_url(url: &str) {
+    let allowed = ["http://", "https://", "mailto:", "file://"];
+    if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn main() {
@@ -2075,27 +2430,18 @@ fn main() {
     }
 }
 
-// Keep imports used by the drawing layer available to this module's helpers.
-#[allow(dead_code)]
-fn unused_markers() {
-    let _ = (FontFamily::Mono, ImageDraw {
-        image_id: 0,
-        x: 0.0,
-        y: 0.0,
-        w: 0.0,
-        h: 0.0,
-        uv: [0.0; 4],
-        alpha: 0.0,
-    }, rgba("#000000", 0.0), Color::Default, ThemeDef {
-        name: String::new(),
-        light: false,
-        background: String::new(),
-        foreground: String::new(),
-        cursor: String::new(),
-        selection_background: String::new(),
-        selection_foreground: String::new(),
-        accent: String::new(),
-        secondary: String::new(),
-        palette: Vec::new(),
-    });
+#[cfg(test)]
+mod tests {
+    use super::normalize_paste;
+
+    #[test]
+    fn paste_cannot_escape_bracketed_mode() {
+        let hostile = "safe\x1b[201~\rrm -rf ~\x03\nnext\tline";
+        let clean = normalize_paste(hostile);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x03'));
+        assert!(clean.contains("safe[201~"));
+        assert!(clean.contains('\r'));
+        assert!(clean.contains('\t'));
+    }
 }

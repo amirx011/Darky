@@ -37,38 +37,45 @@ pub fn detect_desktop() -> &'static str {
         .or_else(|| app::env_nonempty("DESKTOP_SESSION"))
         .unwrap_or_default();
     let xdg = raw.to_ascii_lowercase();
-    let desktop = if app::env_nonempty("HYPRLAND_INSTANCE_SIGNATURE").is_some() || xdg.contains("hyprland") {
-        "hyprland"
-    } else if xdg.contains("kde") || xdg.contains("plasma") {
-        "kde"
-    } else if xdg.contains("gnome") || xdg.contains("unity") {
-        "gnome"
-    } else if xdg.contains("xfce") {
-        "xfce"
-    } else if xdg.contains("cinnamon") {
-        "cinnamon"
-    } else if xdg.contains("mate") {
-        "mate"
-    } else if xdg.contains("lxqt") {
-        "lxqt"
-    } else if xdg.contains("lxde") {
-        "lxde"
-    } else if xdg.contains("sway") {
-        "sway"
-    } else if xdg.contains("cosmic") {
-        "cosmic"
-    } else if xdg.contains("budgie") {
-        "budgie"
-    } else if !xdg.is_empty() {
-        // Return the first colon-separated component for unknown desktops.
-        return Box::leak(xdg.split(':').next().unwrap_or("").to_string().into_boxed_str());
-    } else if app::env_nonempty("GNOME_DESKTOP_SESSION_ID").is_some() {
-        "gnome"
-    } else if app::cmd_exists("Hyprland") {
-        "hyprland"
-    } else {
-        "unknown"
-    };
+    let desktop =
+        if app::env_nonempty("HYPRLAND_INSTANCE_SIGNATURE").is_some() || xdg.contains("hyprland") {
+            "hyprland"
+        } else if xdg.contains("kde") || xdg.contains("plasma") {
+            "kde"
+        } else if xdg.contains("gnome") || xdg.contains("unity") {
+            "gnome"
+        } else if xdg.contains("xfce") {
+            "xfce"
+        } else if xdg.contains("cinnamon") {
+            "cinnamon"
+        } else if xdg.contains("mate") {
+            "mate"
+        } else if xdg.contains("lxqt") {
+            "lxqt"
+        } else if xdg.contains("lxde") {
+            "lxde"
+        } else if xdg.contains("sway") {
+            "sway"
+        } else if xdg.contains("cosmic") {
+            "cosmic"
+        } else if xdg.contains("budgie") {
+            "budgie"
+        } else if !xdg.is_empty() {
+            // Return the first colon-separated component for unknown desktops.
+            return Box::leak(
+                xdg.split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+                    .into_boxed_str(),
+            );
+        } else if app::env_nonempty("GNOME_DESKTOP_SESSION_ID").is_some() {
+            "gnome"
+        } else if app::cmd_exists("Hyprland") {
+            "hyprland"
+        } else {
+            "unknown"
+        };
     app::info(&format!("Detected desktop: {desktop}"));
     desktop
 }
@@ -85,18 +92,28 @@ pub fn detect_terminals() -> Vec<String> {
             add(&mut out, name);
         }
     }
-    if !app::cmd_exists("blackbox-terminal") && app::cmd_exists("flatpak") {
-        if app::output_str("flatpak", &["list"]).to_ascii_lowercase().contains("com.raggesilver.blackbox") {
-            add(&mut out, "blackbox");
-        }
+    if !app::cmd_exists("blackbox-terminal")
+        && app::cmd_exists("flatpak")
+        && app::output_str("flatpak", &["list"])
+            .to_ascii_lowercase()
+            .contains("com.raggesilver.blackbox")
+    {
+        add(&mut out, "blackbox");
     }
     if !app::cmd_exists("konsole") {
         let mut has = false;
-        if app::cmd_exists("flatpak") && app::output_str("flatpak", &["list"]).to_ascii_lowercase().contains("konsole") {
+        if app::cmd_exists("flatpak")
+            && app::output_str("flatpak", &["list"])
+                .to_ascii_lowercase()
+                .contains("konsole")
+        {
             has = true;
         } else if app::cmd_exists("snap") {
             if let Some(text) = app::run_capture("snap", &["list"]) {
-                if text.lines().any(|l| l.to_ascii_lowercase().starts_with("konsole")) {
+                if text
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("konsole"))
+                {
                     has = true;
                 }
             }
@@ -161,7 +178,17 @@ pub fn plasma_is_light() -> bool {
         if !app::cmd_exists(kc) {
             continue;
         }
-        scheme = app::capture_trim(kc, &["--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"]);
+        scheme = app::capture_trim(
+            kc,
+            &[
+                "--file",
+                "kdeglobals",
+                "--group",
+                "General",
+                "--key",
+                "ColorScheme",
+            ],
+        );
         if !scheme.is_empty() {
             break;
         }
@@ -223,22 +250,31 @@ pub fn plasma_is_light() -> bool {
 }
 
 fn trim_quotes(s: &str) -> String {
-    s.trim().trim_matches(|c| c == '\'' || c == '"').trim().to_string()
+    s.trim()
+        .trim_matches(|c| c == '\'' || c == '"')
+        .trim()
+        .to_string()
 }
 
 pub fn gnome_is_light() -> bool {
     let home = app::home();
     if app::cmd_exists("gsettings") {
-        let scheme = app::capture_trim("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"])
-            .to_ascii_lowercase()
-            .replace(['\'', '"', ' '], "");
+        let scheme = app::capture_trim(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "color-scheme"],
+        )
+        .to_ascii_lowercase()
+        .replace(['\'', '"', ' '], "");
         if scheme.contains("prefer-dark") {
             return false;
         }
         if scheme.contains("prefer-light") {
             return true;
         }
-        let gtk = trim_quotes(&app::capture_trim("gsettings", &["get", "org.gnome.desktop.interface", "gtk-theme"]));
+        let gtk = trim_quotes(&app::capture_trim(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "gtk-theme"],
+        ));
         if gtk.to_ascii_lowercase().contains("dark") {
             return false;
         }
@@ -282,10 +318,8 @@ pub fn xfce_is_light() -> bool {
     let lower = theme.to_ascii_lowercase();
     if lower.contains("dark") {
         false
-    } else if !theme.is_empty() {
-        true
     } else {
-        false
+        !theme.is_empty()
     }
 }
 
@@ -324,7 +358,11 @@ pub fn resolve_theme_name(want: &str) -> Option<String> {
                 "dark" => false,
                 _ => system_is_light(),
             };
-            if light { Some(format!("{base}-light")) } else { Some(base) }
+            if light {
+                Some(format!("{base}-light"))
+            } else {
+                Some(base)
+            }
         }
         _ => None,
     }

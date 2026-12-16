@@ -182,14 +182,13 @@ fn sdf_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, in.uv);
-    var alpha = globals.opacity;
+    var mask = 1.0;
     if (globals.radius > 0.0) {
         let px = in.uv * globals.screen;
         let half = globals.screen * 0.5;
         let d = sdf_round_box(px - half, half, globals.radius);
-        alpha = alpha * clamp(0.5 - d, 0.0, 1.0);
+        mask = clamp(0.5 - d, 0.0, 1.0);
     }
-    let a = c.a * alpha;
-    return vec4<f32>(c.rgb * a, a);
+    return vec4<f32>(c.rgb * mask, c.a * mask);
 }
 "#;

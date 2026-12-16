@@ -281,10 +281,7 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
 
     for (i, &(r, g, b)) in pal.ff_ramp.iter().enumerate() {
         let code = 255i32 - i as i32;
-        text = text.replace(
-            &format!("38;5;{code}m"),
-            &format!("38;2;{r};{g};{b}m"),
-        );
+        text = text.replace(&format!("38;5;{code}m"), &format!("38;2;{r};{g};{b}m"));
     }
 
     let (ar, ag, ab) = palette::hex_rgb(pal.accent);
@@ -484,9 +481,7 @@ pub fn apply_fastfetch_logo() -> bool {
         if empty_object {
             let mut new_line = String::new();
             new_line.push_str(&first_line[..brace]);
-            new_line.push_str(&format!(
-                "{{ \"source\": \"{logo}\", \"type\": \"file\" }}"
-            ));
+            new_line.push_str(&format!("{{ \"source\": \"{logo}\", \"type\": \"file\" }}"));
             new_line.push_str(&first_line[close + 1..]);
             lines[start] = new_line;
         } else {
@@ -521,9 +516,7 @@ pub fn apply_fastfetch_logo() -> bool {
             if has_type {
                 new_line.push_str(&format!(" \"source\": \"{logo}\","));
             } else {
-                new_line.push_str(&format!(
-                    " \"source\": \"{logo}\", \"type\": \"file\","
-                ));
+                new_line.push_str(&format!(" \"source\": \"{logo}\", \"type\": \"file\","));
             }
             new_line.push_str(&first[brace + 1..]);
             lines[start] = new_line;
@@ -590,7 +583,10 @@ fn nerd_font_installed() -> bool {
     if let Ok(rd) = fs::read_dir(&dir) {
         for entry in rd.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().to_ascii_lowercase().ends_with(".ttf")
+            if name
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".ttf")
                 && entry.path().is_file()
             {
                 return true;
@@ -697,7 +693,9 @@ pub fn apply_starship_palette(pal: &Palette) -> bool {
     if !content.contains("STARSHIP PROMPT — Darky Configuration") {
         return true;
     }
-    let has_palette_line = content.split('\n').any(|line| line.starts_with("palette = "));
+    let has_palette_line = content
+        .split('\n')
+        .any(|line| line.starts_with("palette = "));
     if !has_palette_line {
         return true;
     }
@@ -746,7 +744,12 @@ pub fn install_starship_from_github() -> bool {
     let extracted = downloaded
         && app::run_quiet(
             "tar",
-            &["-xzf", archive.to_string_lossy().as_ref(), "-C", tmp.to_string_lossy().as_ref()],
+            &[
+                "-xzf",
+                archive.to_string_lossy().as_ref(),
+                "-C",
+                tmp.to_string_lossy().as_ref(),
+            ],
         );
     let binary = tmp.join("starship");
     let mut ok = false;
@@ -811,11 +814,7 @@ pub fn install_starship(
     if !app::cmd_exists("starship") && manager != "nix" {
         app::info("Trying the official GitHub release as a last resort...");
         if install_starship_from_github() {
-            let path = format!(
-                "{}/.local/bin:{}",
-                app::home().display(),
-                app::path_env()
-            );
+            let path = format!("{}/.local/bin:{}", app::home().display(), app::path_env());
             std::env::set_var("PATH", path);
             app::success("Starship installed to ~/.local/bin.");
         }
@@ -836,10 +835,7 @@ pub fn install_starship(
         app::backup_once(&dest);
         let updated = starship_palette_text(&content, pal.key);
         if app::write_atomic(&dest, &updated) {
-            app::success(&format!(
-                "starship.toml copied ({} palette).",
-                pal.name
-            ));
+            app::success(&format!("starship.toml copied ({} palette).", pal.name));
             apply_starship_icons();
         } else {
             app::warn("Could not copy starship.toml.");
@@ -871,7 +867,10 @@ pub fn install_starship(
     };
 
     if app::file_contains(&rc, "starship init") {
-        app::success(&format!("Starship init already present in {}.", rc.display()));
+        app::success(&format!(
+            "Starship init already present in {}.",
+            rc.display()
+        ));
     } else if app::ask(&format!("  Add Starship init to {}?", rc.display())) {
         if !app::file_contains(&rc, ".local/bin") {
             app::append_line(&rc, "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky");
@@ -928,14 +927,13 @@ pub fn install_zsh_plugins(chosen_shell: &str) -> bool {
         let _ = fs::remove_dir_all(&dir);
         let url = format!("https://github.com/zsh-users/{name}.git");
         let dir_arg = dir.to_string_lossy().into_owned();
-        if app::run_quiet(
-            "git",
-            &["clone", "--depth=1", "--quiet", &url, &dir_arg],
-        ) {
+        if app::run_quiet("git", &["clone", "--depth=1", "--quiet", &url, &dir_arg]) {
             app::success(&format!("zsh: {name} installed."));
         } else {
             let _ = fs::remove_dir_all(&dir);
-            app::warn(&format!("Could not download {name} (no network?). Skipping."));
+            app::warn(&format!(
+                "Could not download {name} (no network?). Skipping."
+            ));
         }
     }
 
@@ -1004,7 +1002,9 @@ fn launch_watcher() -> bool {
 }
 
 fn autostart_desktop_path() -> PathBuf {
-    app::home().join(".config/autostart").join(WATCH_DESKTOP_NAME)
+    app::home()
+        .join(".config/autostart")
+        .join(WATCH_DESKTOP_NAME)
 }
 
 fn helper_desktop_path() -> PathBuf {
@@ -1064,7 +1064,11 @@ fn copy_compat_assets(lib: &Path) {
 /// desktop entry and make sure the shell finds `~/.local/bin`.
 pub fn install_darky_cli(chosen_shell: &str) -> bool {
     println!();
-    println!("{}━━━ Step 7: darky-theme command ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 7: darky-theme command ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
 
     let lib = app::home().join(".local/share/darky");
     let bin_dir = app::home().join(".local/bin");
@@ -1078,12 +1082,11 @@ pub fn install_darky_cli(chosen_shell: &str) -> bool {
     let old_wrapper = bin_dir.join("darky");
     if old_wrapper.is_file()
         && app::file_contains(&old_wrapper, "switch the Darky terminal theme")
+        && fs::remove_file(&old_wrapper).is_ok()
     {
-        if fs::remove_file(&old_wrapper).is_ok() {
-            app::info(
-                "Removed the old theme wrapper at ~/.local/bin/darky (reserved for the Darky app).",
-            );
-        }
+        app::info(
+            "Removed the old theme wrapper at ~/.local/bin/darky (reserved for the Darky app).",
+        );
     }
 
     let dest = bin_dir.join("darky-theme");
@@ -1131,7 +1134,11 @@ pub fn install_darky_cli(chosen_shell: &str) -> bool {
 /// Step 8: enable automatic light/dark sync on KDE Plasma, GNOME or XFCE.
 pub fn install_darky_autoswitch(desktop: &str) -> bool {
     println!();
-    println!("{}━━━ Step 8: Desktop light/dark sync ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 8: Desktop light/dark sync ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
 
     let desktop_name = match desktop {
         "kde" => "KDE Plasma",
@@ -1239,10 +1246,9 @@ fn watch_read_scheme(mode: &WatchMode) -> String {
             let combined = format!("{a}\n{b}");
             combined.trim_end_matches(['\n', '\r']).to_string()
         }
-        WatchMode::Xfce => stdout_trim_newlines(
-            "xfconf-query",
-            &["-c", "xsettings", "-p", "/Net/ThemeName"],
-        ),
+        WatchMode::Xfce => {
+            stdout_trim_newlines("xfconf-query", &["-c", "xsettings", "-p", "/Net/ThemeName"])
+        }
     }
 }
 
@@ -1335,8 +1341,8 @@ fn list_themes() {
 
 fn apply_theme_cli(name: &str) -> i32 {
     match name {
-        "auto" | "light" | "dark" | "blue" | "orange" | "purple" | "green"
-        | "blue-light" | "orange-light" | "purple-light" | "green-light" => {}
+        "auto" | "light" | "dark" | "blue" | "orange" | "purple" | "green" | "blue-light"
+        | "orange-light" | "purple-light" | "green-light" => {}
         _ => {
             eprintln!("darky-theme: unknown theme '{name}'");
             eprintln!("Run 'darky-theme list' to see the available themes.");

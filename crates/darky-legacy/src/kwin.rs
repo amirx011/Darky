@@ -48,12 +48,7 @@ const GLASS_RULES: [(&str, &str, &str, &str); 4] = [
         "2",
         "urxvt",
     ),
-    (
-        "st",
-        "4cab248e-09ba-4a4c-a1b0-4bc16e23e110",
-        "2",
-        "st",
-    ),
+    ("st", "4cab248e-09ba-4a4c-a1b0-4bc16e23e110", "2", "st"),
 ];
 
 /// The shell writes straight to `$HOME/.config`, not `$XDG_CONFIG_HOME`.
@@ -102,10 +97,7 @@ fn kwrite_delete(kwrite: &str, file: &Path, group: &str, key: &str) -> bool {
 fn kwin_cfg_get(file: &Path, group: &str, key: &str) -> String {
     if let Some(kread) = detect_kreadconfig() {
         let file = file.to_string_lossy().into_owned();
-        return app::capture_trim(
-            kread,
-            &["--file", &file, "--group", group, "--key", key],
-        );
+        return app::capture_trim(kread, &["--file", &file, "--group", group, "--key", key]);
     }
 
     // awk fallback used when kreadconfig5/6 is unavailable.
@@ -122,7 +114,7 @@ fn kwin_cfg_get(file: &Path, group: &str, key: &str) -> String {
         if current != group {
             continue;
         }
-        let line = line.trim_start_matches(|c: char| c == ' ' || c == '\t');
+        let line = line.trim_start_matches([' ', '\t']);
         if let Some(value) = line.strip_prefix(&prefix) {
             return value.to_string();
         }
@@ -234,7 +226,13 @@ fn apply_kwin_glass_inner(terminals: &[String]) -> bool {
         kwrite_set(kwrite, &rules, uuid, "types", "1");
         kwrite_set(kwrite, &rules, uuid, "opacityactive", GLASS_OPACITY_PERCENT);
         kwrite_set(kwrite, &rules, uuid, "opacityactiverule", "2");
-        kwrite_set(kwrite, &rules, uuid, "opacityinactive", GLASS_INACTIVE_PERCENT);
+        kwrite_set(
+            kwrite,
+            &rules,
+            uuid,
+            "opacityinactive",
+            GLASS_INACTIVE_PERCENT,
+        );
         kwrite_set(kwrite, &rules, uuid, "opacityinactiverule", "2");
         wrote = true;
     }
@@ -283,7 +281,11 @@ pub fn remove_kwin_glass() {
         ));
     }
 
-    if rules.is_file() && DARKY_RULE_IDS.iter().any(|id| app::file_contains(&rules, id)) {
+    if rules.is_file()
+        && DARKY_RULE_IDS
+            .iter()
+            .any(|id| app::file_contains(&rules, id))
+    {
         strip_glass_rules(&rules);
         app::success("KWin: Darky glass opacity rules removed.");
     }

@@ -9,7 +9,7 @@ pub mod kwin;
 pub mod palette;
 pub mod shell;
 pub mod state;
-pub mod theme;
 pub mod test_support;
+pub mod theme;
 pub mod uninstall;
 pub mod writers;

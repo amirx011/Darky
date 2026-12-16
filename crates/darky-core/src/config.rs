@@ -49,13 +49,27 @@ pub fn save_config_to(path: &Path, raw: &str) -> Result<(), String> {
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
     }
 
-    let tmp = path.with_extension("json.darky-tmp");
+    // One-time backup of whatever was there before Darky first rewrote it.
+    if path.is_file() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let backup = path.with_file_name(format!("{name}.darky-backup"));
+        if !backup.exists() {
+            let _ = fs::copy(path, &backup);
+        }
+    }
+
+    let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)
             .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
         file.write_all(pretty.as_bytes())
             .and_then(|_| file.write_all(b"\n"))
             .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("could not flush {}: {err}", tmp.display()))?;
     }
     fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
@@ -87,10 +101,8 @@ mod tests {
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "darky-term-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darky-term-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("config.json")
     }

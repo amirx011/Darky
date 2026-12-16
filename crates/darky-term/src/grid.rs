@@ -121,9 +121,15 @@ impl Scrollback {
         }
     }
 
-    pub fn push(&mut self, line: Line) {
+    pub fn push(&mut self, mut line: Line) {
         if self.limit == 0 {
             return;
+        }
+        // Trailing default blanks carry no information; dropping them keeps
+        // empty and short lines from costing a full row of cells each.
+        let blank = Cell::default();
+        while line.cells.last() == Some(&blank) {
+            line.cells.pop();
         }
         self.lines.push_back(line);
         while self.lines.len() > self.limit {

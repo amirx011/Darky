@@ -76,10 +76,7 @@ pub fn ensure_download_tools(manager: &str) {
             missing.join(" ")
         ));
     } else {
-        app::info(&format!(
-            "Installing required tools: {}",
-            missing.join(" ")
-        ));
+        app::info(&format!("Installing required tools: {}", missing.join(" ")));
     }
     for tool in missing {
         if !distro::install_pkg_silent(manager, tool) {
@@ -105,7 +102,11 @@ fn quiet_fetch(url: &str, dest: &Path, extra_timeout: bool) -> bool {
 
 pub fn install_nerd_font(manager: &str) {
     println!();
-    println!("{}━━━ Step 1b: Prompt icons (Nerd Font) ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 1b: Prompt icons (Nerd Font) ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
 
     if nerd_font_installed() {
         app::success("JetBrainsMono Nerd Font is installed — prompt icons enabled.");
@@ -150,12 +151,7 @@ pub fn install_nerd_font(manager: &str) {
     let _ = fs::remove_dir_all(&tmp);
     if app::run_quiet(
         "unzip",
-        &[
-            "-oq",
-            &zip.to_string_lossy(),
-            "-d",
-            &tmp.to_string_lossy(),
-        ],
+        &["-oq", &zip.to_string_lossy(), "-d", &tmp.to_string_lossy()],
     ) {
         let dest = home.join(".local/share/fonts/JetBrainsMonoNerdFont");
         let _ = fs::create_dir_all(&dest);
@@ -263,7 +259,11 @@ pub fn install_font_from_zip(manager: &str) -> bool {
 
 pub fn install_font(manager: &str) {
     println!();
-    println!("{}━━━ Step 1: JetBrains Mono Font ━━━{}", app::BOLD, app::RESET);
+    println!(
+        "{}━━━ Step 1: JetBrains Mono Font ━━━{}",
+        app::BOLD,
+        app::RESET
+    );
     let _ = detect_font_family();
 
     if jetbrains_installed() {

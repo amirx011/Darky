@@ -119,7 +119,11 @@ impl Cell {
     }
 
     pub fn append_extra(&mut self, ch: char) {
-        let mut text = self.extra.take().map(|s| s.into_string()).unwrap_or_default();
+        let mut text = self
+            .extra
+            .take()
+            .map(|s| s.into_string())
+            .unwrap_or_default();
         text.push(ch);
         self.extra = Some(text.into_boxed_str());
     }

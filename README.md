@@ -26,8 +26,8 @@ shaped and drawn directly on the GPU with `wgpu`, `glyphon` (cosmic-text) and
 `winit` — there is no Tauri shell, no WebKitGTK, no xterm.js and no Node.js
 toolchain. It keeps the Darky colour identity and install-time look presets
 from the original Darky theme project, while adding a fast native terminal
-window with tabs, a first-run splash, English-first localization and full
-Persian RTL support.
+window with tabs, a first-run splash, English-first localization and a Persian
+RTL interface.
 
 Darky 0.2 is a packaged native Linux app:
 
@@ -56,19 +56,25 @@ Darky 0.2 is a packaged native Linux app:
 ### Terminal emulation (`crates/darky-term`)
 
 - UTF-8 VT parser with wide characters, combining marks and grapheme cells
+- Per-cell terminal layout: every non-ASCII glyph is clipped to the cell it owns
+  (Persian, CJK, emoji, Nerd Icons) and right-to-left scripts shape as their own
+  runs, so fallback fonts never shift the rest of the row
+- IME preedit overlay and cursor-area reporting for Persian/CJK input
 - Main and alternate screens, scroll regions, origin mode, tab stops,
   insert/delete/erase operations and scrollback with view offsets
 - Complete SGR: 16/256/true-colour foreground/background, colon sub-parameters,
   bold, faint, italic, underline styles (single, double, curly, dotted,
   dashed), strikethrough, overline, inverse, hidden, blink, underline colour
 - OSC 0/2 titles, OSC 7 working-directory reporting, OSC 8 hyperlinks,
-  OSC 52 system clipboard read/write, OSC 133 shell integration markers,
+  OSC 52 system clipboard write, OSC 133 shell integration markers,
   OSC 4/10/11/12 colour queries
-- Device attributes, DSR/CPR, DECRQM private-mode queries, DECSCUSR
+- Device attributes, DSR/CPR, DECRQM private-mode queries, DECSCUSR,
+  `CSI 14t`/`CSI 16t`/`CSI 18t` window-size reports
 - Kitty keyboard protocol: flag stack, progressive enhancement, key
   reporting modes and associated text (including `u`-encoded keys)
 - Kitty graphics protocol: PNG/RGB/RGBA payloads, chunked transfers,
-  placements, deletions and error replies; images render as GPU quads
+  placements pinned to absolute lines, cursor advance (`C=1`), deletions and
+  error replies; images render as GPU quads
 - Mouse reporting: X10, UTF-8, SGR and URXVT encodings; click/drag/wheel
   reporting and motion tracking
 - Bracketed paste, focus reporting, cursor visibility and legacy special
@@ -86,8 +92,13 @@ Darky 0.2 is a packaged native Linux app:
 - Settings panel (`Ctrl+,`) with color themes, surface presets, opacity,
   typography, cursor and shell override; native sliders, elided labels and
   wheel scrolling
-- Selection with shift-click/word/line behaviour, copy/paste, clipboard
-  bridge with Wayland data-control and X11 fallback through `arboard`
+- Selection anchored to absolute lines (survives scrolling and new output),
+  double-click word and triple-click line selection, shift-click extend,
+  copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
+  through `arboard`
+- OSC 8 hyperlinks are underlined and Ctrl+click opens them through `xdg-open`
+- Optional `closeOnExit` setting closes a tab when its shell exits and quits
+  when the last tab is gone
 - English by default, LTR; switches to Persian RTL only when the system locale
   starts with `fa` (`fa`, `fa-IR`, `fa_IR`, …)
 
@@ -304,12 +315,15 @@ Default configuration:
   "cursorStyle": "block",
   "cursorBlink": true,
   "shell": "",
-  "splashSeen": false
+  "splashSeen": false,
+  "closeOnExit": false
 }
 ```
 
 `assets/presets.json` is embedded into the renderer at compile time as the
-source of defaults and theme palettes. `splashSeen` is missing-false in older
+source of defaults and theme palettes. Every key is optional: `closeOnExit`
+selects whether a tab closes when its shell exits (and the app quits with the
+last tab), `cursorStyle` accepts `block`, `bar`/`beam` and `underline`. `splashSeen` is missing-false in older
 configs, so upgrading from a pre-0.2 install shows the splash once after the
 upgrade. The app and legacy installer preserve unknown keys and write a
 one-time `.darky-backup` before updating an existing file.
@@ -535,7 +549,7 @@ Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
   not appear again.
 - **Window is blank or fails to start on Wayland/X11** — check that your GPU
   or Mesa driver provides Vulkan or OpenGL/EGL and that `wayland`/`libxkbcommon`
-  runtime libraries are installed. Try `WAYLAND_DISPLAY= X11` to force X11 or
+  runtime libraries are installed. Force X11 with `env -u WAYLAND_DISPLAY darky` or
   `WGPU_BACKEND=gl` to force the OpenGL backend.
 - **Shell is not `$SHELL`** — clear Settings → Terminal → Shell override and
   relaunch; the backend resolves `$SHELL` (or `/bin/bash` as a last resort).

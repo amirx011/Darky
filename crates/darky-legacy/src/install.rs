@@ -104,9 +104,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
             opts.theme_key = Some(key);
             opts.theme_chosen = true;
         } else {
-            app::warn(&format!(
-                "Unknown DARKY_THEME '{env_theme}' — ignoring it."
-            ));
+            app::warn(&format!("Unknown DARKY_THEME '{env_theme}' — ignoring it."));
         }
     }
     let mut i = 0;
@@ -128,9 +126,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
             "--preset" | "--terminal-preset" => {
                 i += 1;
                 if i >= args.len() {
-                    return Err(
-                        "--terminal-preset needs a value: matte, glass or solid.".into(),
-                    );
+                    return Err("--terminal-preset needs a value: matte, glass or solid.".into());
                 }
                 parse_preset_arg(&mut opts, &args[i])?;
             }
@@ -141,7 +137,11 @@ pub fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
                 let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
                 parse_preset_arg(&mut opts, raw)?;
             }
-            _ => app::warn(&format!("Unknown option: {arg} (see --help)")),
+            _ => {
+                return Err(format!(
+                "Unknown option: {arg}. Run 'darky-installer --help' to see the supported flags."
+            ))
+            }
         }
         i += 1;
     }
@@ -175,7 +175,8 @@ pub fn choose_theme(opts: &mut InstallOptions) -> bool {
     loop {
         print!(
             "{}Pick a theme [1-4 / name, Enter = blue]:{} ",
-            app::BOLD, app::RESET
+            app::BOLD,
+            app::RESET
         );
         let _ = io::stdout().flush();
         let mut ans = String::new();
@@ -229,7 +230,8 @@ pub fn choose_terminal_preset(opts: &mut InstallOptions) -> bool {
     loop {
         print!(
             "{}Pick a look [1-3 / matte / glass / solid, Enter = matte]:{} ",
-            app::BOLD, app::RESET
+            app::BOLD,
+            app::RESET
         );
         let _ = io::stdout().flush();
         let mut ans = String::new();
@@ -285,8 +287,30 @@ pub fn install_rounded_corners(desktop: &str) -> bool {
         app::warn("kwriteconfig not found. Skipping KWin config.");
         return true;
     };
-    let _ = app::run_quiet(kwrite, &["--file", "kwinrc", "--group", "Effect-Breeze", "--key", "RoundedCorners", "true"]);
-    let _ = app::run_quiet(kwrite, &["--file", "breezerc", "--group", "Windeco Exception 0", "--key", "OutlineIntensity", "OutlineOff"]);
+    let _ = app::run_quiet(
+        kwrite,
+        &[
+            "--file",
+            "kwinrc",
+            "--group",
+            "Effect-Breeze",
+            "--key",
+            "RoundedCorners",
+            "true",
+        ],
+    );
+    let _ = app::run_quiet(
+        kwrite,
+        &[
+            "--file",
+            "breezerc",
+            "--group",
+            "Windeco Exception 0",
+            "--key",
+            "OutlineIntensity",
+            "OutlineOff",
+        ],
+    );
     app::success("Rounded corners enabled (Breeze built-in).");
     if app::cmd_exists("qdbus6") {
         if app::run_quiet("qdbus6", &["org.kde.KWin", "/KWin", "reconfigure"]) {
@@ -323,7 +347,10 @@ pub fn install_darky_terminal_app(script_dir: &Path) -> bool {
         return true;
     }
     if is_executable(&app_bin) {
-        app::info(&format!("Darky is already installed at {}.", app_bin.display()));
+        app::info(&format!(
+            "Darky is already installed at {}.",
+            app_bin.display()
+        ));
         app::info(&format!(
             "Rebuild/update later with: bash {}",
             app_installer.display()
@@ -389,7 +416,9 @@ pub fn install_darky_terminal_app(script_dir: &Path) -> bool {
 
 fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
-        .map(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0)
+        .map(|m| {
+            m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+        })
         .unwrap_or(false)
 }
 
@@ -401,16 +430,35 @@ pub fn retheme_palette(pal: &Palette) -> i32 {
     let terminals = theme::detect_terminals();
     let dt_cfg = theme::darky_terminal_config_path();
     let dt_present = dt_cfg.is_file();
+    // Keep the user's current surface preset/opacity instead of resetting it.
+    let (preset, opacity) = std::fs::read_to_string(&dt_cfg)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|value| {
+            let preset = value
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .and_then(theme::resolve_terminal_preset)
+                .unwrap_or("matte");
+            let fallback = theme::terminal_preset_opacity(preset);
+            let opacity = value
+                .get("opacity")
+                .and_then(|v| v.as_f64())
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| fallback.to_string());
+            (preset, opacity)
+        })
+        .unwrap_or(("matte", "0.88".to_string()));
     if terminals.is_empty() && !dt_present {
         app::warn("No supported terminal found — nothing to re-theme.");
         return 0;
     }
     app::info(&format!("Switching to {}...", pal.name));
     if !terminals.is_empty() {
-        writers::run_terminal_writers(&terminals, pal, theme::terminal_preset_opacity("matte"));
+        writers::run_terminal_writers(&terminals, pal, &opacity);
     }
     run_step("desktop glass", || {
-        kwin::apply_desktop_glass(&desktop, &terminals);
+        kwin::apply_desktop_glass(desktop, &terminals);
         true
     });
     if desktop == "hyprland" {
@@ -428,7 +476,7 @@ pub fn retheme_palette(pal: &Palette) -> i32 {
     run_step("starship palette", || extras::apply_starship_palette(pal));
     if dt_present {
         run_step("darky terminal config", || {
-            theme::apply_darky_terminal_config("theme", pal, "matte", "0.88", false, &font_family)
+            theme::apply_darky_terminal_config("theme", pal, preset, &opacity, false, &font_family)
         });
     }
     if !theme::write_current_theme(pal.key) {
@@ -481,9 +529,21 @@ pub fn install_main(args: &[String]) -> i32 {
 
 pub fn install_full(mut opts: InstallOptions) -> i32 {
     println!();
-    println!("{}╔════════════════════════════════╗{}", app::CYAN, app::RESET);
-    println!("{}║     Darky-Plasma Installer     ║{}", app::CYAN, app::RESET);
-    println!("{}╚════════════════════════════════╝{}", app::CYAN, app::RESET);
+    println!(
+        "{}╔════════════════════════════════╗{}",
+        app::CYAN,
+        app::RESET
+    );
+    println!(
+        "{}║     Darky-Plasma Installer     ║{}",
+        app::CYAN,
+        app::RESET
+    );
+    println!(
+        "{}╚════════════════════════════════╝{}",
+        app::CYAN,
+        app::RESET
+    );
     println!();
 
     let manager = match distro::detect_distro() {
@@ -507,9 +567,7 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
     run_step("shell", || shell::install_shell(&mut shell_state, &manager));
     run_step("font", || font::install_fonts(&manager));
     let font_family = font::detect_font_family();
-    run_step("rounded corners", || {
-        install_rounded_corners(&desktop)
-    });
+    run_step("rounded corners", || install_rounded_corners(&desktop));
     let terminals = theme::detect_terminals();
     let mut themed = false;
     run_step("terminal theme", || {
@@ -547,9 +605,7 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
     run_step("darky-theme command", || {
         extras::install_darky_cli(&shell_state.chosen_shell)
     });
-    run_step("darky app", || {
-        install_darky_terminal_app(&script_dir)
-    });
+    run_step("darky app", || install_darky_terminal_app(&script_dir));
     run_step("light/dark sync", || {
         extras::install_darky_autoswitch(&desktop)
     });
@@ -558,7 +614,9 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
         hypr::apply_hyprland_config(&terminals, &font_family);
         true
     });
-    run_step("shell default", || shell::apply_shell_default(&mut shell_state));
+    run_step("shell default", || {
+        shell::apply_shell_default(&mut shell_state)
+    });
     run_step("shell rc", || shell::apply_shell_rc(&mut shell_state));
 
     println!();
@@ -570,8 +628,8 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
     );
     println!();
 
-    let has_display = app::env_nonempty("DISPLAY").is_some()
-        || app::env_nonempty("WAYLAND_DISPLAY").is_some();
+    let has_display =
+        app::env_nonempty("DISPLAY").is_some() || app::env_nonempty("WAYLAND_DISPLAY").is_some();
     if themed && io::stdin().is_terminal() && has_display {
         app::info(&format!(
             "Relaunching terminal with {} in 3 seconds...",
@@ -583,7 +641,10 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
             true
         });
     } else {
-        app::info(&format!("Open a new terminal to see the {} theme.", pal.name));
+        app::info(&format!(
+            "Open a new terminal to see the {} theme.",
+            pal.name
+        ));
     }
     distro::print_nixos_hint();
     0

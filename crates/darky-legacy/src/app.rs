@@ -77,8 +77,6 @@ pub fn assets_dir() -> PathBuf {
             candidates.push(dir.join("legacy"));
         }
     }
-    candidates.push(PathBuf::from("/tmp/darky-install/legacy"));
-    candidates.push(PathBuf::from("/tmp/darky-install"));
     candidates.push(home().join(".local/share/darky"));
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -250,7 +248,10 @@ pub fn lines_of(path: &Path) -> Vec<String> {
         return Vec::new();
     }
     // split like text files: drop a single trailing empty element.
-    let mut lines: Vec<String> = text.split('\n').map(|s| s.trim_end_matches('\r').to_string()).collect();
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|s| s.trim_end_matches('\r').to_string())
+        .collect();
     if lines.last().map(|s| s.is_empty()).unwrap_or(false) {
         lines.pop();
     }
@@ -287,14 +288,19 @@ pub fn ensure_trailing_newline(path: &Path) {
     if meta.len() == 0 {
         return;
     }
-    let Ok(mut f) = fs::File::open(path) else { return };
+    let Ok(mut f) = fs::File::open(path) else {
+        return;
+    };
     let mut buf = [0u8; 1];
     use std::io::{Seek, SeekFrom};
     if f.seek(SeekFrom::End(-1)).is_err() {
         return;
     }
     if f.read(&mut buf).unwrap_or(0) == 1 && buf[0] != b'\n' {
-        let _ = fs::OpenOptions::new().append(true).open(path).and_then(|mut w| w.write_all(b"\n"));
+        let _ = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut w| w.write_all(b"\n"));
     }
 }
 

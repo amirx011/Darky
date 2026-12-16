@@ -47,12 +47,33 @@ impl Default for Parser {
     }
 }
 
-const MAX_STRING: usize = 16 * 1024 * 1024;
+const MAX_OSC: usize = 1024 * 1024; // OSC 52 payloads
+const MAX_DCS: usize = 64 * 1024;
+const MAX_APC: usize = 8 * 1024 * 1024; // one kitty-graphics chunk
+const MAX_CSI_PARAMS: usize = 256;
+const MAX_CSI_PREFIX: usize = 8;
+const MAX_CSI_INTERMEDIATES: usize = 16;
 
 impl Parser {
     pub fn advance(&mut self, term: &mut Terminal, bytes: &[u8]) {
-        for &byte in bytes {
-            self.advance_byte(term, byte);
+        let mut index = 0;
+        while index < bytes.len() {
+            // Fast path: printable ASCII in the ground state cannot start a
+            // sequence, so hand whole runs straight to the printer.
+            if self.state == State::Ground && self.utf8_len == 0 {
+                let start = index;
+                while index < bytes.len() && matches!(bytes[index], 0x20..=0x7e) {
+                    index += 1;
+                }
+                if index > start {
+                    for &byte in &bytes[start..index] {
+                        term.print_char(byte as char);
+                    }
+                    continue;
+                }
+            }
+            self.advance_byte(term, bytes[index]);
+            index += 1;
         }
     }
 
@@ -87,15 +108,21 @@ impl Parser {
             },
             State::CsiEntry => match byte {
                 0x3c..=0x3f => {
-                    self.prefix.push(byte);
+                    if self.prefix.len() < MAX_CSI_PREFIX {
+                        self.prefix.push(byte);
+                    }
                     self.state = State::CsiParam;
                 }
                 0x30..=0x3b => {
-                    self.params.push(byte);
+                    if self.params.len() < MAX_CSI_PARAMS {
+                        self.params.push(byte);
+                    }
                     self.state = State::CsiParam;
                 }
                 0x20..=0x2f => {
-                    self.intermediates.push(byte);
+                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                        self.intermediates.push(byte);
+                    }
                     self.state = State::CsiIntermediate;
                 }
                 0x40..=0x7e => {
@@ -115,9 +142,15 @@ impl Parser {
                 _ => {}
             },
             State::CsiParam => match byte {
-                0x30..=0x3f => self.params.push(byte),
+                0x30..=0x3f => {
+                    if self.params.len() < MAX_CSI_PARAMS {
+                        self.params.push(byte);
+                    }
+                }
                 0x20..=0x2f => {
-                    self.intermediates.push(byte);
+                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                        self.intermediates.push(byte);
+                    }
                     self.state = State::CsiIntermediate;
                 }
                 0x40..=0x7e => {
@@ -140,7 +173,11 @@ impl Parser {
                 }
             },
             State::CsiIntermediate => match byte {
-                0x20..=0x2f => self.intermediates.push(byte),
+                0x20..=0x2f => {
+                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                        self.intermediates.push(byte);
+                    }
+                }
                 0x40..=0x7e => {
                     term.csi_dispatch(&self.prefix, &self.params, &self.intermediates, byte);
                     self.clear_sequence();
@@ -177,7 +214,7 @@ impl Parser {
                 _ => {}
             },
             State::Osc => match byte {
-                0x07 | 0x9c => {
+                0x07 => {
                     term.osc_dispatch(&self.string);
                     self.clear_sequence();
                     self.state = State::Ground;
@@ -188,7 +225,7 @@ impl Parser {
                     self.state = State::Ground;
                 }
                 _ => {
-                    if self.string.len() < MAX_STRING {
+                    if self.string.len() < MAX_OSC {
                         self.string.push(byte);
                     }
                 }
@@ -207,18 +244,13 @@ impl Parser {
                 }
             },
             State::Apc => match byte {
-                0x9c => {
-                    term.apc_dispatch(&self.string);
-                    self.clear_sequence();
-                    self.state = State::Ground;
-                }
                 0x1b => self.state = State::ApcEsc,
                 0x18 | 0x1a => {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
                 _ => {
-                    if self.string.len() < MAX_STRING {
+                    if self.string.len() < MAX_APC {
                         self.string.push(byte);
                     }
                 }
@@ -236,18 +268,13 @@ impl Parser {
                 }
             },
             State::Dcs => match byte {
-                0x9c => {
-                    term.dcs_dispatch(&self.string);
-                    self.clear_sequence();
-                    self.state = State::Ground;
-                }
                 0x1b => self.state = State::DcsEsc,
                 0x18 | 0x1a => {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
                 _ => {
-                    if self.string.len() < MAX_STRING {
+                    if self.string.len() < MAX_DCS {
                         self.string.push(byte);
                     }
                 }
@@ -265,10 +292,6 @@ impl Parser {
                 }
             },
             State::IgnoreString => match byte {
-                0x9c => {
-                    self.clear_sequence();
-                    self.state = State::Ground;
-                }
                 0x1b => self.state = State::IgnoreStringEsc,
                 0x18 | 0x1a => {
                     self.clear_sequence();
@@ -325,8 +348,8 @@ impl Parser {
                     self.utf8_need -= 1;
                     if self.utf8_need == 0 {
                         let mut cp: u32 = 0;
-                        for i in 0..self.utf8_len {
-                            cp = (cp << 6) | self.utf8_buf[i] as u32;
+                        for byte in &self.utf8_buf[..self.utf8_len] {
+                            cp = (cp << 6) | *byte as u32;
                         }
                         self.utf8_len = 0;
                         let ch = char::from_u32(cp).unwrap_or('\u{fffd}');

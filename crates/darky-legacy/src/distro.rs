@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 const REPO_URL: &str = "https://github.com/amirx011/Darky";
-const DEFAULT_TMP_DIR: &str = "/tmp/darky-install";
+static CLONE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 static NIX_MISSING: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 static CURRENT_MANAGER: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -66,9 +66,7 @@ fn parse_shell_value(raw: &str) -> String {
         }
         return rest.to_string();
     }
-    let end = s
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(s.len());
+    let end = s.find(|c: char| c.is_whitespace()).unwrap_or(s.len());
     let token = &s[..end];
     if token.starts_with('#') {
         String::new()
@@ -148,8 +146,8 @@ fn debian_family_id(id: &str) -> bool {
 /// `/etc/os-release`. Returns `pacman`, `dnf`, `apt`, `zypper`, `apk`,
 /// `xbps`, `emerge`, `eopkg` or `nix`, or the shell-compatible error message.
 pub fn detect_distro() -> Result<String, String> {
-    let osr = app::env_nonempty("DARKY_OS_RELEASE")
-        .unwrap_or_else(|| "/etc/os-release".to_string());
+    let osr =
+        app::env_nonempty("DARKY_OS_RELEASE").unwrap_or_else(|| "/etc/os-release".to_string());
     let path = Path::new(&osr);
     if !path.is_file() {
         return Err(format!("Could not detect distro. {osr} not found."));
@@ -300,9 +298,9 @@ pub fn darky_pkg_name(manager: &str, pkg: &str) -> String {
             "unzip" => "app-arch/unzip",
             "fastfetch" => "app-misc/fastfetch",
             "starship" => "app-misc/starship",
-            "ttf-jetbrains-mono"
-            | "jetbrains-mono-fonts-all"
-            | "jetbrains-mono-fonts" => "media-fonts/jetbrains-mono",
+            "ttf-jetbrains-mono" | "jetbrains-mono-fonts-all" | "jetbrains-mono-fonts" => {
+                "media-fonts/jetbrains-mono"
+            }
             other => other,
         }
         .to_string();
@@ -336,9 +334,7 @@ fn nixos_pkg_name(pkg: &str) -> String {
 
 fn nixos_want_pkg(pkg: &str) {
     let attr = nixos_pkg_name(pkg);
-    let mut guard = nix_missing_cell()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = nix_missing_cell().lock().unwrap_or_else(|e| e.into_inner());
     if !guard.iter().any(|p| p == &attr) {
         guard.push(attr);
     }
@@ -366,7 +362,11 @@ pub fn print_nixos_hint() {
         return;
     }
     println!();
-    println!("{}NixOS: packages this setup expects{}", app::BOLD, app::RESET);
+    println!(
+        "{}NixOS: packages this setup expects{}",
+        app::BOLD,
+        app::RESET
+    );
     println!("  These are optional. Add them to configuration.nix and rebuild:");
     println!();
     println!("    environment.systemPackages = with pkgs; [");
@@ -397,24 +397,15 @@ pub fn install_pkg_silent(manager: &str, pkg: &str) -> bool {
 
     match manager {
         "pacman" => {
-            if app::run_status(
-                "sudo",
-                &["pacman", "-S", "--needed", "--noconfirm", p],
-            ) {
+            if app::run_status("sudo", &["pacman", "-S", "--needed", "--noconfirm", p]) {
                 app::success(&format!("{pkg} installed."));
                 return true;
             }
             app::warn(&format!(
-                "Could not install {pkg} from the local database. Refreshing..."
+                "Could not install {pkg}. Run a full upgrade first (sudo pacman -Syu); \
+                 a partial upgrade (-Sy) is unsupported on Arch."
             ));
-            let _ = app::run_status("sudo", &["pacman", "-Sy", "--noconfirm"]);
-            if app::run_status(
-                "sudo",
-                &["pacman", "-S", "--needed", "--noconfirm", p],
-            ) {
-                app::success(&format!("{pkg} installed."));
-                return true;
-            }
+            return false;
         }
         "dnf" => {
             let dnf = dnf_cmd();
@@ -574,13 +565,9 @@ pub fn check_git() -> bool {
         return true;
     }
     app::warn("git not found.");
-    let manager = current_manager().unwrap_or_else(|| {
-        detect_distro().unwrap_or_default()
-    });
+    let manager = current_manager().unwrap_or_else(|| detect_distro().unwrap_or_default());
     if manager == "nix" {
-        print_error(
-            "git is required. On NixOS run: nix shell nixpkgs#git --command ./install.sh",
-        );
+        print_error("git is required. On NixOS run: nix shell nixpkgs#git --command ./install.sh");
         return false;
     }
     if app::ask("  Install git?") {
@@ -611,14 +598,32 @@ pub fn clone_repo() -> bool {
     }
 
     app::info("Cloning Darky repository...");
-    let tmp = Path::new(DEFAULT_TMP_DIR);
-    let _ = fs::remove_dir_all(tmp);
-    if !app::run_status("git", &["clone", "--depth=1", REPO_URL, DEFAULT_TMP_DIR]) {
-        print_error(
-            "Could not clone the Darky repository. Check your connection and run the installer again.",
-        );
+    let unique = format!(
+        "darky-install-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_dir = std::env::temp_dir().join(unique);
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    if tmp_dir.exists() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    if !app::run_status(
+        "git",
+        &["clone", "--depth=1", "--branch", &tag, REPO_URL, &tmp_str],
+    ) {
+        print_error(&format!(
+            "Could not clone the Darky repository at tag {tag}. Check your connection and run the installer again."
+        ));
         return false;
     }
+    // assets_dir() must resolve to the checkout's legacy/ directory.
+    std::env::set_var("DARKY_TMP_DIR", tmp_dir.join("legacy"));
+    let _ = CLONE_DIR.set(tmp_dir);
     app::success("Repository cloned.");
     true
 }
@@ -707,7 +712,7 @@ pub fn remove_pkg(manager: &str, pkg: &str) -> bool {
             let dnf = dnf_cmd();
             app::run_status("sudo", &[dnf.as_str(), "remove", "-y", p])
         }
-        "apt" => app::run_status("sudo", &["apt", "remove", "-y", "--autoremove", p]),
+        "apt" => app::run_status("sudo", &["apt", "remove", "-y", p]),
         "zypper" => app::run_status("sudo", &["zypper", "--non-interactive", "remove", p]),
         "apk" => app::run_status("sudo", &["apk", "del", p]),
         "xbps" => app::run_status("sudo", &["xbps-remove", "-y", p]),

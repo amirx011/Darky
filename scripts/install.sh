@@ -22,19 +22,20 @@ Darky is a native Rust terminal (wgpu + winit + glyphon); it needs no browser
 engine, web view, GTK or JavaScript toolchain to build or run.
 
 Build requirements:
-  - Rust (cargo) 1.80 or newer
+  - Rust (cargo) 1.90 or newer
   - A C linker (gcc / clang / lld)
   - Linux runtime libraries used through the app and graphics stack:
 
   Debian/Ubuntu: sudo apt install build-essential pkg-config \
-      libwayland-dev libwayland-egl-backend-dev libxkbcommon-dev \
-      libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb1-dev \
-      libvulkan1 libegl1 libgl1 libfontconfig1 libfreetype6
+      libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev \
+      libxrandr-dev libxcb1-dev libvulkan-dev libegl1-mesa-dev \
+      libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev
 
   Fedora/RHEL:   sudo dnf install gcc pkgconf-pkg-config \
       wayland-devel libxkbcommon-devel libX11-devel libXcursor-devel \
       libXi-devel libXrandr-devel libxcb-devel \
-      vulkan-loader mesa-libEGL mesa-libGL fontconfig freetype
+      vulkan-loader-devel mesa-libEGL-devel mesa-libGL-devel \
+      fontconfig-devel freetype-devel
 
   Arch:          sudo pacman -S base-devel pkgconf \
       wayland libxkbcommon libx11 libxcursor libxi libxrandr libxcb \
@@ -43,7 +44,7 @@ Build requirements:
   openSUSE:      sudo zypper install gcc pkg-config \
       wayland-devel libxkbcommon-devel libX11-devel libXcursor-devel \
       libXi-devel libXrandr-devel libxcb-devel \
-      libvulkan1 libEGL1 libGL1 fontconfig freetype2
+      libvulkan-devel libEGL-devel libGL-devel fontconfig-devel freetype2-devel
 EOF
 }
 
@@ -124,7 +125,8 @@ install -m 755 "$BIN" "$DEST/darky"
 install -m 644 "$REPO_DIR/assets/icons/128x128.png" "$ICON_DIR/128x128/apps/darky.png"
 install -m 644 "$REPO_DIR/assets/icons/512x512.png" "$ICON_DIR/512x512/apps/darky.png"
 
-sed "s|@EXEC@|$DEST/darky|g" "$REPO_DIR/packaging/common/darky.desktop.in" > "$APPS/darky.desktop"
+template="$(cat "$REPO_DIR/packaging/common/darky.desktop.in")"
+printf '%s\n' "${template//@EXEC@/$DEST/darky}" > "$APPS/darky.desktop"
 chmod 644 "$APPS/darky.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

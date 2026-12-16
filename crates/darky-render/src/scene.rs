@@ -25,7 +25,12 @@ impl Quad {
             radius: 0.0,
             border: 0.0,
             border_color: [0.0; 4],
-            clip: [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
+            clip: [
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+            ],
         }
     }
 

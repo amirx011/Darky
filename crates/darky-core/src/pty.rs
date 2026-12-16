@@ -1,26 +1,23 @@
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::thread;
 
 /// Events sent from a PTY session to the UI.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub enum PtyEvent {
-    Data { data: String },
+    Data { data: Vec<u8> },
     Exit { code: Option<i32> },
     Error { message: String },
 }
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     pid: Option<u32>,
     last_cwd: PathBuf,
@@ -52,7 +49,11 @@ impl PtyManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| std::env::var("SHELL").ok().filter(|value| !value.is_empty()))
+            .or_else(|| {
+                std::env::var("SHELL")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+            })
             .unwrap_or_else(|| "/bin/bash".to_string())
     }
 
@@ -78,6 +79,7 @@ impl PtyManager {
         cwd: Option<String>,
         cols: u16,
         rows: u16,
+        light_theme: bool,
         on_event: F,
     ) -> Result<u32, String>
     where
@@ -99,7 +101,7 @@ impl PtyManager {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "darky");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        cmd.env("COLORFGBG", "15;0");
+        cmd.env("COLORFGBG", if light_theme { "0;15" } else { "15;0" });
         let resolved_cwd = Self::resolve_cwd(cwd.as_deref());
         cmd.cwd(&resolved_cwd);
 
@@ -113,13 +115,28 @@ impl PtyManager {
             .master
             .try_clone_reader()
             .map_err(|err| format!("could not read from PTY: {err}"))?;
-        let writer = pair
+        let mut writer = pair
             .master
             .take_writer()
             .map_err(|err| format!("could not write to PTY: {err}"))?;
         let pid = child.process_id();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::Builder::new()
+            .name(format!("darky-pty-writer-{id}"))
+            .spawn(move || {
+                while let Ok(data) = writer_rx.recv() {
+                    if writer
+                        .write_all(&data)
+                        .and_then(|_| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| format!("could not start PTY writer: {err}"))?;
         thread::Builder::new()
             .name(format!("darky-pty-{id}"))
             .spawn(move || {
@@ -131,8 +148,9 @@ impl PtyManager {
                             break;
                         }
                         Ok(n) => {
-                            let data = STANDARD.encode(&buf[..n]);
-                            on_event(PtyEvent::Data { data });
+                            on_event(PtyEvent::Data {
+                                data: buf[..n].to_vec(),
+                            });
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(err) => {
@@ -154,7 +172,7 @@ impl PtyManager {
             id,
             PtySession {
                 master: pair.master,
-                writer,
+                writer: writer_tx,
                 child,
                 pid,
                 last_cwd: resolved_cwd,
@@ -180,15 +198,16 @@ impl PtyManager {
         self.write_bytes(id, data.as_bytes())
     }
 
-    /// Write raw bytes (keyboard input, terminal replies, bracketed paste).
+    /// Queue raw bytes (keyboard input, terminal replies, bracketed paste) for
+    /// a dedicated writer thread, so a shell that stops reading never blocks
+    /// the UI thread.
     pub fn write_bytes(&self, id: u32, data: &[u8]) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
-        let session = sessions.get_mut(&id).ok_or("unknown terminal session")?;
+        let sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
+        let session = sessions.get(&id).ok_or("unknown terminal session")?;
         session
             .writer
-            .write_all(data)
-            .and_then(|_| session.writer.flush())
-            .map_err(|err| format!("could not write to shell: {err}"))
+            .send(data.to_vec())
+            .map_err(|_| "terminal session closed".to_string())
     }
 
     pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String> {
@@ -212,6 +231,18 @@ impl PtyManager {
             let _ = session.child.wait();
         }
         Ok(())
+    }
+
+    /// Exit status of the child, if it has already finished.
+    pub fn exit_code(&self, id: u32) -> Option<i32> {
+        let mut sessions = self.sessions.lock().ok()?;
+        let session = sessions.get_mut(&id)?;
+        session
+            .child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|s| s.exit_code() as i32)
     }
 
     pub fn close_all(&self) {
@@ -256,6 +287,7 @@ mod tests {
                 None,
                 80,
                 24,
+                false,
                 move |event| {
                     let _ = tx.send(event);
                 },
@@ -269,8 +301,7 @@ mod tests {
         while std::time::Instant::now() < deadline && !output.contains("DARKY_PTY_OK") {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(PtyEvent::Data { data }) => {
-                    let bytes = STANDARD.decode(data).unwrap();
-                    output.push_str(&String::from_utf8_lossy(&bytes));
+                    output.push_str(&String::from_utf8_lossy(&data));
                 }
                 Ok(PtyEvent::Exit { .. }) => break,
                 Ok(PtyEvent::Error { .. }) => {}
@@ -295,11 +326,15 @@ mod tests {
                 Some(dir.to_string_lossy().into_owned()),
                 80,
                 24,
+                false,
                 |_| {},
             )
             .expect("spawn shell");
         let initial = manager.cwd(id).expect("initial cwd");
-        assert_eq!(std::fs::canonicalize(initial).unwrap(), std::fs::canonicalize(&dir).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(initial).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
         manager.write(id, "cd /tmp\n").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut current = String::new();

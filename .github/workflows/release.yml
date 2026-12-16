@@ -2,7 +2,6 @@ name: Release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -35,6 +34,10 @@ jobs:
             libfontconfig1-dev libfreetype6-dev \
             curl wget file rpm libarchive-tools zstd desktop-file-utils
 
+      - name: Check tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "${GITHUB_REF_NAME}" = "v$(tr -d '[:space:]' < VERSION)"
+
       - name: Workspace tests
         run: cargo test --workspace --locked
 
@@ -63,7 +66,8 @@ jobs:
             exit 1
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --clobber
+            echo "Release $tag already exists; bump VERSION instead of overwriting it" >&2
+            exit 1
           else
             gh release create "$tag" "${assets[@]}" \
               --title "Darky ${version}" \

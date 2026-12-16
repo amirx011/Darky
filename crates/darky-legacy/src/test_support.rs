@@ -41,13 +41,25 @@ pub fn dispatch(args: &[String]) -> i32 {
             0
         }
         "gnome-is-light" => {
-            if theme::gnome_is_light() { 0 } else { 1 }
+            if theme::gnome_is_light() {
+                0
+            } else {
+                1
+            }
         }
         "xfce-is-light" => {
-            if theme::xfce_is_light() { 0 } else { 1 }
+            if theme::xfce_is_light() {
+                0
+            } else {
+                1
+            }
         }
         "system-is-light" => {
-            if theme::system_is_light() { 0 } else { 1 }
+            if theme::system_is_light() {
+                0
+            } else {
+                1
+            }
         }
         "resolve-theme" => {
             let want = rest.first().map(String::as_str).unwrap_or("auto");
@@ -60,15 +72,27 @@ pub fn dispatch(args: &[String]) -> i32 {
             }
         }
         "write-watcher" => {
-            if extras::write_lightdark_watcher() { 0 } else { 1 }
+            if extras::write_lightdark_watcher() {
+                0
+            } else {
+                1
+            }
         }
         "install-autoswitch" => {
             let desktop = rest.first().map(String::as_str).unwrap_or("unknown");
-            if extras::install_darky_autoswitch(desktop) { 0 } else { 1 }
+            if extras::install_darky_autoswitch(desktop) {
+                0
+            } else {
+                1
+            }
         }
         "install-cli" => {
             let chosen = rest.first().map(String::as_str).unwrap_or("bash");
-            if extras::install_darky_cli(chosen) { 0 } else { 1 }
+            if extras::install_darky_cli(chosen) {
+                0
+            } else {
+                1
+            }
         }
         "install-app" => {
             let Some(script_dir) = rest.first() else {
@@ -81,21 +105,37 @@ pub fn dispatch(args: &[String]) -> i32 {
             }
         }
         "remove-terminal-app" => {
-            if uninstall::remove_darky_terminal(true) { 0 } else { 1 }
+            if uninstall::remove_darky_terminal(true) {
+                0
+            } else {
+                1
+            }
         }
         "remove-terminal-theme" => {
-            if uninstall::remove_terminal_theme_inner(true) { 0 } else { 1 }
+            if uninstall::remove_terminal_theme_inner(true) {
+                0
+            } else {
+                1
+            }
         }
         "remove-kwin-glass" => {
             kwin::remove_kwin_glass();
             0
         }
         "restore-extras" => {
-            if state::restore_extras() { 0 } else { 1 }
+            if state::restore_extras() {
+                0
+            } else {
+                1
+            }
         }
         "setup-fish" => {
             let path = rest.first().map(Path::new);
-            if writers::setup_fish(path) { 0 } else { 1 }
+            if writers::setup_fish(path) {
+                0
+            } else {
+                1
+            }
         }
         "strip-shell-lines" => {
             let Some(path) = rest.first() else {
@@ -115,7 +155,11 @@ pub fn dispatch(args: &[String]) -> i32 {
                 prev_shell_name: chosen.to_string(),
                 ..ShellState::default()
             };
-            if shell::apply_shell_default(&mut st) { 0 } else { 1 }
+            if shell::apply_shell_default(&mut st) {
+                0
+            } else {
+                1
+            }
         }
         "guard-zoxide" => {
             let Some(path) = rest.first() else {
@@ -125,7 +169,11 @@ pub fn dispatch(args: &[String]) -> i32 {
             0
         }
         "save-terminal-state" => {
-            if state::save_terminal_state(rest) { 0 } else { 1 }
+            if state::save_terminal_state(rest) {
+                0
+            } else {
+                1
+            }
         }
         "theme-writer" => {
             let Some(name) = rest.first().map(String::as_str) else {
@@ -230,9 +278,7 @@ pub fn dispatch(args: &[String]) -> i32 {
             let chosen = rest[3] == "1";
             let font = app::env_nonempty("DARKY_FONT_FAMILY")
                 .unwrap_or_else(|| "JetBrains Mono".to_string());
-            if theme::apply_darky_terminal_config(
-                "full", &pal, preset, opacity, chosen, &font,
-            ) {
+            if theme::apply_darky_terminal_config("full", &pal, preset, opacity, chosen, &font) {
                 0
             } else {
                 1
