@@ -335,6 +335,7 @@ Rules:
 | 43 | Dropdown menus/modals over the settings panel let underlying UI text show through | New overlay quad + text layer (`Scene::overlays`/`overlay_texts`, `overlay_text_renderer`), `FrameBuilder::overlay_layer` used for dropdowns and shell modal |
 | 44 | Top bar was a single strip and settings scroll was sluggish (34 px/notch); cursor/close controls cluttered the panel | Split into page-coloured title bar + lighter toolbar (`topbar_heights`), 96 px scaled settings wheel step with clamp, removed cursor/blink/close-on-exit controls from the panel (config keys kept) |
 | 45 | Shell selection lived in the legacy installer; missing shells had no in-app flow; Starship palette was installer-only | Shell buttons in settings with executable lookup, permission modal + background `pkexec`/`sudo` package install for bash/zsh/fish, Starship dropdown atomically rewriting `palette` in `~/.config/starship.toml` (keeps custom tables + backup), legacy matte/darker defaults |
+| 46 | Fedora 45 RPM install failed with `wayland is needed` even though `libwayland-client` was installed | Fedora 45 split the `wayland` package into `libwayland-*` subpackages with no `wayland` provider; spec now uses rich `Requires: (wayland or libwayland-client)` and `test-packaging.sh` guards it |
 
 ### Small but important guards
 

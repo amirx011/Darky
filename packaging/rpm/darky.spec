@@ -26,7 +26,7 @@ Requires:       libGL1
 Requires:       fontconfig
 Requires:       freetype2
 %else
-Requires:       wayland
+Requires:       (wayland or libwayland-client)
 Requires:       libxkbcommon
 Requires:       libxkbcommon-x11
 Requires:       libxcb

@@ -509,9 +509,11 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
   `libxi6`, `libxrandr2`, `libvulkan1`, `libegl1`, `libgl1`, `libfontconfig1`,
   `libfreetype6`; recommends `fonts-jetbrains-mono`, `xdg-utils` and
   `wl-clipboard`.
-- **RPM package**: conditional `Requires` for Fedora/RHEL (`wayland`,
-  `libxkbcommon`, `libxcb`, `libX11`, `vulkan-loader`, `mesa-libEGL`,
-  `fontconfig`, `freetype`) and openSUSE (`libwayland-client0`,
+- **RPM package**: conditional `Requires` for Fedora/RHEL
+  (`(wayland or libwayland-client)` so both the old `wayland` package and the
+  Fedora 45+ `libwayland-*` split work, `libxkbcommon`, `libxcb`, `libX11`,
+  `vulkan-loader`, `mesa-libEGL`, `fontconfig`, `freetype`) and openSUSE
+  (`libwayland-client0`,
   `libxkbcommon0`, `libxcb1`, `libX11-6`, `libvulkan1`, `libEGL1`,
   `fontconfig`, `freetype2`), with automatic ELF soname dependencies.
 - **Arch package**: depends on `wayland`, `libxkbcommon`, `libxkbcommon-x11`,
