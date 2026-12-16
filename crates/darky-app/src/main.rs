@@ -2036,10 +2036,8 @@ impl ApplicationHandler for App {
             }
         }
 
-        if self.save_deadline.is_none() && now >= self.next_config_poll {
-            if self.poll_config(now) {
-                self.request_redraw();
-            }
+        if self.save_deadline.is_none() && now >= self.next_config_poll && self.poll_config(now) {
+            self.request_redraw();
         }
         wake = wake.min(self.next_config_poll);
 

@@ -742,7 +742,7 @@ impl Renderer {
         // in the per-frame TextArea.
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
-        if self.shaped.len() > 512 && frame % 120 == 0 {
+        if self.shaped.len() > 512 && frame.is_multiple_of(120) {
             self.shaped
                 .retain(|_, entry| frame.saturating_sub(entry.last_used) < 60);
         }
