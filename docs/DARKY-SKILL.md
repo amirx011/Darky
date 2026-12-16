@@ -1,214 +1,222 @@
 ---
 name: darky-terminal-engineering
 description: >
-  راهنمای مهندسی، معماری و کاتالوگ باگ‌های ترمینال Darky برای انسان و ایجنت.
-  قبل از تغییر emulator، رندرر، پنل‌ها، نشست یا پروتکل‌ها این سند را بخوانید و
-  چک‌لیست پایان کار را اجرا کنید.
+  Engineering guide, architecture contract and bug catalog for the Darky
+  terminal. Read before changing the emulator, renderer, panes, session or
+  protocols, and run the done checklist after every change.
 metadata:
   project: Darky
   version: 0.2.1
-  head_commit: 875a583
+  head_commit: ac31109
   updated: 2026-12-16
 ---
 
-# Darky — مهارت مهندسی، معماری و گزارش کار
+# Darky — engineering skill, architecture and work report
 
-این سند سه چیز را کنار هم نگه می‌دارد:
+This document keeps three things together:
 
-1. **گزارش کار** سه مرحلهٔ بازبینی پس از نسخهٔ ۰.۲.۱ (باگ‌ها، پرفورمنس، قابلیت‌ها).
-2. **معماری و ساختار فعلی** کد، جریان داده و اینواریانت‌هایی که نباید بشکنند.
-3. **کاتالوگ باگ‌ها و گاردها** به‌شکل یک skill عملی: هر موردی که قبلاً خراب بوده،
-   حالا با چه قاعده‌ای از برگشتش جلوگیری می‌کنیم.
+1. **Work report** for the three review stages after 0.2.1 (bugs,
+   performance, features).
+2. **Current architecture and structure** of the code, data flow and the
+   invariants that must never break.
+3. **Bug catalog and guards** as an actionable skill: every case that used
+   to be broken and the rule that now prevents it from coming back.
 
-> **قبل از هر تغییر:** بخش «قواعد غیرقابل مذاکره» و «مدل مختصات» را بخوانید.
-> **بعد از هر تغییر:** چک‌لیست «تعریف انجام‌شدن» را کامل اجرا کنید.
-
----
-
-## ۱. قواعد غیرقابل مذاکره
-
-- **کپی کد ممنوع.** از هیچ ترمینال یا پروژهٔ متن‌باز دیگری کد کپی نمی‌شود؛ حتی
-  پروژه‌های مجاز. فقط می‌توان ساختار و معماری (مثل kitty، alacritty، wezterm)
-  را برای یادگیری مطالعه کرد. همهٔ پیاده‌سازی‌ها باید طراحی و نوشتهٔ خودمان باشد.
-- **موتور مرورگر ممنوع.** هیچ کدی از Servo/WebRender/Blitz/Chromium/Firefox
-  گرفته نمی‌شود.
-- **مجوزها:** فقط مجوزهای permissive (MIT / Apache-2.0 / BSD / ISC / Zlib /
-  BSL-1.0 / Unicode). `deny.toml` و `cargo deny` مرجع هستند.
-- **قرارداد UI حفظ شود:** پیش‌فرض انگلیسی و LTR؛ RTL فقط برای localeهایی که با
-  `fa` شروع می‌شوند. پنجره ۹۸۰×۶۲۰ و حداقل ۶۴۰×۴۰۰. عنوان تب = basename پوشهٔ
-  جاری و tooltip = مسیر کامل. تم‌ها، فونت‌ها و شکل مکان‌نما نباید رگرس شوند.
-- **خروجی ترمینال دادهٔ غیرقابل‌اعتماد است.** هر escape sequence جدید باید
-  تست رگرسیون/فاز داشته باشد؛ طول، حافظه و مختصات را clamp کنید.
-- **امنیت paste:** متن کلیپ‌بورد قبل از ارسال نرمال‌سازی می‌شود؛ `ESC` و
-  control characterها نباید بتوانند از bracketed paste فرار کنند.
-- **نوشتن فایل اتمیک:** config و session با tmp + rename ذخیره می‌شوند؛ کلیدهای
-  ناشناختهٔ config حفظ می‌شوند.
-- **نصب‌کنندهٔ legacy هرگز روی `$HOME` واقعی اجرا نشود.** تست‌ها باید HOME موقت
-  بسازند.
-- **VERSION و تگ:** نسخه فقط با `scripts/bump-version.sh` عوض می‌شود. تگ/ریلیز
-  فقط وقتی `VERSION` با manifestها یکی است. ریلیز موجود بازنویسی نمی‌شود.
-- **کامیت:** نویسنده `amirx011 <amirx011@users.noreply.github.com>` و مقصد
-  `origin main` در `https://github.com/amirx011/Darky.git`.
+> **Before any change:** read "Non-negotiable rules" and "Coordinate model".
+> **After any change:** complete the "Definition of done" checklist.
 
 ---
 
-## ۲. تصویر کلی و جریان داده
+## 1. Non-negotiable rules
+
+- **No copying code.** Do not copy code from any other terminal or
+  open-source project, even permissively licensed ones. You may only study
+  the structure and architecture (for example kitty, alacritty, wezterm) to
+  learn from it. Every implementation must be our own design and code.
+- **No browser engine.** Never take code from Servo/WebRender/Blitz/Chromium
+  or Firefox.
+- **Licences:** permissive licences only (MIT / Apache-2.0 / BSD / ISC /
+  Zlib / BSL-1.0 / Unicode). `deny.toml` and `cargo deny` are the reference.
+- **Keep the UI contract:** English default and LTR; RTL only for locales
+  starting with `fa`. Window opens at 980x620 with a 640x400 minimum. Tab
+  title = CWD basename, tooltip = full path. Themes, fonts and cursor shape
+  must not regress.
+- **Terminal output is untrusted input.** Every new escape sequence needs a
+  regression/fuzz test; clamp lengths, memory and coordinates.
+- **Paste safety:** clipboard text is normalized before sending; `ESC` and
+  control characters must not be able to escape a bracketed paste.
+- **Atomic file writes:** config and session are saved with tmp + rename;
+  unknown config keys are preserved.
+- **Never run the legacy installer on a real `$HOME`.** Tests must use a
+  temporary HOME.
+- **VERSION and tags:** version changes only through
+  `scripts/bump-version.sh`. Tag/release only when `VERSION` matches every
+  manifest. Never overwrite an existing GitHub Release.
+- **Commits:** author `amirx011 <amirx011@users.noreply.github.com>`, target
+  `origin main` at `https://github.com/amirx011/Darky.git`.
+
+---
+
+## 2. Big picture and data flow
 
 ```text
 keyboard / IME / mouse / DnD
-        │
-        ▼
-darky-app  (winit)  ── encode_key / mouse_report / paste ──▶ darky-core::pty ──▶ shell
-        │                                                        │
-        │  PTY events (Data/Exit/Error) ◀────────────────────────┘
-        ▼
+        |
+        v
+darky-app  (winit)  -- encode_key / mouse_report / paste --> darky-core::pty --> shell
+        |                                                        |
+        |  PTY events (Data/Exit/Error) <------------------------+
+        v
 darky-term::Terminal::feed(bytes)
-        │  grid + scrollback + marks + kitty graphics
-        ▼
-darky-app::draw  →  Scene (quads / texts / images / ui_quads / ui_texts / overlays)
-        │
-        ▼
-darky-render::Renderer  →  offscreen texture  →  composite  →  swapchain
+        |  grid + scrollback + marks + kitty graphics
+        v
+darky-app::draw  ->  Scene (quads / texts / images / ui_quads / ui_texts / overlays)
+        |
+        v
+darky-render::Renderer  ->  offscreen texture  ->  composite  ->  swapchain
 ```
 
-نکتهٔ کلیدی: **UI و ترمینال دو لایهٔ جدا** هستند. متن ترمینال در pass اول و
-متن/کادر UI در pass دوم رندر می‌شود تا پالت، جستجو، مودال paste و تنظیمات
-هرگز زیر متن ترمینال نروند.
+Key point: **UI and terminal content are two separate layers.** Terminal text
+is drawn in pass one, UI quads and text in pass two, so the palette, search
+bar, paste modal and settings never end up underneath terminal text.
 
 ---
 
-## ۳. ساختار فعلی پروژه
+## 3. Current project structure
 
 ```text
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
 ├── VERSION                     "0.2.1"
-├── deny.toml                   سیاست مجوز/منبع
-├── README.md                   معرفی، نصب، تنظیمات، میانبرها
-├── DESIGN.md                   تصمیم‌های رندرر و نقشهٔ راه
-├── points.md                   نکات توسعه‌دهنده
+├── deny.toml                   licence/source policy
+├── README.md                   overview, install, configuration, shortcuts
+├── DESIGN.md                   renderer decisions and roadmap
+├── points.md                   developer notes
 ├── docs/
-│   ├── DARKY-SKILL.md          همین سند
-│   └── screenshots/            تصاویر README
+│   ├── DARKY-SKILL.md          this document
+│   └── screenshots/            README images
 ├── assets/
-│   ├── presets.json            منبع تم‌ها، فونت‌ها، پیش‌فرض‌ها (embed)
+│   ├── presets.json            themes, fonts, defaults (embedded)
 │   ├── icon.svg / mark.svg
-│   └── icons/                  آیکون‌های برنامه
+│   └── icons/                  application icons
 ├── crates/
-│   ├── darky-app/              winit app
+│   ├── darky-app/              winit application
 │   │   └── src/
-│   │       ├── main.rs         ~4.7k خط: App، پنل‌ها، ورودی، نشست، helperها، تست‌ها
-│   │       ├── ui.rs           ~3.1k خط: Layout، FrameBuilder، hit box، اورلی‌ها
-│   │       └── i18n.rs         ~300 خط: EN/FA و برچسب پالت
-│   ├── darky-term/             امولاتور VT
-│   │   ├── src/terminal.rs     ~2.7k خط: گرید، scrollback، OSC/DCS، marks
-│   │   ├── src/parser.rs       پارسر UTF-8/VT
-│   │   ├── src/grid.rs         سلول‌ها، wide/combining
+│   │       ├── main.rs         ~4.7k lines: App, panes, input, session, helpers, tests
+│   │       ├── ui.rs           ~3.1k lines: layout, FrameBuilder, hit boxes, overlays
+│   │       └── i18n.rs         ~300 lines: EN/FA strings and palette labels
+│   ├── darky-term/             VT emulator
+│   │   ├── src/terminal.rs     ~2.7k lines: grid, scrollback, OSC/DCS, marks
+│   │   ├── src/parser.rs       UTF-8/VT parser
+│   │   ├── src/grid.rs         cells, wide/combining characters
 │   │   ├── src/kitty_graphics.rs
 │   │   ├── src/color.rs
-│   │   └── tests/emulator.rs   36 تست رگرسیون
+│   │   └── tests/emulator.rs   36 regression tests
 │   ├── darky-render/           wgpu + glyphon
 │   │   └── src/
-│   │       ├── renderer.rs     ~1.2k خط: بافرها، دو رندرر متن، دو pass
-│   │       ├── theme.rs        Config، presets، keybindings
-│   │       ├── scene.rs        نمایش‌لیست
+│   │       ├── renderer.rs     ~1.2k lines: buffers, two text renderers, two passes
+│   │       ├── theme.rs        Config, presets, keybindings
+│   │       ├── scene.rs        display list
 │   │       └── shaders.rs      WGSL
-│   ├── darky-core/             PTY و فایل‌ها
+│   ├── darky-core/             PTY and file handling
 │   │   └── src/{pty.rs,config.rs}
-│   └── darky-legacy/           نصب‌کنندهٔ تم قدیمی (خارج از مسیر اصلی UI)
-├── legacy/                     فایل‌های تم/پروفایل/شل نسخهٔ قدیمی
-├── packaging/                  deb/rpm/arch/appimage/portable + out (ساخت)
+│   └── darky-legacy/           original theme installer (outside the main UI path)
+├── legacy/                     legacy theme/profile/shell files
+├── packaging/                  deb/rpm/arch/appimage/portable + build output
 ├── scripts/                    bump-version / install / uninstall
-├── tests/                      fixtureها و fakebinهای تست توزیع
-└── target/                     خروجی ساخت (کامیت نمی‌شود)
+├── tests/                      distro fixtures and fake binaries
+└── target/                     build output (never committed)
 ```
 
 ---
 
-## ۴. معماری کریت‌ها
+## 4. Crate architecture
 
-### ۴.۱ `darky-term` — امولاتور
+### 4.1 `darky-term` — emulator
 
-- `Terminal::feed(&[u8])` تنها ورودی داده است؛ خروجی جانبی از طریق
-  `take_responses()` و `take_clipboard_requests()` خوانده می‌شود.
-- دو صفحهٔ `primary` و `alt`؛ `scrollback` فقط برای primary.
-- `Line.cells` سلول‌های styled دارد؛ سلول wide یک سلول + spacer، ترکیبی‌ها در
-  `cell.extra`.
-- stateهای مهم: `scroll_offset` (از پایین)، `scrolled_lines` (تعداد کل خطوطی
-  که از صفحه رد شده‌اند)، `prompt_markers` و `shell_marks` (absolute)،
-  `graphics.placements/images`، `key_stack` (Kitty keyboard)،
+- `Terminal::feed(&[u8])` is the only input; side-channel output is read via
+  `take_responses()` and `take_clipboard_requests()`.
+- Two screens, `primary` and `alt`; `scrollback` exists only for primary.
+- `Line.cells` holds styled cells; a wide character is one styled cell plus
+  a spacer cell, combining characters live in `cell.extra`.
+- Important state: `scroll_offset` (from the bottom), `scrolled_lines` (total
+  lines that left the top of the screen), `prompt_markers` and `shell_marks`
+  (absolute), `graphics.placements/images`, `key_stack` (Kitty keyboard),
   `slrm_enabled/left_margin/right_margin`.
-- `searchable_lines()` برای جستجو، `shell_marks()` برای ناوبری OSC 133.
-- `resize` باید `scrolled_lines` را هنگام pullback اصلاح کند و سلول‌های wide
-  را نرمال کند.
+- `searchable_lines()` feeds search; `shell_marks()` feeds OSC 133
+  navigation.
+- `resize` must adjust `scrolled_lines` on pullback and normalize wide cells.
 
-### ۴.۲ `darky-render` — رندرر
+### 4.2 `darky-render` — renderer
 
-- صحنه (`Scene`) شامل: `quads`, `texts`, `images`, `images_below`,
-  `ui_quads`, `ui_texts`, `overlays`.
-- رندر به یک texture آفسکرین `Rgba8UnormSrgb`؛ دو pass:
-  1. `Clear`: کوادها → تصاویر negative-z → متن ترمینال → تصاویر عادی.
-  2. `Load`: کوادهای UI → متن UI → overlayها (کادر گرد پنجره).
-  3. composite با opacity و گوشهٔ گرد.
-- دو نمونهٔ `glyphon::TextRenderer` (یکی ترمینال، یکی UI) با atlas مشترک؛
-  استفاده از یک نمونه برای هر دو باعث overwrite شدن vertex buffer می‌شود.
-- بافرهای GPU پایدار و رشدپذیر (`GrowBuffer`) با `queue.write_buffer`؛
-  `len` باید نگه داشته شود تا `slice()` هرگز بازهٔ خالی ندهد.
-- کش shaping بر اساس `ShapedKey` (متن + رنگ + وزن + ایتالیک + کلاس اسکریپت +
-  فونت)؛ sweep دوره‌ای برای ورودی‌های کهنه.
-- رنگ تم sRGB است؛ کواد/تصویر در shader به linear تبدیل می‌شوند و
-  `ColorMode::Accurate` گلیف‌ها ورودی sRGB می‌خواهد.
+- `Scene` contains `quads`, `texts`, `images`, `images_below`, `ui_quads`,
+  `ui_texts` and `overlays`.
+- Rendering targets an offscreen `Rgba8UnormSrgb` texture; two passes:
+  1. `Clear`: quads -> negative-z images -> terminal text -> normal images.
+  2. `Load`: UI quads -> UI text -> overlays (rounded window outline).
+  3. Composite onto the swapchain with opacity and rounded corners.
+- Two `glyphon::TextRenderer` instances (terminal and UI) share an atlas;
+  using one instance for both overwrites the vertex buffer.
+- Persistent growable GPU buffers (`GrowBuffer`) updated with
+  `queue.write_buffer`; `len` must be tracked so `slice()` never returns an
+  empty range.
+- Text shaping cache keyed by `ShapedKey` (content + colour + weight + italic
+  + script class + font), with periodic sweep.
+- Theme colours are sRGB; quads/images are converted to linear in the
+  shader, while `ColorMode::Accurate` expects sRGB glyph input.
 
-### ۴.۳ `darky-app` — اپلیکیشن
+### 4.3 `darky-app` — application
 
-- **تب = گروه پنل.** هر گروه یک `SplitNode` (Leaf/Split{axis, ratio}) دارد و
-  می‌تواند چند پنل با PTY مستقل داشته باشد. تب‌بار یک ردیف برای هر گروه است.
-- `Tab { id, group, terminal, pty, exited, title, cwd, selection }`؛
-  `group_focus` آخرین پنل فعال هر گروه را نگه می‌دارد.
-- `compute_pane_rects` درخت را به مستطیل‌ها و handleها تبدیل می‌کند؛
-  `resize_panes` برای هر پنل cols/rows/cell_px/screen_px را حساب و
-  `TIOCSWINSZ` را به‌روز می‌کند.
-- **ترتیب modal ورودی:**
-  splash → مودال paste → پالت → جستجو → فیلد shell تنظیمات →
-  میانبرهای config → encode کلید برای ترمینال.
-- IME commit هم از همین ترتیب پیروی می‌کند.
-- **ترتیب کلیک:** hit boxهای UI (آخری ثبت‌شده اولویت دارد) → handle تقسیم →
-  فوکوس پنل → Ctrl+click لینک → انتخاب/گزارش ماوس.
-- جستجو: `search_terminal` با regex (escape برای plain)، سقف ۵۰۰ نتیجه،
-  نمایش highlight در مختصات absolute.
-- پالت: ۲۲ دستور، فیلتر case-insensitive، برچسب EN/FA.
-- پنل‌ها: `Ctrl+Shift+D/E`، فوکوس `Ctrl+Alt+Arrow`، drag مرز، collapse هنگام
-  بستن پنل.
-- نشست: `save_session` روی تغییر/خروج، `restore_session` فقط اگر تب خالی و
-  `restoreSession=true` باشد.
+- **A tab is a pane group.** Every group owns a `SplitNode` (`Leaf` or
+  `Split { axis, ratio }`) and can hold several panes, each with its own PTY.
+  The tab bar shows one entry per group.
+- `Tab { id, group, terminal, pty, exited, title, cwd, selection }`;
+  `group_focus` remembers the active pane of each group.
+- `compute_pane_rects` turns the tree into pane rectangles and divider
+  handles; `resize_panes` computes cols/rows/cell_px/screen_px per pane and
+  updates `TIOCSWINSZ`.
+- **Modal input order:**
+  splash -> paste modal -> palette -> search -> settings shell field ->
+  configured shortcuts -> terminal key encoding.
+- IME commits follow the same order.
+- **Click order:** UI hit boxes (most recently registered first) -> split
+  handles -> pane focus -> Ctrl+click links -> selection/mouse reporting.
+- Search: `search_terminal` uses regex (escaped for plain search), caps at
+  500 matches and draws highlights in absolute coordinates.
+- Palette: 22 commands, case-insensitive filtering, EN/FA labels.
+- Panes: `Ctrl+Shift+D/E` to split, `Ctrl+Alt+Arrow` to focus, drag divider
+  to resize, collapse tree on pane close.
+- Session: `save_session` on layout change/exit; `restore_session` only when
+  there are no tabs yet and `restoreSession=true`.
 
-### ۴.۴ `darky-core`
+### 4.4 `darky-core`
 
-- `pty.rs`: spawn با ابعاد کاراکتری و پیکسلی، resize، write، cwd از
-  `/proc/<pid>/cwd`، بستن مؤدبانه با `SIGHUP` به process group و reaper
-  پس‌زمینه تا zombie نماند.
-- `config.rs`: مسیر config/session، خواندن/نوشتن اتمیک، fallback مسیر قدیمی
-  `~/.config/darky-terminal/config.json`، پشتیبانی `DARKY_CONFIG`.
+- `pty.rs`: spawn with character and pixel dimensions, resize, write, read
+  CWD from `/proc/<pid>/cwd`, graceful close with `SIGHUP` to the process
+  group and a background reaper so no zombie remains.
+- `config.rs`: config/session paths, atomic read/write, fallback to the old
+  `~/.config/darky-terminal/config.json`, `DARKY_CONFIG` support.
 
-### ۴.۵ `darky-legacy`
+### 4.5 `darky-legacy`
 
-نصب‌کنندهٔ تم/پروفایل نسخهٔ قدیمی؛ مستقل از UI اصلی. تست‌هایش نباید به HOME
-واقعی دست بزنند. تغییرات ترمینال معمولاً به این کریت مربوط نیست.
+Original theme/profile installer, independent from the main UI. Its tests
+must never touch a real HOME. Terminal work usually does not involve this
+crate.
 
 ---
 
-## ۵. مدل مختصات (منبع بیشترین باگ)
+## 5. Coordinate model (source of most bugs)
 
-سه دستگاه مختصات داریم و قاطی‌کردنشان تقریباً همیشه باگ است:
+We have three coordinate systems, and mixing them up is almost always a bug:
 
-| دستگاه | مبنا | مثال استفاده |
+| System | Basis | Example use |
 | --- | --- | --- |
-| viewport row | بالای ناحیهٔ دیده‌شده، ۰..rows-1 | کلیک ماوس، رسم |
-| scrollback row | ۰ = قدیمی‌ترین خط scrollback | `selection.anchor/head` |
-| absolute/mark row | ۰ = ابتدای تاریخچهٔ `scrolled_lines` | OSC 133، Kitty placement، search match |
+| viewport row | top of the visible area, 0..rows-1 | mouse clicks, drawing |
+| scrollback row | 0 = oldest scrollback line | `selection.anchor/head` |
+| absolute/mark row | 0 = start of `scrolled_lines` history | OSC 133, Kitty placements, search matches |
 
-تبدیل‌ها:
+Conversions:
 
 ```text
 absolute_row(view_row) = scrollback.len() - scroll_offset + view_row
@@ -216,113 +224,115 @@ viewport_top_absolute  = scrolled_lines - scroll_offset
 mark_row - (scrolled_lines - scrollback.len()) = scrollback_row
 ```
 
-قواعد:
+Rules:
 
-- **هر چیز مرتبط با OSC 133، Kitty placement و search** در absolute ذخیره شود؛
-  هنگام ED3 یا trim شدن scrollback، rebase/prune شود.
-- **selection** در scrollback row ذخیره می‌شود تا با اسکرول جابه‌جا نشود.
-- جستجو در scrollback کهنه هم باید کار کند؛ پس offset را clamp کنید
-  (`max_scroll_offset`) و نگذارید منفی شود.
-- هنگام resize به‌خصوص کوچک‌شدن، `scrolled_lines` ممکن است pullback شود؛
-  markerها و placementها باید هم‌زمان اصلاح شوند.
+- **Anything tied to OSC 133, Kitty placements or search** is stored in
+  absolute coordinates and rebased/pruned on ED3 or scrollback trim.
+- **Selection** is stored in scrollback rows so it does not shift while
+  scrolling.
+- Search must still work on older scrollback; clamp the offset
+  (`max_scroll_offset`) and never let it go negative.
+- On resize, especially shrinking, `scrolled_lines` may pull back; markers
+  and placements must be adjusted at the same time.
 
 ---
 
-## ۶. کاتالوگ باگ‌ها و گاردها
+## 6. Bug catalog and guards
 
-### مرحلهٔ ۱ — اصلاح باگ‌های بازبینی ۰.۲.۱ (`259ce88`)
+### Stage 1 — fixes from the 0.2.1 audit (`259ce88`)
 
-| # | باگ | اصلاح / گارد فعلی |
+| # | Bug | Fix / current guard |
 | --- | --- | --- |
-| 1 | پیشروی مکان‌نما در Kitty graphics با `C=1` هم انجام می‌شد | `C=0` پیشروی می‌کند، `C=1` می‌ماند؛ فقط actionهای نمایشی و با cell واقعی |
-| 2 | chunk ناتمام Kitty بین transferها باقی می‌ماند | reset صریح chunk در شروع/پایان ناموفق |
-| 3 | `a=p i=0` به‌جای خطا پذیرفته می‌شد | پاسخ `EINVAL` |
-| 4 | `a=t`/`a=T` شناسهٔ تخصیص‌یافته را گزارش نمی‌کرد | گزارش `id` واقعی |
-| 5 | `d=c` با `cell_x`/`abs_row` اشتباه تطبیق می‌داد | تطبیق هر دو مختصات |
-| 6 | `scrolled_lines` هنگام resize pullback اصلاح نمی‌شد | کاهش/بازتنظیم و rebase نشانه‌ها |
-| 7 | ED3 placementهای روی صفحه را پاک می‌کرد | نگه‌داشتن placementهای screen و rebase نشانه‌ها |
-| 8 | بعد از erase/ICH/DCH/insert-blank سلول wide ناسالم می‌ماند | `normalize_wide` بعد از هر ویرایش گرید |
-| 9 | شناسهٔ رشته‌ای OSC 8 با نقشهٔ عددی قاطی می‌شد | `hyperlink_ids: HashMap<String,u32>` |
-| 10 | نشانه‌های OSC 133 مطلق نبودند و prune نمی‌شدند | ذخیرهٔ absolute + prune/rebase |
-| 11 | ابعاد texture آفسکرین از سقف GPU رد می‌شد | clamp به `max_texture_dimension_2d` |
-| 12 | shader composite یک `globals.opacity` اضافه داشت | حذف و استفاده از `[w,h,radius,0]` |
-| 13 | PTY ابعاد پیکسلی نمی‌گرفت؛ بستن، zombie می‌گذاشت | پاس دادن screen_px؛ `SIGHUP` به `-pid` + reaper |
-| 14 | کنتراست تم تیره در چند رنگ کم بود | روشن‌تر کردن `palette[8]` (آبی/سبز/نارنجی/بنفش) |
+| 1 | Kitty graphics advanced the cursor even with `C=1` | `C=0` advances, `C=1` stays; only display actions and real cells |
+| 2 | Incomplete Kitty chunk survived between transfers | Explicit chunk reset on start/failed end |
+| 3 | `a=p i=0` was accepted instead of rejected | `EINVAL` reply |
+| 4 | `a=t`/`a=T` did not report the allocated id | Report the real `id` |
+| 5 | `d=c` matched the wrong `cell_x`/`abs_row` | Match both coordinates |
+| 6 | `scrolled_lines` not corrected on resize pullback | Adjust and rebase markers |
+| 7 | ED3 erased on-screen placements | Keep screen placements and rebase markers |
+| 8 | Wide cells left invalid after erase/ICH/DCH/insert-blank | `normalize_wide` after every grid edit |
+| 9 | String OSC 8 ids collided with numeric map | `hyperlink_ids: HashMap<String,u32>` |
+| 10 | OSC 133 markers were not absolute and not pruned | Store absolute + prune/rebase |
+| 11 | Offscreen texture size could exceed the GPU limit | Clamp to `max_texture_dimension_2d` |
+| 12 | Composite shader had an extra `globals.opacity` | Removed; use `[w,h,radius,0]` |
+| 13 | PTY did not receive pixel dimensions; closing left zombies | Pass `screen_px`; `SIGHUP` to `-pid` + reaper |
+| 14 | Contrast was low on several dark theme colours | Brightened `palette[8]` (blue/green/orange/purple) |
 
-### مرحلهٔ ۲ — پرفورمنس و پروتکل (`ccad845` + `8bbea86`)
+### Stage 2 — performance and protocol (`ccad845` + `8bbea86`)
 
-| # | مشکل | اصلاح / گارد فعلی |
+| # | Problem | Fix / current guard |
 | --- | --- | --- |
-| 15 | هر فریم بافر GPU جدید می‌ساخت | `GrowBuffer` پایدار + `write_buffer` برای quad/overlay/image/UI |
-| 16 | هر فریم همهٔ متن‌ها دوباره shape می‌شد | کش `ShapedKey` + sweep دوره‌ای + آپدیت viewport فقط با تغییر اندازه |
-| 17 | XTGETTCAP همیشه پاسخ منفی می‌داد | پاسخ hex چندقابلیتی: `TN`, `CY`, `RGB`, `TC`, `SYNC`, `SMULX`, `SETULC`, `CO`/`COLORS` |
-| 18 | DECSLRM ناقص بود | فیلدهای margin، فعال‌سازی `?69`، `DECRQM ?69`، عملیات margin-aware، reset در resize/reset |
-| 19 | تصاویر z منفی روی متن می‌افتادند | `Scene.images_below` و pass قبل از متن |
-| 20 | تغییر config نیاز به restart داشت | poll هر ۵۰۰ms بر اساس `(mtime,len)`؛ هنگام `save_dirty` رد می‌شود |
+| 15 | New GPU buffers allocated every frame | Persistent `GrowBuffer` + `write_buffer` for quads/overlays/images/UI |
+| 16 | All text re-shaped every frame | `ShapedKey` cache + periodic sweep + viewport-only update on resize |
+| 17 | XTGETTCAP always replied negatively | Multi-capability hex replies: `TN`, `CY`, `RGB`, `TC`, `SYNC`, `SMULX`, `SETULC`, `CO`/`COLORS` |
+| 18 | DECSLRM was incomplete | Margin fields, `?69` mode, `DECRQM ?69`, margin-aware operations, reset on resize/reset |
+| 19 | Negative-z images drew over text | `Scene.images_below` drawn before text |
+| 20 | Config changes required a restart | Poll every 500 ms by `(mtime,len)`; skip while `save_dirty` is set |
 
-### مرحلهٔ ۳ — قابلیت‌ها و باگ‌های حین پیاده‌سازی (`875a583`)
+### Stage 3 — features and bugs found during implementation (`875a583`)
 
-| # | مشکل | اصلاح / گارد فعلی |
+| # | Problem | Fix / current guard |
 | --- | --- | --- |
-| 21 | پنیک `wgpu buffer slice can not be empty` در startup | `GrowBuffer.len` و `slice() -> ..len` |
-| 22 | متن UI زیر متن ترمینال گم می‌شد | لایهٔ `ui_quads`/`ui_texts` + رندرر دوم متن + pass دوم |
-| 23 | `Alt+Arrow` با readline تداخل داشت | پیش‌فرض فوکوس پنل `Ctrl+Alt+Arrow` |
-| 24 | نتایج جستجو بعد از `clear_scrollback` کهنه می‌ماند | بازمحاسبه در صورت باز بودن نوار جستجو |
-| 25 | تشخیص paste ناامن، `sudo` تنها یا با tab را نمی‌گرفت | نرمال‌سازی whitespace + تطبیق توکنی الگوها |
-| 26 | هر متن plaintext که با `/` شروع می‌شد به shell می‌رفت | فقط مسیرهای موجود روی دیسک + کوتیشن امن |
-| 27 | IME commit در اورلی‌ها به ترمینال می‌رفت | مسیردهی commit به پالت/جستجو/مودال |
-| 28 | نشست خراب می‌توانست نیمه‌بازیابی شود | اعتبارسنجی کامل قبل از ساخت + نوشتن اتمیک + سقف ۳۲ پنل |
-| 29 | مفهوم تب و پنل قاطی می‌شد | تب = گروه پنل؛ `group_focus` و `split_trees` جدا |
-| 30 | اولین wheel/click روی پنل غیرفعال مختصات پنل قبلی را می‌گرفت | فوکوس اول انجام می‌شود؛ برای wheel در mouse-mode اولین رویداد ممکن است از دست برود (محدودیت شناخته‌شده) |
+| 21 | Panic `wgpu buffer slice can not be empty` on startup | `GrowBuffer.len` and `slice() -> ..len` |
+| 22 | UI text disappeared underneath terminal text | `ui_quads`/`ui_texts` layer + second text renderer + second pass |
+| 23 | `Alt+Arrow` clashed with readline | Default pane focus changed to `Ctrl+Alt+Arrow` |
+| 24 | Search results stayed stale after `clear_scrollback` | Recompute when the search bar is open |
+| 25 | Unsafe paste guard missed bare `sudo` or `sudo` with tabs | Whitespace normalization + token-based pattern matching |
+| 26 | Any plain text starting with `/` was sent to the shell | Existing paths on disk only + safe shell quoting |
+| 27 | IME commits went to the terminal while overlays were open | Route commits to palette/search/modal |
+| 28 | Corrupt session could restore halfway | Validate fully before building + atomic write + 32-pane cap |
+| 29 | Tab and pane concepts were mixed | Tab = pane group; separate `group_focus` and `split_trees` |
+| 30 | First wheel/click on an inactive pane used the old pane's coordinates | Focus happens first; for mouse-mode wheel the first event may be lost (known limitation) |
 
-### گاردهای کوچک اما مهم
+### Small but important guards
 
-- `normalize_paste`: `\r\n`/`\n` → `\r`، حذف `ESC` و controlها؛ `ESC[201~`
-  نمی‌تواند bracketed paste را ببندد.
-- `file_uri_to_path`: پشتیبانی `file://localhost`، percent-decode، رد کردن
-  URI غیرمحلی.
-- `shell_quote_path`: همیشه single-quote و escape کردن `'`.
-- `is_unsafe_paste`: فقط وقتی bracketed paste خاموش است؛ multi-line یا
+- `normalize_paste`: `\r\n`/`\n` -> `\r`, strips `ESC` and control
+  characters; `ESC[201~` cannot terminate a bracketed paste early.
+- `file_uri_to_path`: supports `file://localhost`, percent-decodes, rejects
+  non-local URIs.
+- `shell_quote_path`: always single-quotes and escapes `'`.
+- `is_unsafe_paste`: only when bracketed paste is off; multi-line text or
   `sudo`/`rm -rf`/`mkfs`/`dd if=`/fork bomb.
-- `search_terminal`: سقف ۵۰۰ نتیجه و `size_limit` برای regex.
-- `url_at_view_cell`: پیمایش خطوط wrapped و نقشهٔ char→cell.
-- `restore_session`: فقط پوشه‌های موجود، حداکثر ۳۲ پنل، split tree باید
-  دقیقاً همهٔ leafها را پوشش دهد وگرنه fallback زنجیره‌ای.
-- `close_tab`: اصلاح `active` وقتی index کوچک‌تر از active است؛ انتخاب پنل
-  جایگزین از همان گروه؛ collapse درخت.
-- `process_tab_effects`: پاسخ‌های emulator و درخواست‌های clipboard را مصرف
-  می‌کند؛ تغییر cwd/title را هم اعمال می‌کند.
+- `search_terminal`: caps at 500 matches and sets `size_limit` for regex.
+- `url_at_view_cell`: walks soft-wrapped lines and maps char -> cell.
+- `restore_session`: existing directories only, max 32 panes, split tree must
+  cover every leaf exactly once or fall back to a chain.
+- `close_tab`: fixes `active` when the closed index is before it; picks the
+  replacement pane from the same group; collapses the tree.
+- `process_tab_effects`: consumes emulator replies and clipboard requests;
+  applies CWD/title changes too.
 
 ---
 
-## ۷. گزارش کار
+## 7. Work report
 
-| مرحله | کامیت | دامنه | تست |
+| Stage | Commit | Scope | Tests |
 | --- | --- | --- | --- |
-| بازبینی پایه | `04aab33` | نسخهٔ ۰.۲.۱ و اصلاحات قبلی | سبز |
-| Stage 1 | `259ce88` | ۱۴ باگ پروتکل/امولاتور/PTY/رندر | ۳۲ تست emulator |
-| Stage 2 | `ccad845`, `8bbea86` | بافر پایدار، کش متن، XTGETTCAP، DECSLRM، z منفی، hot reload | ۳۵ تست emulator |
-| Stage 3 | `875a583` | جستجو، پنل، لینک، پالت، زوم، OSC 133، DnD، paste guard، keybindings، session | ۳۶ تست emulator |
+| Baseline review | `04aab33` | 0.2.1 and earlier fixes | green |
+| Stage 1 | `259ce88` | 14 protocol/emulator/PTY/renderer bugs | 32 emulator tests |
+| Stage 2 | `ccad845`, `8bbea86` | persistent buffers, text cache, XTGETTCAP, DECSLRM, negative z, hot reload | 35 emulator tests |
+| Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
+| Docs | `ac31109` | engineering skill and references | - |
 
-اعتبارسنجی نهایی (HEAD = `875a583`):
+Final validation (HEAD before the docs commit = `875a583`):
 
 ```text
-cargo fmt --all --check                                     ✅
-cargo clippy --workspace --all-targets --offline -D warnings ✅
-cargo test --workspace --offline                            ✅ 59 tests
-  darky-app 12 · darky-core 6 · darky-render 5 · darky-term 36
-smoke test روی Wayland (session split + palette + search + paste modal) ✅
+cargo fmt --all --check                                      OK
+cargo clippy --workspace --all-targets --offline -D warnings OK
+cargo test --workspace --offline                             OK  59 tests
+  darky-app 12 . darky-core 6 . darky-render 5 . darky-term 36
+Wayland smoke test (split session + palette + search + paste modal) OK
 ```
 
-نکتهٔ انتشار: این سه مرحله بعد از نسخهٔ ۰.۲.۱ روی `main` هستند ولی `VERSION`
-هنوز `0.2.1` است. قبل از ریلیز بعدی باید نسخه bump و تگ جدید ساخته شود؛ ریلیز
-موجود دست‌نخورده بماند.
+Release note: these three stages are on `main` after 0.2.1 while `VERSION`
+is still `0.2.1`. Bump the version and create a new tag before the next
+release; leave the existing release untouched.
 
 ---
 
-## ۸. دستورات ساخت، تست و اسموک
+## 8. Build, test and smoke commands
 
-عمومی:
+General:
 
 ```bash
 cargo fmt --all
@@ -332,7 +342,7 @@ cargo test --workspace
 cargo build -p darky
 ```
 
-روی این ماشین (آفلاین، بدون شبکه):
+On this machine (offline, no network):
 
 ```bash
 export RUSTUP_HOME=/tmp/opencode/rustup
@@ -344,79 +354,82 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace --offline
 ```
 
-اسموک بدون دست‌زدن به config واقعی:
+Smoke test without touching the real config:
 
 ```bash
 rm -rf /tmp/opencode/darky-test
 mkdir -p /tmp/opencode/darky-test
 timeout 5s env XDG_CONFIG_HOME=/tmp/opencode/darky-test ./target/debug/darky
-# exit 124 = timeout، بدون panic
+# exit 124 means the timeout fired normally with no panic
 ```
 
-برای تست چیدمان/نشست، یک `session.json` با split در
-`$XDG_CONFIG_HOME/darky/session.json` بگذارید و با `spectacle` اسکرین‌شات بگیرید.
+To test split layout/session restore, place a `session.json` under
+`$XDG_CONFIG_HOME/darky/session.json` and capture a screenshot with
+`spectacle`.
 
 ---
 
-## ۹. چک‌لیست «تعریف انجام‌شدن»
+## 9. Definition of done
 
-- [ ] رفتار جدید با اینواریانت‌های مختصات/رندر سازگار است.
-- [ ] برای هر باگ یک تست رگرسیون در نزدیک‌ترین کریت اضافه شده.
-- [ ] `cargo fmt --all --check` سبز است.
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` بدون warning است.
-- [ ] `cargo test --workspace` سبز است (حداقل ۵۹ تست فعلی حفظ شود).
-- [ ] اسموک واقعی با `XDG_CONFIG_HOME` موقت اجرا شده و panic/log نبوده.
-- [ ] حالت‌های خطا: ورودی خالی، مسیر ناموجود، snapshot خراب، Unicode/wide،
-      paste چندخطی و resize کوچک بررسی شده‌اند.
-- [ ] `README.md` / `DESIGN.md` / همین سند در صورت تغییر رفتار به‌روز شده‌اند.
-- [ ] config ناشناخته‌ها را حفظ می‌کند و session اتمیک نوشته می‌شود.
-- [ ] کامیت با نویسندهٔ درست و push به `origin main`.
+- [ ] New behaviour is consistent with the coordinate/renderer invariants.
+- [ ] Every bug fix has a regression test in the nearest crate.
+- [ ] `cargo fmt --all --check` is green.
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
+- [ ] `cargo test --workspace` is green (keep at least the current 59 tests).
+- [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
+- [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
+      Unicode/wide text, multi-line paste, small resize.
+- [ ] `README.md` / `DESIGN.md` / this document updated when behaviour changes.
+- [ ] Unknown config keys preserved and session written atomically.
+- [ ] Commit uses the correct author and is pushed to `origin main`.
 
 ---
 
-## ۱۰. نقشهٔ سریع تغییرات
+## 10. Quick change map
 
-| اگر می‌خواهید … | سراغ … بروید |
+| If you want to change ... | Go to ... |
 | --- | --- |
-| escape sequence یا رفتار VT | `crates/darky-term/src/terminal.rs` + تست در `tests/emulator.rs` |
-| پارس/UTF-8/گرید | `darky-term/src/{parser.rs,grid.rs}` |
+| Escape sequences or VT behaviour | `crates/darky-term/src/terminal.rs` + `tests/emulator.rs` |
+| Parser/UTF-8/grid | `darky-term/src/{parser.rs,grid.rs}` |
 | Kitty graphics | `darky-term/src/kitty_graphics.rs` |
-| لایه‌ها، بافر GPU، متن | `darky-render/src/{renderer.rs,scene.rs,shaders.rs}` |
-| تم/پیش‌فرض/میانبرها | `darky-render/src/theme.rs`, `assets/presets.json` |
-| چیدمان، hit box، اورلی | `crates/darky-app/src/ui.rs` |
-| ورودی، پنل‌ها، جستجو، پالت، نشست | `crates/darky-app/src/main.rs` |
-| رشته‌های EN/FA | `crates/darky-app/src/i18n.rs` |
-| PTY، config، session | `crates/darky-core/src/{pty.rs,config.rs}` |
-| بسته‌بندی/نسخه | `packaging/`, `scripts/bump-version.sh`, `VERSION` |
+| Layers, GPU buffers, text | `darky-render/src/{renderer.rs,scene.rs,shaders.rs}` |
+| Theme/defaults/shortcuts | `darky-render/src/theme.rs`, `assets/presets.json` |
+| Layout, hit boxes, overlays | `crates/darky-app/src/ui.rs` |
+| Input, panes, search, palette, session | `crates/darky-app/src/main.rs` |
+| EN/FA strings | `crates/darky-app/src/i18n.rs` |
+| PTY, config, session | `crates/darky-core/src/{pty.rs,config.rs}` |
+| Packaging/versioning | `packaging/`, `scripts/bump-version.sh`, `VERSION` |
 
 ---
 
-## ۱۱. محدودیت‌های شناخته‌شده و گام بعدی
+## 11. Known limitations and next steps
 
-- جستجو خط‌به‌خط است؛ تطبیق روی خطوط soft-wrapped انجام نمی‌شود (لینک‌ها این
-  کار را می‌کنند). در صورت نیاز، ابتدا خطوط logical را به هم بچسبانید.
-- پالت فیلتر substring دارد، نه fuzzy ranking؛ تعداد دستورها ثابت و ۲۲ است.
-- DnD متنی فقط مسیرهای موجود را می‌پذیرد و `~` را expand نمی‌کند.
-- اولین wheel روی پنل غیرفعال در حالت mouse-report ممکن است از دست برود چون
-  گرید پنل جدید تا فریم بعد آماده نیست.
-- نشست فقط روی تغییر ساختار/خروج ذخیره می‌شود؛ تغییر صرفاً فوکوس بین تب‌ها
-  ممکن است در crash آخرین وضعیت را ذخیره نکند.
-- resize مرز پنل فقط با ماوس است (بدون میانبر کیبورد) و gap ثابت ۲px دارد.
-- هنوز damage-region rendering و layout engine عمومی (P3) پیاده نشده؛ لایه‌ها
-  دستی‌اند.
-- search حین باز بودن با خروجی زندهٔ PTY بازمحاسبه نمی‌شود (فقط با تایپ،
-  clear یا تغییر پنل).
-- دسترس‌پذیری (screen reader / high contrast) خارج از scope فعلی است.
+- Search works line by line; matches are not computed across soft-wrapped
+  lines (links are). Join logical lines first if that is ever needed.
+- The palette filters by substring, not fuzzy ranking; the command count is
+  fixed at 22.
+- Text DnD accepts only existing paths and does not expand `~`.
+- The first wheel event on an inactive pane in mouse-reporting mode may be
+  lost because the new pane's grid is not ready until the next frame.
+- The session is saved on structural changes/exit; focus-only tab switches
+  may not be captured in the snapshot after a crash.
+- Pane divider resize is mouse-only (no keyboard shortcut) with a fixed 2 px
+  gap.
+- Damage-region rendering and a general layout engine (P3) are not
+  implemented yet; layers are still manual.
+- Search does not recompute from live PTY output while open (only on typing,
+  clear or pane change).
+- Accessibility (screen reader / high contrast) is outside the current scope.
 
 ---
 
-## ۱۲. واژه‌نامهٔ کوتاه
+## 12. Short glossary
 
-- **pane**: یک ترمینال مستقل با PTY خودش داخل یک تب.
-- **group**: همان تب؛ مجموعه‌ای از پنل‌ها با درخت تقسیم.
-- **scrolled_lines**: تعداد کل خطوطی که از بالای صفحه عبور کرده‌اند.
-- **absolute row**: شمارهٔ خط بر مبنای تاریخچهٔ کامل (نه viewport).
-- **marks**: نشانه‌های OSC 133 برای prompt/command/output/finished.
-- **Scene**: نمایش‌لیست فریم شامل کواد، متن، تصویر و لایه‌های UI.
-- **GrowBuffer**: بافر GPU پایدار با ظرفیت رشدپذیر و طول معتبر.
-- **ShapedKey**: کلید کش shaping متن بر اساس محتوا و استایل.
+- **pane**: an independent terminal with its own PTY inside a tab.
+- **group**: a tab; a collection of panes with a split tree.
+- **scrolled_lines**: total number of lines that left the top of the screen.
+- **absolute row**: line index based on the full history (not the viewport).
+- **marks**: OSC 133 markers for prompt/command/output/finished.
+- **Scene**: per-frame display list of quads, text, images and UI layers.
+- **GrowBuffer**: persistent GPU buffer with growable capacity and valid length.
+- **ShapedKey**: text shaping cache key based on content and style.
