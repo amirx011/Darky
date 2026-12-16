@@ -112,6 +112,8 @@ pub struct Terminal {
     pub title: String,
     pub cwd: Option<String>,
     pub hyperlinks: std::collections::HashMap<u32, String>,
+    /// Client-supplied OSC 8 `id=` strings mapped to internal hyperlink ids.
+    hyperlink_ids: std::collections::HashMap<String, u32>,
     next_hyperlink: u32,
     current_hyperlink: Option<u32>,
     pub responses: Vec<u8>,
@@ -147,7 +149,8 @@ pub struct Terminal {
     tab_stops: Vec<bool>,
     last_printed: Option<char>,
     pub light_theme: bool,
-    pub prompt_markers: Vec<usize>,
+    /// OSC 133 markers as absolute lines (scrollback + screen).
+    pub prompt_markers: Vec<u64>,
     pub key_stack: Vec<Vec<u8>>,
 }
 
@@ -178,6 +181,7 @@ impl Terminal {
             title: String::new(),
             cwd: None,
             hyperlinks: Default::default(),
+            hyperlink_ids: Default::default(),
             next_hyperlink: 1,
             current_hyperlink: None,
             responses: Vec::new(),
@@ -264,6 +268,7 @@ impl Terminal {
                     line.resize(cols, &pen);
                     self.primary.lines.insert(0, line);
                     self.primary.cursor_y += 1;
+                    self.scrolled_lines = self.scrolled_lines.saturating_sub(1);
                 }
             }
         }
@@ -664,9 +669,7 @@ impl Terminal {
         for cell in &mut line.cells[x..x + count] {
             *cell = Cell::blank(&pen);
         }
-        if cols > 0 && line.cells[0].is_spacer() {
-            line.cells[0] = Cell::blank(&pen);
-        }
+        normalize_wide(line, &pen);
     }
 
     fn line_feed_index(&mut self) {
@@ -909,6 +912,7 @@ impl Terminal {
             for cell in &mut line.cells[start..end] {
                 *cell = Cell::blank(&pen);
             }
+            normalize_wide(line, &pen);
         }
         self.mark_row(y);
     }
@@ -937,10 +941,21 @@ impl Terminal {
                 self.graphics.placements.clear();
             }
             3 => {
-                // ED 3 erases saved scrollback only; the visible screen stays.
+                // ED 3 erases saved scrollback only; the visible screen (and
+                // images pinned to it) stays. Rebase absolute line numbers so
+                // the screen starts at zero again.
+                let removed = self.scrolled_lines;
+                self.graphics.placements.retain(|p| p.abs_row >= removed);
+                for placement in &mut self.graphics.placements {
+                    placement.abs_row -= removed;
+                }
+                self.prompt_markers.retain(|&m| m >= removed);
+                for marker in &mut self.prompt_markers {
+                    *marker -= removed;
+                }
                 self.scrollback.lines.clear();
+                self.scrolled_lines = 0;
                 self.scroll_offset = 0;
-                self.graphics.placements.clear();
             }
             _ => {}
         }
@@ -1023,6 +1038,8 @@ impl Terminal {
         self.kitty_keyboard = KittyKeyboardState::default();
         self.graphics.clear();
         self.hyperlinks.clear();
+        self.hyperlink_ids.clear();
+        self.prompt_markers.clear();
         self.current_hyperlink = None;
         self.default_fg = self.base_fg;
         self.default_bg = self.base_bg;
@@ -1187,6 +1204,7 @@ impl Terminal {
                             *cell = Cell::blank(&pen);
                         }
                     }
+                    normalize_wide(line, &pen);
                 }
                 self.mark_row(y);
             }
@@ -1284,6 +1302,7 @@ impl Terminal {
                             Cell::blank(&pen)
                         };
                     }
+                    normalize_wide(line, &pen);
                 }
                 self.mark_row(y);
             }
@@ -1813,6 +1832,9 @@ impl Terminal {
             }
         }
         self.hyperlinks.retain(|id, _| used.contains(id));
+        let hyperlinks = &self.hyperlinks;
+        self.hyperlink_ids
+            .retain(|_, id| hyperlinks.contains_key(id));
     }
 
     pub(crate) fn osc_dispatch(&mut self, bytes: &[u8]) {
@@ -1842,19 +1864,32 @@ impl Terminal {
                     self.current_hyperlink = None;
                     self.active_screen_mut().pen.hyperlink = None;
                 } else {
-                    let id = params
+                    let client_id = params
                         .split(':')
                         .find_map(|p| p.strip_prefix("id="))
-                        .and_then(|v| v.parse::<u32>().ok());
+                        .filter(|v| !v.is_empty());
                     self.prune_hyperlinks();
-                    let link_id = if let Some(id) = id {
-                        self.hyperlinks.insert(id, uri.to_string());
-                        id
-                    } else {
-                        let id = self.next_hyperlink;
-                        self.next_hyperlink = self.next_hyperlink.wrapping_add(1).max(1);
-                        self.hyperlinks.insert(id, uri.to_string());
-                        id
+                    // Client ids are arbitrary strings and must never collide
+                    // with internal ids; map them to private ones.
+                    let link_id = match client_id {
+                        Some(cid) => {
+                            if let Some(&id) = self.hyperlink_ids.get(cid) {
+                                self.hyperlinks.insert(id, uri.to_string());
+                                id
+                            } else {
+                                let id = self.next_hyperlink;
+                                self.next_hyperlink = self.next_hyperlink.wrapping_add(1).max(1);
+                                self.hyperlinks.insert(id, uri.to_string());
+                                self.hyperlink_ids.insert(cid.to_string(), id);
+                                id
+                            }
+                        }
+                        None => {
+                            let id = self.next_hyperlink;
+                            self.next_hyperlink = self.next_hyperlink.wrapping_add(1).max(1);
+                            self.hyperlinks.insert(id, uri.to_string());
+                            id
+                        }
                     };
                     self.current_hyperlink = Some(link_id);
                     self.active_screen_mut().pen.hyperlink = Some(link_id);
@@ -1900,8 +1935,13 @@ impl Terminal {
                 let marker = rest.chars().next().unwrap_or(' ');
                 if marker == 'A' || marker == 'D' {
                     let y = self.cursor_position().1;
-                    self.prompt_markers.push(y);
-                    if self.prompt_markers.len() > 64 {
+                    let absolute = self.scrolled_lines + y as u64;
+                    self.prompt_markers.push(absolute);
+                    let oldest = self
+                        .scrolled_lines
+                        .saturating_sub(self.scrollback.len() as u64);
+                    self.prompt_markers.retain(|&m| m >= oldest);
+                    while self.prompt_markers.len() > 64 {
                         self.prompt_markers.remove(0);
                     }
                 }
@@ -1978,19 +2018,22 @@ impl Terminal {
     pub(crate) fn apc_dispatch(&mut self, bytes: &[u8]) {
         if bytes.first() == Some(&b'G') {
             let cursor = self.cursor_position();
-            let absolute = self
-                .scrolled_lines
-                .saturating_sub(self.scroll_offset as u64)
-                + cursor.1 as u64;
-            self.graphics.handle_apc(bytes, cursor, absolute);
-            if let Some(placement) = self.graphics.placements.last() {
-                if placement.cursor_moved {
-                    let cols = self.cols.max(1);
-                    let advance = placement.cols.max(1) as usize;
-                    let y = (cursor.1 + (cursor.0 + advance) / cols).min(self.rows - 1);
-                    let x = (cursor.0 + advance) % cols;
-                    self.set_cursor(x, y);
+            let absolute = self.scrolled_lines + cursor.1 as u64;
+            let advance = self
+                .graphics
+                .handle_apc(bytes, cursor, absolute, self.cell_px);
+            if let Some((cols, rows, true)) = advance {
+                let cols_n = self.cols.max(1) as u64;
+                let total = cursor.0 as u64 + cols as u64;
+                let mut y = cursor.1 as u64 + (rows.max(1) as u64 - 1) + total / cols_n;
+                let x = (total % cols_n) as usize;
+                let rows_n = self.rows.max(1) as u64;
+                let overflow = y.saturating_sub(rows_n - 1);
+                if overflow > 0 {
+                    self.scroll_up(overflow as usize);
+                    y -= overflow;
                 }
+                self.set_cursor(x, y as usize);
             }
             self.dirty = true;
         }
@@ -2063,6 +2106,22 @@ fn line_is_blank(line: &Line) -> bool {
     line.cells
         .iter()
         .all(|c| c.ch == ' ' && c.extra.is_none() && c.bg == Color::Default)
+}
+
+/// A width-2 cell must be followed by its spacer and a spacer must be
+/// preceded by its head; blank any orphan left at an edit boundary.
+fn normalize_wide(line: &mut Line, pen: &Pen) {
+    let len = line.cells.len();
+    for i in 0..len {
+        let orphan = match line.cells[i].width {
+            2 => i + 1 >= len || !line.cells[i + 1].is_spacer(),
+            0 => i == 0 || line.cells[i - 1].width != 2,
+            _ => false,
+        };
+        if orphan {
+            line.cells[i] = Cell::blank(pen);
+        }
+    }
 }
 
 fn scroll_region_up(lines: &mut Vec<Line>, top: usize, bottom: usize, count: usize, pen: &Pen) {

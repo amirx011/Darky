@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Events sent from a PTY session to the UI.
 #[derive(Clone, Debug)]
@@ -73,12 +74,15 @@ impl PtyManager {
         Self::resolve_cwd(cwd).to_string_lossy().into_owned()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn<F>(
         &self,
         shell: Option<String>,
         cwd: Option<String>,
         cols: u16,
         rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
         light_theme: bool,
         on_event: F,
     ) -> Result<u32, String>
@@ -90,8 +94,8 @@ impl PtyManager {
             .openpty(PtySize {
                 rows: rows.max(2),
                 cols: cols.max(2),
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|err| format!("could not open PTY: {err}"))?;
 
@@ -210,7 +214,14 @@ impl PtyManager {
             .map_err(|_| "terminal session closed".to_string())
     }
 
-    pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String> {
+    pub fn resize(
+        &self,
+        id: u32,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> Result<(), String> {
         let sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
         let session = sessions.get(&id).ok_or("unknown terminal session")?;
         session
@@ -218,17 +229,24 @@ impl PtyManager {
             .resize(PtySize {
                 rows: rows.max(2),
                 cols: cols.max(2),
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|err| format!("could not resize terminal: {err}"))
     }
 
+    /// Close a session without stalling the UI: send SIGHUP to the shell's
+    /// process group (so jobs can save state), then reap and escalate to
+    /// SIGKILL on a background thread if it does not exit.
     pub fn close(&self, id: u32) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
-        if let Some(mut session) = sessions.remove(&id) {
-            let _ = session.child.kill();
-            let _ = session.child.wait();
+        let session = {
+            let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
+            sessions.remove(&id)
+        };
+        if let Some(session) = session {
+            let _ = thread::Builder::new()
+                .name("darky-pty-reap".into())
+                .spawn(move || reap_session(session));
         }
         Ok(())
     }
@@ -246,13 +264,45 @@ impl PtyManager {
     }
 
     pub fn close_all(&self) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            for (_, mut session) in sessions.drain() {
-                let _ = session.child.kill();
-                let _ = session.child.wait();
-            }
+        let drained: Vec<PtySession> = match self.sessions.lock() {
+            Ok(mut sessions) => sessions.drain().map(|(_, session)| session).collect(),
+            Err(_) => Vec::new(),
+        };
+        if drained.is_empty() {
+            return;
+        }
+        let _ = thread::Builder::new()
+            .name("darky-pty-reap-all".into())
+            .spawn(move || {
+                for session in drained {
+                    reap_session(session);
+                }
+            });
+    }
+}
+
+/// Ask the child's process group to hang up, wait briefly for a clean exit,
+/// then kill it. Runs on a background thread only.
+fn reap_session(mut session: PtySession) {
+    #[cfg(unix)]
+    if let Some(pid) = session.pid {
+        // The shell is a session leader, so its pid is its process group id.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGHUP);
         }
     }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match session.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
+    let _ = session.child.kill();
+    let _ = session.child.wait();
 }
 
 #[cfg(target_os = "linux")]
@@ -287,6 +337,8 @@ mod tests {
                 None,
                 80,
                 24,
+                640,
+                384,
                 false,
                 move |event| {
                     let _ = tx.send(event);
@@ -294,7 +346,7 @@ mod tests {
             )
             .expect("spawn shell");
         manager.write(id, "printf 'DARKY_PTY_OK\\n'\n").unwrap();
-        manager.resize(id, 100, 30).unwrap();
+        manager.resize(id, 100, 30, 800, 480).unwrap();
 
         let mut output = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -326,6 +378,8 @@ mod tests {
                 Some(dir.to_string_lossy().into_owned()),
                 80,
                 24,
+                0,
+                0,
                 false,
                 |_| {},
             )

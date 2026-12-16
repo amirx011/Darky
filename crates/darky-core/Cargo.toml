@@ -9,3 +9,6 @@ license = "MIT"
 [dependencies]
 portable-pty = "0.9"
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

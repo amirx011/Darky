@@ -104,9 +104,18 @@ impl KittyGraphics {
 
     /// Parse an APC payload (without the leading `ESC _` or trailing `ESC \`).
     /// `cursor` is the current cursor cell, used to anchor placements.
-    pub fn handle_apc(&mut self, payload: &[u8], cursor: (usize, usize), abs_row: u64) {
+    /// Returns `(cols, rows, move_cursor)` when this command created a
+    /// placement; `cols`/`rows` are the effective cell size (a request of 0
+    /// means the natural pixel size converted with `cell_px`).
+    pub fn handle_apc(
+        &mut self,
+        payload: &[u8],
+        cursor: (usize, usize),
+        abs_row: u64,
+        cell_px: (u32, u32),
+    ) -> Option<(u32, u32, bool)> {
         if payload.first() != Some(&b'G') {
-            return;
+            return None;
         }
         let body = &payload[1..];
         let (control_bytes, data_bytes) = match body.iter().position(|&b| b == b';') {
@@ -135,6 +144,23 @@ impl KittyGraphics {
             .map(|v| v == 1)
             .unwrap_or(false);
 
+        // A new command abandons any unfinished chunked transfer: control
+        // keys other than `m` only start a fresh transfer.
+        if self.chunk.is_some()
+            && (control.iter().any(|(k, _)| k == "a")
+                || control
+                    .iter()
+                    .find(|(k, _)| k == "i")
+                    .is_some_and(|(_, v)| {
+                        self.chunk
+                            .as_ref()
+                            .and_then(|c| c.control.iter().find(|(k, _)| k == "i"))
+                            .is_some_and(|(_, old)| old != v)
+                    }))
+        {
+            self.chunk = None;
+        }
+
         let data = String::from_utf8_lossy(data_bytes);
         let state = self.chunk.get_or_insert_with(ChunkState::default);
         if state.control.is_empty() {
@@ -144,10 +170,10 @@ impl KittyGraphics {
         if state.payload.len() > MAX_PAYLOAD_B64 {
             self.chunk = None;
             self.reply(None, quiet, false, "EFBIG:payload too large");
-            return;
+            return None;
         }
         if more {
-            return;
+            return None;
         }
         let state = self.chunk.take().unwrap_or_default();
         let control = if control.is_empty() {
@@ -185,7 +211,10 @@ impl KittyGraphics {
         let src_y = get("Y").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
         let src_w = get("w").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
         let src_h = get("h").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        let cursor_moved = get("C").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) == 1;
+        // Kitty: `C=1` keeps the cursor where it is; the default (0) moves it
+        // to the cell after the image.
+        let cursor_moved = get("C").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) != 1;
+        let mut created = None;
 
         match action {
             "q" => {
@@ -196,14 +225,14 @@ impl KittyGraphics {
                 if transmit != "d" {
                     let id = if image_id == 0 { None } else { Some(image_id) };
                     self.reply(id, quiet, false, "ENOTSUP:only direct transmission");
-                    return;
+                    return None;
                 }
                 let bytes = match STANDARD.decode(payload.as_bytes()) {
                     Ok(bytes) => bytes,
                     Err(_) => {
                         let id = if image_id == 0 { None } else { Some(image_id) };
                         self.reply(id, quiet, false, "EBADB64:invalid base64 payload");
-                        return;
+                        return None;
                     }
                 };
                 let decoded = match format {
@@ -214,7 +243,7 @@ impl KittyGraphics {
                 let Some((width, height, pixels)) = decoded else {
                     let id = if image_id == 0 { None } else { Some(image_id) };
                     self.reply(id, quiet, false, "EDECODE:could not decode image");
-                    return;
+                    return None;
                 };
                 let id = if image_id != 0 {
                     image_id
@@ -229,7 +258,7 @@ impl KittyGraphics {
                     .sum();
                 if used + pixels.len() > MAX_TOTAL_BYTES {
                     self.reply(Some(id), quiet, false, "ENOSPC:image quota exceeded");
-                    return;
+                    return None;
                 }
                 self.next_generation += 1;
                 self.images.insert(
@@ -243,7 +272,7 @@ impl KittyGraphics {
                     },
                 );
                 if action == "T" {
-                    self.put_placement(
+                    let size = self.put_placement(
                         id,
                         placement_id,
                         cursor,
@@ -258,23 +287,25 @@ impl KittyGraphics {
                         src_h,
                         z_index,
                         cursor_moved,
+                        cell_px,
                     );
+                    created = Some((size, cursor_moved));
                 }
-                if image_id != 0 {
-                    self.reply(Some(id), quiet, true, "OK");
-                }
+                // Always report the id, including the one assigned here, so
+                // the client can place the image later with `a=p`.
+                self.reply(Some(id), quiet, true, "OK");
             }
             "p" => {
-                let id = if image_id != 0 {
-                    image_id
-                } else {
-                    self.next_image_id()
-                };
+                if image_id == 0 {
+                    self.reply(None, quiet, false, "EINVAL:image id required");
+                    return None;
+                }
+                let id = image_id;
                 if !self.images.contains_key(&id) {
                     self.reply(Some(id), quiet, false, "ENOENT:unknown image");
-                    return;
+                    return None;
                 }
-                self.put_placement(
+                let size = self.put_placement(
                     id,
                     placement_id,
                     cursor,
@@ -289,10 +320,10 @@ impl KittyGraphics {
                     src_h,
                     z_index,
                     cursor_moved,
+                    cell_px,
                 );
-                if image_id != 0 {
-                    self.reply(Some(id), quiet, true, "OK");
-                }
+                created = Some((size, cursor_moved));
+                self.reply(Some(id), quiet, true, "OK");
             }
             "d" => {
                 let what = get("d").unwrap_or("a");
@@ -315,7 +346,10 @@ impl KittyGraphics {
                         });
                     }
                     "c" | "C" => {
-                        self.placements.retain(|p| (p.cell_x, p.cell_y) != cursor);
+                        // Same cell in absolute-line coordinates, so scrolling
+                        // between placement and deletion does not matter.
+                        self.placements
+                            .retain(|p| !(p.abs_row == abs_row && p.cell_x == cursor.0));
                     }
                     _ => {}
                 }
@@ -331,6 +365,7 @@ impl KittyGraphics {
                 self.reply(id, quiet, false, "ENOTSUP:unsupported action");
             }
         }
+        created.map(|((cols, rows), moved)| (cols, rows, moved))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -350,7 +385,8 @@ impl KittyGraphics {
         src_h: u32,
         z_index: i32,
         cursor_moved: bool,
-    ) {
+        cell_px: (u32, u32),
+    ) -> (u32, u32) {
         let pid = if placement_id != 0 {
             placement_id
         } else {
@@ -358,6 +394,17 @@ impl KittyGraphics {
         };
         let image = self.images.get(&image_id);
         let (w, h) = image.map(|img| (img.width, img.height)).unwrap_or((0, 0));
+        let (cw, ch) = (cell_px.0.max(1), cell_px.1.max(1));
+        let effective_cols = if cols > 0 {
+            cols
+        } else {
+            w.div_ceil(cw).max(1)
+        };
+        let effective_rows = if rows > 0 {
+            rows
+        } else {
+            h.div_ceil(ch).max(1)
+        };
         let src_w = if src_w == 0 {
             w.saturating_sub(src_x)
         } else {
@@ -388,6 +435,7 @@ impl KittyGraphics {
             z_index,
             cursor_moved,
         });
+        (effective_cols, effective_rows)
     }
 }
 

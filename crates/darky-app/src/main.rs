@@ -151,6 +151,7 @@ struct App {
     last_topbar_click: Option<Instant>,
     last_cols: usize,
     last_rows: usize,
+    last_cell_px: (u32, u32),
 }
 
 fn effective_mono(config: &Config) -> String {
@@ -305,6 +306,7 @@ impl App {
             last_topbar_click: None,
             last_cols: 80,
             last_rows: 24,
+            last_cell_px: (8, 16),
         }
     }
 
@@ -397,6 +399,12 @@ impl App {
         let title = directory_title(&initial_cwd);
         let mut terminal = Terminal::new(cols, rows, SCROLLBACK_LINES);
         terminal.cwd = Some(initial_cwd.clone());
+        terminal.cell_px = self.last_cell_px;
+        terminal.screen_px = (
+            (cols as f32 * self.last_cell_px.0 as f32).round() as u32,
+            (rows as f32 * self.last_cell_px.1 as f32).round() as u32,
+        );
+        let (pixel_w, pixel_h) = terminal.screen_px;
 
         let shell = {
             let value = self.config.shell.trim();
@@ -419,6 +427,8 @@ impl App {
             None,
             cols as u16,
             rows as u16,
+            pixel_w.min(u16::MAX as u32) as u16,
+            pixel_h.min(u16::MAX as u32) as u16,
             light_theme,
             move |event| {
                 if let Ok(mut queue) = queued.lock() {
@@ -641,16 +651,31 @@ impl App {
         changed
     }
 
-    fn sync_terminal_size(&mut self, cols: usize, rows: usize) {
+    fn sync_terminal_size(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        screen_px: (u32, u32),
+        pixels_changed: bool,
+    ) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        if tab.terminal.cols == cols && tab.terminal.rows == rows {
+        let dims_changed = tab.terminal.cols != cols || tab.terminal.rows != rows;
+        if !dims_changed && !pixels_changed {
             return;
         }
-        tab.terminal.resize(cols, rows);
+        if dims_changed {
+            tab.terminal.resize(cols, rows);
+        }
         if let Some(pty_id) = tab.pty {
-            let _ = self.pty.resize(pty_id, cols as u16, rows as u16);
+            let _ = self.pty.resize(
+                pty_id,
+                cols as u16,
+                rows as u16,
+                screen_px.0.min(u16::MAX as u32) as u16,
+                screen_px.1.min(u16::MAX as u32) as u16,
+            );
         }
     }
 
@@ -1610,19 +1635,24 @@ impl App {
             );
         }
         let corner_radius = layout.corner_radius;
+        let new_cell_px = (
+            layout.cell_w.round().max(1.0) as u32,
+            layout.cell_h.round().max(1.0) as u32,
+        );
+        let screen_px = (
+            (layout.cols as f32 * layout.cell_w).round() as u32,
+            (layout.rows as f32 * layout.cell_h).round() as u32,
+        );
+        let old_screen_px = self.tabs.get(self.active).map(|t| t.terminal.screen_px);
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.terminal.cell_px = (
-                layout.cell_w.round().max(1.0) as u32,
-                layout.cell_h.round().max(1.0) as u32,
-            );
-            tab.terminal.screen_px = (
-                (layout.cols as f32 * layout.cell_w).round() as u32,
-                (layout.rows as f32 * layout.cell_h).round() as u32,
-            );
+            tab.terminal.cell_px = new_cell_px;
+            tab.terminal.screen_px = screen_px;
         }
+        let pixels_changed = old_screen_px.is_some_and(|old| old != screen_px);
         self.last_cols = layout.cols;
         self.last_rows = layout.rows;
-        self.sync_terminal_size(layout.cols, layout.rows);
+        self.last_cell_px = new_cell_px;
+        self.sync_terminal_size(layout.cols, layout.rows, screen_px, pixels_changed);
 
         let blink_on = self.blink_on(now);
         self.last_drawn_blink_phase = blink_on;

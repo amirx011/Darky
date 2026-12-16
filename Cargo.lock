@@ -373,6 +373,7 @@ dependencies = [
 name = "darky-core"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "portable-pty",
  "serde_json",
 ]

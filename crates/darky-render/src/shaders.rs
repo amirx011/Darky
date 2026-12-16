@@ -3,7 +3,6 @@
 pub const QUAD_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
-    opacity: f32,
     radius: f32,
 };
 

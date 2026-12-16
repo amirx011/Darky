@@ -439,8 +439,9 @@ impl Renderer {
     }
 
     fn ensure_offscreen(&mut self, device: &Device, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
+        let limit = device.limits().max_texture_dimension_2d.max(1);
+        let width = width.clamp(1, limit);
+        let height = height.clamp(1, limit);
         if let Some(off) = &self.offscreen {
             if off.width == width && off.height == height {
                 return;
@@ -627,12 +628,10 @@ impl Renderer {
             1.0
         };
         let effective_radius = if transparent { corner_radius } else { 0.0 };
-        let globals: [f32; 4] = [
-            width as f32,
-            height as f32,
-            effective_opacity,
-            effective_radius,
-        ];
+        // The composite shader only needs the screen size and corner radius;
+        // window opacity is already carried by the alpha of every quad.
+        let _ = effective_opacity;
+        let globals: [f32; 4] = [width as f32, height as f32, effective_radius, 0.0];
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&globals));
 
         // Derive physical pixel rects for the full screen.

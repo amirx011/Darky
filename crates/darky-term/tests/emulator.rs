@@ -223,9 +223,9 @@ fn osc_title_cwd_hyperlinks_clipboard_and_shell_markers() {
     t.feed(b"\x1b]8;id=7;https://example.com\x1b\\link\x1b]8;;\x1b\\ tail");
     assert_eq!(row_text(&t, 0), "link tail");
     let cell = &t.lines()[0].cells[0];
-    assert_eq!(cell.hyperlink, Some(7));
+    let link_id = cell.hyperlink.expect("hyperlink id");
     assert_eq!(
-        t.hyperlinks.get(&7).map(String::as_str),
+        t.hyperlinks.get(&link_id).map(String::as_str),
         Some("https://example.com")
     );
     assert_eq!(t.lines()[0].cells[5].hyperlink, None);
@@ -431,8 +431,9 @@ fn kitty_graphics_transfer_placement_and_delete() {
     assert_eq!(t.graphics.placements.len(), 1);
     let placement = &t.graphics.placements[0];
     assert_eq!((placement.cell_x, placement.cell_y), (1, 1));
-    // The client did not supply `i=`, so the protocol forbids a reply.
-    assert!(t.take_responses().is_empty());
+    // The assigned image id is reported back so `a=p` can reference it later.
+    let reply = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(reply.contains("i=1") && reply.contains("OK"), "{reply:?}");
 
     // PNG transfer with explicit placement and chunked payload.
     let png = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPgEpH7DwABpAE8k4sOtwAAAABJRU5ErkJggg==";
@@ -596,9 +597,11 @@ fn kitty_placement_is_pinned_to_its_absolute_line() {
     t.feed(b"\x1b[3;1H\r\n\r\n");
     assert_eq!(t.scrolled_lines, 2);
     assert_eq!(t.graphics.placements[0].abs_row, placed);
-    // With C=1 the cursor advances past the image once placement finishes.
+    // C=1 keeps the cursor in place; the default (C=0) advances past it.
     t.feed(b"\x1b[1;1H");
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,C=1,c=4;/wAAAP8A\x1b\\");
+    assert_eq!(t.cursor_position(), (0, 0));
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,c=4;/wAAAP8A\x1b\\");
     assert_eq!(t.cursor_position(), (4, 0));
 }
 
@@ -613,6 +616,200 @@ fn hyperlinks_are_dropped_when_their_cells_are_gone() {
         "stale hyperlink targets were kept: {}",
         t.hyperlinks.len()
     );
+}
+
+fn assert_wide_consistent(t: &Terminal) {
+    for line in t.lines() {
+        let len = line.cells.len();
+        for (i, cell) in line.cells.iter().enumerate() {
+            if cell.width == 2 {
+                assert!(
+                    i + 1 < len && line.cells[i + 1].is_spacer(),
+                    "orphan wide head at {i}"
+                );
+            } else if cell.width == 0 {
+                assert!(
+                    i > 0 && line.cells[i - 1].width == 2,
+                    "orphan spacer at {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn kitty_cursor_advance_natural_size_and_scroll() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.cell_px = (10, 20);
+    // 20x40 raw RGBA is 2 cells wide and 2 rows tall.
+    let raw = [255u8, 0, 0, 255].repeat(20 * 40);
+    let payload = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    };
+    t.feed(format!("\x1b_Ga=T,f=32,s=20,v=40,i=9;{payload}\x1b\\").as_bytes());
+    assert_eq!(t.cursor_position(), (2, 1));
+    // At the bottom row the advance scrolls instead of clamping.
+    t.feed(b"\x1b[3;9H");
+    t.feed(format!("\x1b_Ga=T,f=32,s=20,v=40,i=9,C=1;{payload}\x1b\\").as_bytes());
+    assert_eq!(t.cursor_position(), (8, 2));
+    t.feed(format!("\x1b_Ga=T,f=32,s=20,v=40,i=9;{payload}\x1b\\").as_bytes());
+    assert_eq!(t.cursor_position(), (0, 2));
+    assert!(!t.dirty_rows.is_empty());
+}
+
+#[test]
+fn kitty_non_display_commands_do_not_advance_cursor() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.cell_px = (10, 20);
+    t.feed(b"\x1b[2;3H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=5,c=1,r=1;/wAAAP8A\x1b\\");
+    let after_place = t.cursor_position();
+    assert_eq!(after_place, (3, 1));
+    let _ = t.take_responses();
+    // Query, transmit without display and delete do not move the cursor.
+    t.feed(b"\x1b_Ga=q,i=5;\x1b\\");
+    t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=6,c=1,r=1;/wAAAP8A\x1b\\");
+    t.feed(b"\x1b_Ga=d,d=p,i=5;\x1b\\");
+    assert_eq!(t.cursor_position(), after_place);
+}
+
+#[test]
+fn kitty_abandoned_chunk_does_not_pollute_next_command() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=5,m=1;AAAA\x1b\\");
+    assert!(t.graphics.images.is_empty());
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=6,q=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert!(t.graphics.images.contains_key(&6));
+    assert!(!t.graphics.images.contains_key(&5));
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(t.take_responses().is_empty());
+}
+
+#[test]
+fn kitty_plot_requires_image_id() {
+    let mut t = Terminal::new(10, 3, 10);
+    let _ = t.take_responses();
+    t.feed(b"\x1b_Ga=p,i=0;\x1b\\");
+    let reply = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(reply.contains("EINVAL"), "{reply:?}");
+    assert!(t.graphics.images.is_empty());
+    assert!(t.graphics.placements.is_empty());
+}
+
+#[test]
+fn kitty_delete_cursor_uses_absolute_line() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b[2;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements[0].abs_row, 1);
+    // Scroll two lines: the image stays on absolute line 1 (now scrollback).
+    t.feed(b"\x1b[4;1H\r\n\r\n");
+    assert_eq!(t.scrolled_lines, 2);
+    // Same viewport cell as the old buggy compare, but a different abs line.
+    t.feed(b"\x1b[2;1H\x1b_Ga=d,d=c;\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    // A placement on the current absolute line is removed as expected.
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 2);
+    t.feed(b"\x1b_Ga=d,d=c;\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+}
+
+#[test]
+fn resize_pulls_history_back_without_drifting_absolute_lines() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4");
+    assert_eq!(t.scrolled_lines, 1);
+    t.resize(10, 4);
+    assert_eq!(t.scrolled_lines, 0);
+    assert_eq!(t.scrollback_len(), 0);
+    assert_eq!(row_text(&t, 0), "1");
+    t.resize(10, 5);
+    assert_eq!(t.scrolled_lines, 0);
+    assert_eq!(row_text(&t, 0), "1");
+}
+
+#[test]
+fn erase_saved_lines_keeps_visible_placements() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+    assert!(t.scrolled_lines >= 2);
+    let before = t.scrolled_lines;
+    t.feed(b"\x1b[1;1H\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    let abs = t.graphics.placements[0].abs_row;
+    assert_eq!(abs, before);
+    // Fake a placement living in the scrollback.
+    let mut old = t.graphics.placements[0].clone();
+    old.abs_row = 0;
+    t.graphics.placements.push(old);
+    t.feed(b"\x1b[3J");
+    assert_eq!(t.scrolled_lines, 0);
+    assert_eq!(t.scrollback_len(), 0);
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].abs_row, 0);
+    assert_eq!(row_text(&t, 0), "3");
+    assert_eq!(row_text(&t, 1), "4");
+    assert_eq!(row_text(&t, 2), "5");
+}
+
+#[test]
+fn osc8_client_ids_are_strings_and_isolated() {
+    let mut t = Terminal::new(20, 2, 10);
+    t.feed(b"\x1b]8;id=client-1;https://a\x1b\\A\x1b]8;;\x1b\\");
+    t.feed(b"\x1b]8;;https://internal\x1b\\B\x1b]8;;\x1b\\");
+    t.feed(b"\x1b]8;id=client-1;https://a2\x1b\\C\x1b]8;;\x1b\\");
+    t.feed(b"\x1b]8;id=1;https://numeric\x1b\\D\x1b]8;;\x1b\\");
+    let cells = &t.lines()[0].cells;
+    let a = cells[0].hyperlink.unwrap();
+    let b = cells[1].hyperlink.unwrap();
+    let c = cells[2].hyperlink.unwrap();
+    let d = cells[3].hyperlink.unwrap();
+    assert_eq!(a, c);
+    assert_ne!(a, b);
+    assert_ne!(a, d);
+    assert_ne!(b, d);
+    assert_eq!(t.hyperlinks[&a], "https://a2");
+    assert_eq!(t.hyperlinks[&b], "https://internal");
+    assert_eq!(t.hyperlinks[&d], "https://numeric");
+}
+
+#[test]
+fn prompt_markers_are_absolute_lines() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4");
+    assert_eq!(t.scrolled_lines, 1);
+    t.feed(b"\x1b[2;1H\x1b]133;A\x07");
+    let marker = *t.prompt_markers.last().unwrap();
+    assert_eq!(marker, t.scrolled_lines + 1);
+    t.feed(b"\x1b[3;1H\r\n\r\n");
+    assert!(t.scrolled_lines > 1);
+    assert_eq!(*t.prompt_markers.last().unwrap(), marker);
+}
+
+#[test]
+fn wide_cells_never_leave_orphans_after_edits() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed("a中b".as_bytes());
+    assert_wide_consistent(&t);
+    // Delete the spacer half of the wide cell.
+    t.feed(b"\x1b[1;3H\x1b[P");
+    assert_wide_consistent(&t);
+    assert_eq!(t.lines()[0].cells[1].ch, ' ');
+    t.feed("中中".as_bytes());
+    assert_wide_consistent(&t);
+    // Insert in the middle of a wide glyph.
+    t.feed(b"\x1b[1;1H\x1b[2@");
+    assert_wide_consistent(&t);
+    t.feed("中".as_bytes());
+    assert_wide_consistent(&t);
+    // Erase only the head half with ECH.
+    t.feed(b"\x1b[1;2H\x1b[X");
+    assert_wide_consistent(&t);
+    // Erase range cutting a wide glyph from EL.
+    t.feed("z中".as_bytes());
+    t.feed(b"\x1b[1;2H\x1b[K");
+    assert_wide_consistent(&t);
 }
 
 #[test]
