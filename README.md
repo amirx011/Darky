@@ -95,8 +95,8 @@ Darky 0.2 is a packaged native Linux app:
   slightly lighter toolbar for tabs, new-tab and settings
 - Tabs show the current directory basename; hovering shows the full path;
   middle-click closes a tab
-- Windows-style controls (minimize, maximize/restore, close) with drag to move
-  and double-click title bar to maximize
+- Vector-drawn window controls (minimize, maximize/restore, close) with drag
+  to move and double-click title bar to maximize
 - First-run splash with the origami bat mark, auto-dismiss or any key/click
 - Settings panel (`Ctrl+,`) with a colour-theme dropdown, surface presets,
   opacity, typography, a shell selector (with a permission prompt and
@@ -307,7 +307,10 @@ first-run splash right away.
 - **Starship theme** — a dropdown of the 8 `darky-*` prompt palettes
   (`darky-blue` is the default). Selecting one atomically rewrites the
   top-level `palette` line in `~/.config/starship.toml`, keeping personal
-  prompt customisations and creating a one-time backup.
+  prompt customisations and creating a one-time backup; it also wires
+  `starship init` into the selected shell and the login shell's rc file. If
+  the `starship` binary is missing, Darky downloads the official release
+  into `~/.local/bin` in the background without asking for root.
 - **Reset to defaults** — restores the defaults above (including the default
   Starship palette) while keeping the first-run splash suppressed.
 
@@ -414,7 +417,8 @@ Every key is optional: `closeOnExit` selects whether a tab closes when its
 shell exits (and the app quits with the last tab), `cursorStyle` accepts
 `block`, `bar`/`beam` and `underline`, `shell` is the shell path for new tabs
 (empty means `$SHELL`), and `starshipTheme` is one of the `darky-*` palettes
-written to `~/.config/starship.toml` when changed in settings.
+written to `~/.config/starship.toml` when changed in settings (along with
+Starship shell init for the configured and login shells).
 `restoreSession` toggles restoring the previous tab/pane layout from
 `~/.config/darky/session.json`, `confirmPaste` toggles the unsafe-paste
 confirmation dialog, and `allowOsc52` (default `false`) opts into applications

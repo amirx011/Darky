@@ -41,7 +41,15 @@ fn vs_main(@builtin(vertex_index) idx: u32, inst: InstanceIn) -> VsOut {
     );
     let corner = corners[idx];
     let local = corner * inst.size;
-    let px = inst.pos + local;
+    let center = inst.pos + inst.size * 0.5;
+    let local_center = (corner - vec2<f32>(0.5, 0.5)) * inst.size;
+    let c = cos(inst.params.z);
+    let s = sin(inst.params.z);
+    let rotated = vec2<f32>(
+        local_center.x * c - local_center.y * s,
+        local_center.x * s + local_center.y * c,
+    );
+    let px = center + rotated;
     let ndc = vec2<f32>(
         px.x / globals.screen.x * 2.0 - 1.0,
         1.0 - px.y / globals.screen.y * 2.0,

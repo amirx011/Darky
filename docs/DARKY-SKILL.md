@@ -189,7 +189,10 @@ Darky/
   more; shell selection is button-driven).
 - **Two-row top bar:** `topbar_heights(scale)` = `(34, 40) * scale`; the
   titlebar shares the page colour, the toolbar is slightly lighter. Layout,
-  drag hit box and tooltips all use the summed `topbar_h`.
+  drag hit box and tooltips all use the summed `topbar_h`. Window controls are
+  vector-drawn icons (rounded bars/outline and two rotated 45° lines for the
+  close X) rather than text glyphs; `Quad::rotation` is rotated in the quad
+  vertex shader and skipped by pixel-snap in `quad_instance`.
 - **Settings panel:** theme and Starship are dropdowns rendered last in the
   overlay layer with a background no-op hit box; shell selection validates
   bash/zsh/fish, shows a permission modal when missing and installs only
@@ -336,6 +339,8 @@ Rules:
 | 44 | Top bar was a single strip and settings scroll was sluggish (34 px/notch); cursor/close controls cluttered the panel | Split into page-coloured title bar + lighter toolbar (`topbar_heights`), 96 px scaled settings wheel step with clamp, removed cursor/blink/close-on-exit controls from the panel (config keys kept) |
 | 45 | Shell selection lived in the legacy installer; missing shells had no in-app flow; Starship palette was installer-only | Shell buttons in settings with executable lookup, permission modal + background `pkexec`/`sudo` package install for bash/zsh/fish, Starship dropdown atomically rewriting `palette` in `~/.config/starship.toml` (keeps custom tables + backup), legacy matte/darker defaults |
 | 46 | Fedora 45 RPM install failed with `wayland is needed` even though `libwayland-client` was installed | Fedora 45 split the `wayland` package into `libwayland-*` subpackages with no `wayland` provider; spec now uses rich `Requires: (wayland or libwayland-client)` and `test-packaging.sh` guards it |
+| 47 | Starship theme only rewrote `starship.toml`; the prompt never appeared because the binary was absent and shell rc files had no `starship init` | Theme pick calls `enable_starship_prompt` for the configured + login shells (idempotent, adds `~/.local/bin` path) and, if the binary is missing, installs the official release into `~/.local/bin` in a background thread with localized notices; shell changes re-enable init when Starship exists |
+| 48 | Title-bar window controls were plain `– □ ×` text glyphs | New `FrameBuilder::line` + `Quad::rotation` draw crisp rounded vector minimize/maximize/close icons; GPU quad vertex shader rotates around centre and tests cover rotation/snapping |
 
 ### Small but important guards
 
@@ -374,6 +379,7 @@ Rules:
 | Docs | `ac31109` | engineering skill and references | - |
 | Stage 4 | `40a68c6`, `0cc446a` + follow-ups | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap, text quality | 79 workspace tests |
 | Stage 5 | this commit | two-row top bar, darker legacy defaults, theme/Starship dropdowns, shell selector + permission-gated install, overlay render layer, faster settings scroll | 91 workspace tests |
+| Follow-up | working tree | Starship shell init + user-local binary install; vector-drawn title-bar window controls | 97 workspace tests |
 
 Final validation (Stage 5):
 

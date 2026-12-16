@@ -8,6 +8,7 @@ use darky_core::config as app_config;
 use darky_render::theme::STARSHIP_THEMES;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -207,6 +208,220 @@ pub fn apply_starship_palette(path: &Path, palette: &str) -> Result<(), String> 
         }
     }
     write_atomic(path, &next)
+}
+
+// ─── Starship shell setup ───────────────────────────────────────────
+
+fn home_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set".to_string())
+}
+
+/// Map a shell path or basename to one of the supported shell ids.
+pub fn shell_id_from_path(path: &str) -> Option<&'static str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = Path::new(trimmed).file_name().and_then(|n| n.to_str())?;
+    SHELL_IDS.iter().copied().find(|id| *id == name)
+}
+
+pub fn shell_rc_path(home: &Path, shell_id: &str) -> Option<PathBuf> {
+    match shell_id {
+        "bash" => Some(home.join(".bashrc")),
+        "zsh" => Some(home.join(".zshrc")),
+        "fish" => Some(home.join(".config/fish/config.fish")),
+        _ => None,
+    }
+}
+
+pub fn starship_init_line(shell_id: &str) -> Option<&'static str> {
+    match shell_id {
+        "bash" => Some("eval \"$(starship init bash)\"  # Darky"),
+        "zsh" => Some("eval \"$(starship init zsh)\"  # Darky"),
+        "fish" => Some("starship init fish | source  # Darky"),
+        _ => None,
+    }
+}
+
+fn append_rc_line(text: &mut String, line: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+    text.push('\n');
+}
+
+/// Make sure `rc` loads Starship and can find a user-local binary.
+/// Returns `true` when the file was changed.
+pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
+    let init =
+        starship_init_line(shell_id).ok_or_else(|| format!("unsupported shell: {shell_id}"))?;
+    let existing = fs::read_to_string(rc).unwrap_or_default();
+    let mut next = existing.clone();
+    if !next.contains(".local/bin") {
+        let path_line = if shell_id == "fish" {
+            "fish_add_path \"$HOME/.local/bin\"  # Darky"
+        } else {
+            "export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"
+        };
+        append_rc_line(&mut next, path_line);
+    }
+    if !next.contains("starship init") {
+        append_rc_line(&mut next, init);
+    }
+    if next == existing && rc.exists() {
+        return Ok(false);
+    }
+    write_atomic(rc, &next)?;
+    Ok(true)
+}
+
+/// Enable Starship in the configured shell and the login shell (when they
+/// differ). Returns the rc files that were created or changed.
+pub fn enable_starship_for_shells(
+    configured_shell: &str,
+    login_shell: Option<&str>,
+    home: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut ids: Vec<&'static str> = Vec::new();
+    if let Some(id) = shell_id_from_path(configured_shell) {
+        ids.push(id);
+    }
+    if let Some(login) = login_shell {
+        if let Some(id) = shell_id_from_path(login) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err("no supported shell found for Starship init".to_string());
+    }
+    let mut changed = Vec::new();
+    for id in ids {
+        let rc = shell_rc_path(home, id).ok_or_else(|| format!("no rc file for shell: {id}"))?;
+        if ensure_starship_init(&rc, id)? {
+            changed.push(rc);
+        }
+    }
+    Ok(changed)
+}
+
+pub fn enable_starship_prompt(configured_shell: &str) -> Result<Vec<PathBuf>, String> {
+    let home = home_dir()?;
+    let login = std::env::var("SHELL").ok();
+    enable_starship_for_shells(configured_shell, login.as_deref(), &home)
+}
+
+/// Locate the Starship binary on PATH, in common system dirs, or in
+/// `~/.local/bin`.
+pub fn find_starship_in(path_env: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    let mut extra = common_bin_dirs().to_vec();
+    if let Some(home) = home {
+        extra.push(home.join(".local/bin"));
+    }
+    find_executable("starship", path_env, &extra)
+}
+
+pub fn find_starship() -> Option<PathBuf> {
+    let path_env = std::env::var("PATH").ok();
+    let home = home_dir().ok();
+    find_starship_in(path_env.as_deref(), home.as_deref())
+}
+
+fn starship_release_arch(machine: &str) -> Option<&'static str> {
+    match machine.trim() {
+        "x86_64" | "amd64" => Some("x86_64-unknown-linux-musl"),
+        "aarch64" | "arm64" => Some("aarch64-unknown-linux-musl"),
+        "armv7l" | "armv7" => Some("armv7-unknown-linux-gnueabihf"),
+        _ => None,
+    }
+}
+
+pub fn starship_release_url(machine: &str) -> Option<String> {
+    let arch = starship_release_arch(machine)?;
+    Some(format!(
+        "https://github.com/starship/starship/releases/latest/download/starship-{arch}.tar.gz"
+    ))
+}
+
+/// Download the official Starship release into `~/.local/bin` without
+/// requiring administrator rights.
+pub fn install_starship_local() -> Result<PathBuf, String> {
+    if let Some(existing) = find_starship() {
+        return Ok(existing);
+    }
+    let home = home_dir()?;
+    let machine = Command::new("uname")
+        .arg("-m")
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+    let url = starship_release_url(&machine)
+        .ok_or_else(|| format!("unsupported architecture for Starship: {machine}"))?;
+    let curl = find_in_env("curl").ok_or_else(|| "curl is not installed".to_string())?;
+    let tar = find_in_env("tar").ok_or_else(|| "tar is not installed".to_string())?;
+    let tmp = std::env::temp_dir().join(format!("darky-starship-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|err| format!("could not create {}: {err}", tmp.display()))?;
+    let result = (|| -> Result<PathBuf, String> {
+        let archive = tmp.join("starship.tar.gz");
+        let output = Command::new(&curl)
+            .args(["-fsSL", "--connect-timeout", "20", "--max-time", "180"])
+            .arg(&url)
+            .arg("-o")
+            .arg(&archive)
+            .output()
+            .map_err(|err| format!("could not run curl: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "could not download Starship: {}",
+                short_error(&output)
+            ));
+        }
+        let output = Command::new(&tar)
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&tmp)
+            .output()
+            .map_err(|err| format!("could not run tar: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "could not unpack Starship: {}",
+                short_error(&output)
+            ));
+        }
+        let binary = tmp.join("starship");
+        if !binary.is_file() {
+            return Err("the Starship archive did not contain a binary".to_string());
+        }
+        let dest = home.join(".local/bin/starship");
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+        }
+        fs::copy(&binary, &dest)
+            .map_err(|err| format!("could not write {}: {err}", dest.display()))?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .map_err(|err| format!("could not mark {} executable: {err}", dest.display()))?;
+        let check = Command::new(&dest)
+            .arg("--version")
+            .output()
+            .map_err(|err| format!("could not run Starship: {err}"))?;
+        if !check.status.success() {
+            return Err(format!("Starship did not start: {}", short_error(&check)));
+        }
+        Ok(dest)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    result
 }
 
 // ─── Shell installation ─────────────────────────────────────────────
@@ -498,6 +713,110 @@ mod tests {
                 "exactly one top-level palette for {palette}"
             );
         }
+    }
+
+    #[test]
+    fn shell_rc_paths_and_starship_init_lines_cover_supported_shells() {
+        let home = Path::new("/tmp/example-home");
+        assert_eq!(shell_rc_path(home, "bash"), Some(home.join(".bashrc")));
+        assert_eq!(shell_rc_path(home, "zsh"), Some(home.join(".zshrc")));
+        assert_eq!(
+            shell_rc_path(home, "fish"),
+            Some(home.join(".config/fish/config.fish"))
+        );
+        assert_eq!(shell_rc_path(home, "sh"), None);
+        assert_eq!(shell_id_from_path("/usr/bin/zsh"), Some("zsh"));
+        assert_eq!(shell_id_from_path("fish"), Some("fish"));
+        assert_eq!(shell_id_from_path(""), None);
+        assert_eq!(shell_id_from_path("/bin/tcsh"), None);
+        assert_eq!(
+            starship_init_line("zsh"),
+            Some("eval \"$(starship init zsh)\"  # Darky")
+        );
+        assert_eq!(
+            starship_init_line("fish"),
+            Some("starship init fish | source  # Darky")
+        );
+        assert_eq!(starship_init_line("tcsh"), None);
+    }
+
+    #[test]
+    fn ensure_starship_init_appends_path_and_init_once() {
+        let dir = temp_dir("starship-rc");
+        let zshrc = dir.join(".zshrc");
+        fs::write(&zshrc, "export EDITOR=nano").unwrap();
+        assert!(ensure_starship_init(&zshrc, "zsh").unwrap());
+        let first = fs::read_to_string(&zshrc).unwrap();
+        assert!(first.contains("export EDITOR=nano\n"));
+        assert!(first.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+        assert!(first.contains("eval \"$(starship init zsh)\"  # Darky"));
+        assert!(!ensure_starship_init(&zshrc, "zsh").unwrap());
+        assert_eq!(fs::read_to_string(&zshrc).unwrap(), first);
+
+        let fish = dir.join(".config/fish/config.fish");
+        assert!(ensure_starship_init(&fish, "fish").unwrap());
+        let fish_text = fs::read_to_string(&fish).unwrap();
+        assert!(fish_text.contains("fish_add_path \"$HOME/.local/bin\"  # Darky"));
+        assert!(fish_text.contains("starship init fish | source  # Darky"));
+        assert!(ensure_starship_init(&fish, "fish").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_starship_updates_configured_and_login_shells() {
+        let dir = temp_dir("starship-enable");
+        fs::create_dir_all(dir.join(".config/fish")).unwrap();
+        fs::write(dir.join(".config/fish/config.fish"), "# fish\n").unwrap();
+        fs::write(dir.join(".zshrc"), "# zsh\n").unwrap();
+        let changed =
+            enable_starship_for_shells("/usr/bin/fish", Some("/usr/bin/zsh"), &dir).unwrap();
+        assert_eq!(changed.len(), 2);
+        assert!(fs::read_to_string(dir.join(".config/fish/config.fish"))
+            .unwrap()
+            .contains("starship init fish | source  # Darky"));
+        assert!(fs::read_to_string(dir.join(".zshrc"))
+            .unwrap()
+            .contains("starship init zsh"));
+        // Same shell twice keeps one set of lines.
+        let changed =
+            enable_starship_for_shells("/usr/bin/zsh", Some("/usr/bin/zsh"), &dir).unwrap();
+        assert!(changed.is_empty());
+        assert!(enable_starship_for_shells("", None, &dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starship_release_url_maps_supported_arches() {
+        assert_eq!(
+            starship_release_url("x86_64").unwrap(),
+            "https://github.com/starship/starship/releases/latest/download/starship-x86_64-unknown-linux-musl.tar.gz"
+        );
+        assert!(starship_release_url("aarch64")
+            .unwrap()
+            .contains("aarch64-unknown-linux-musl"));
+        assert!(starship_release_url("armv7l").is_some());
+        assert!(starship_release_url("riscv64").is_none());
+    }
+
+    #[test]
+    fn find_starship_checks_user_local_bin() {
+        let dir = temp_dir("starship-find");
+        let bin_dir = dir.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let starship = bin_dir.join("starship");
+        fs::write(&starship, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&starship).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&starship, perms).unwrap();
+        assert_eq!(
+            find_starship_in(Some(""), Some(&dir)),
+            Some(starship.clone())
+        );
+        assert_eq!(
+            find_starship_in(Some(""), Some(&dir.join("empty-home"))),
+            None
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

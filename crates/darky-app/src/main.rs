@@ -69,6 +69,7 @@ pub struct TabInfo<'a> {
 
 type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
 type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
+type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
 
 /// Pixels scrolled per wheel notch in the settings panel.
 const SETTINGS_WHEEL_STEP: f32 = 96.0;
@@ -361,6 +362,8 @@ struct App {
     pty: Arc<PtyManager>,
     pty_events: PtyQueue,
     shell_install_slot: ShellInstallSlot,
+    starship_install_slot: StarshipInstallSlot,
+    starship_installing: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: usize,
@@ -596,6 +599,8 @@ impl App {
             pty: Arc::new(PtyManager::new()),
             pty_events: Arc::new(Mutex::new(VecDeque::new())),
             shell_install_slot: Arc::new(Mutex::new(None)),
+            starship_install_slot: Arc::new(Mutex::new(None)),
+            starship_installing: false,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
@@ -2116,6 +2121,9 @@ impl App {
                     fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
                     false,
                 ));
+                if integrations::find_starship().is_some() {
+                    let _ = integrations::enable_starship_prompt(&self.config.shell);
+                }
                 self.schedule_save();
             }
             None => {
@@ -2160,6 +2168,9 @@ impl App {
             Ok(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
                 self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
+                if integrations::find_starship().is_some() {
+                    let _ = integrations::enable_starship_prompt(&self.config.shell);
+                }
                 self.schedule_save();
             }
             Err(err) => {
@@ -2183,11 +2194,72 @@ impl App {
                     .get(short)
                     .map(|theme| i18n::theme_label(self.lang, short, &theme.name))
                     .unwrap_or_else(|| palette.to_string());
-                self.ui.settings_notice = Some((fmt_arg(msg.starship_saved, &label), false));
+                if integrations::find_starship().is_some() {
+                    match integrations::enable_starship_prompt(&self.config.shell) {
+                        Ok(_) => {
+                            self.ui.settings_notice =
+                                Some((fmt_arg(msg.starship_saved, &label), false));
+                        }
+                        Err(err) => {
+                            self.ui.settings_notice =
+                                Some((format!("{}{err}", msg.starship_init_failed), true));
+                        }
+                    }
+                } else {
+                    self.start_starship_install();
+                }
                 self.schedule_save();
             }
             Err(err) => {
                 self.ui.settings_notice = Some((format!("{}{err}", msg.starship_failed), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn start_starship_install(&mut self) {
+        if self.starship_installing {
+            return;
+        }
+        self.starship_installing = true;
+        self.ui.settings_notice =
+            Some((messages(self.lang).starship_installing.to_string(), false));
+        let slot = Arc::clone(&self.starship_install_slot);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = integrations::install_starship_local();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(outcome);
+            }
+            proxy.wake_up();
+        });
+        self.request_redraw();
+    }
+
+    fn poll_starship_install(&mut self) {
+        let result = self
+            .starship_install_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(outcome) = result else {
+            return;
+        };
+        self.starship_installing = false;
+        let msg = messages(self.lang);
+        match outcome {
+            Ok(_) => match integrations::enable_starship_prompt(&self.config.shell) {
+                Ok(_) => {
+                    self.ui.settings_notice = Some((msg.starship_installed.to_string(), false));
+                }
+                Err(err) => {
+                    self.ui.settings_notice =
+                        Some((format!("{}{err}", msg.starship_init_failed), true));
+                }
+            },
+            Err(err) => {
+                self.ui.settings_notice =
+                    Some((format!("{}{err}", msg.starship_install_failed), true));
             }
         }
         self.request_redraw();
@@ -3549,6 +3621,7 @@ impl ApplicationHandler for App {
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.drain_pty_events();
         self.poll_shell_install();
+        self.poll_starship_install();
         if self.config.close_on_exit && self.tabs.is_empty() {
             event_loop.exit();
         }
@@ -3696,6 +3769,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.poll_shell_install();
+        self.poll_starship_install();
         let now = Instant::now();
         let mut wake = now + Duration::from_secs(2);
 

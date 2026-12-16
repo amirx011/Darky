@@ -683,6 +683,22 @@ impl<'a> FrameBuilder<'a> {
         );
     }
 
+    fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: [f32; 4]) {
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len = dx.hypot(dy);
+        if len <= f32::EPSILON || width <= 0.0 {
+            return;
+        }
+        let cx = (x1 + x2) * 0.5;
+        let cy = (y1 + y2) * 0.5;
+        self.push_quad(
+            Quad::rect(cx - len * 0.5, cy - width * 0.5, len, width, color)
+                .rounded(width * 0.5)
+                .rotated(dy.atan2(dx)),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn text(
         &mut self,
@@ -943,9 +959,10 @@ impl<'a> FrameBuilder<'a> {
             None,
         );
 
-        let ctrl_w = 32.0 * s;
+        let ctrl_w = 34.0 * s;
         let ctrl_h = (title_h - 8.0 * s).max(20.0 * s);
-        let controls_w = ctrl_w * 3.0 + 2.0 * s;
+        let ctrl_gap = 2.0 * s;
+        let controls_w = ctrl_w * 3.0 + ctrl_gap * 2.0;
         let controls_x = if rtl {
             margin
         } else {
@@ -957,21 +974,21 @@ impl<'a> FrameBuilder<'a> {
             (self.msg().maximize, HitAction::WinMax),
             (self.msg().close, HitAction::WinClose),
         ];
-        let symbols = ["–", "□", "×"];
+        let stroke = 1.5 * s;
         for (i, (label, action)) in buttons.iter().enumerate() {
-            let bx = controls_x + i as f32 * (ctrl_w + 1.0 * s);
+            let bx = controls_x + i as f32 * (ctrl_w + ctrl_gap);
             let rect = Rect::new(bx, cy, ctrl_w, ctrl_h);
-            let is_close = matches!(action, HitAction::WinClose);
+            let is_close = i == 2;
             let hovered = self.hovered(&rect);
             let bg = if is_close && hovered {
-                [224.0 / 255.0, 72.0 / 255.0, 72.0 / 255.0, 0.85]
+                [222.0 / 255.0, 72.0 / 255.0, 72.0 / 255.0, 0.92]
             } else if hovered {
                 self.colors.control_bg_hover
             } else {
                 [0.0; 4]
             };
             if bg[3] > 0.0 {
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg);
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg);
             }
             if hovered {
                 self.tooltip_under(rect, label);
@@ -983,18 +1000,32 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 self.colors.muted
             };
-            let sym = symbols[i];
-            let sym_size = if i == 1 { 11.5 * s } else { 13.5 * s };
-            self.text_aligned(
-                rect,
-                sym,
-                sym_size,
-                fg,
-                FontFamily::Ui,
-                false,
-                Align::Center,
-                None,
-            );
+            let cx = rect.center_x();
+            let cy = rect.center_y();
+            match i {
+                0 => {
+                    let half = 5.25 * s;
+                    self.line(cx - half, cy, cx + half, cy, stroke, fg);
+                }
+                1 => {
+                    let side = 10.5 * s;
+                    self.bordered(
+                        cx - side * 0.5,
+                        cy - side * 0.5,
+                        side,
+                        side,
+                        2.4 * s,
+                        [0.0; 4],
+                        stroke,
+                        fg,
+                    );
+                }
+                _ => {
+                    let arm = 3.9 * s;
+                    self.line(cx - arm, cy - arm, cx + arm, cy + arm, stroke, fg);
+                    self.line(cx - arm, cy + arm, cx + arm, cy - arm, stroke, fg);
+                }
+            }
             self.register(rect, action.clone(), None);
         }
 

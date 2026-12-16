@@ -202,7 +202,8 @@ fn linear_color(color: [f32; 4]) -> [f32; 4] {
 
 fn quad_instance(quad: Quad) -> QuadInstance {
     // Axis-aligned rectangles snap to whole pixels so neighbours never leave seams.
-    let (x, y, w, h) = if quad.radius <= 0.0 && quad.border <= 0.0 {
+    let snapped = quad.rotation == 0.0 && quad.radius <= 0.0 && quad.border <= 0.0;
+    let (x, y, w, h) = if snapped {
         let x0 = quad.x.round();
         let y0 = quad.y.round();
         let x1 = (quad.x + quad.w).round().max(x0 + 1.0);
@@ -215,7 +216,7 @@ fn quad_instance(quad: Quad) -> QuadInstance {
         pos: [x, y],
         size: [w, h],
         color: linear_color(quad.color),
-        params: [quad.radius, quad.border, 0.0, 0.0],
+        params: [quad.radius, quad.border, quad.rotation, 0.0],
         border_color: linear_color(quad.border_color),
         clip: quad.clip,
     }
@@ -1356,5 +1357,17 @@ mod tests {
         assert_eq!(globals, [980.0, 620.0, 12.0, 0.0]);
         assert!(globals[2] > 0.0);
         assert_eq!(std::mem::size_of::<[f32; 4]>(), 16);
+    }
+
+    #[test]
+    fn rotated_quads_keep_rotation_and_skip_pixel_snap() {
+        let angle = std::f32::consts::FRAC_PI_4;
+        let quad = Quad::rect(1.2, 2.3, 10.0, 1.5, [1.0; 4])
+            .rounded(0.75)
+            .rotated(angle);
+        let instance = quad_instance(quad);
+        assert_eq!(instance.pos, [1.2, 2.3]);
+        assert_eq!(instance.size, [10.0, 1.5]);
+        assert_eq!(instance.params[2], angle);
     }
 }

@@ -10,6 +10,8 @@ pub struct Quad {
     pub radius: f32,
     pub border: f32,
     pub border_color: [f32; 4],
+    /// Clockwise rotation in radians around the quad centre.
+    pub rotation: f32,
     /// Clip rectangle `(left, top, right, bottom)` in physical pixels.
     pub clip: [f32; 4],
 }
@@ -25,6 +27,7 @@ impl Quad {
             radius: 0.0,
             border: 0.0,
             border_color: [0.0; 4],
+            rotation: 0.0,
             clip: [
                 f32::NEG_INFINITY,
                 f32::NEG_INFINITY,
@@ -47,6 +50,11 @@ impl Quad {
     pub fn bordered(mut self, width: f32, color: [f32; 4]) -> Self {
         self.border = width;
         self.border_color = color;
+        self
+    }
+
+    pub fn rotated(mut self, radians: f32) -> Self {
+        self.rotation = radians;
         self
     }
 }
