@@ -538,6 +538,7 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
 │   └── bump-version.sh         # sync version metadata
 ├── packaging/                  # deb / rpm / arch / appimage / tarball
 ├── tests/                      # headless Rust + shell packaging tests
+├── docs/DARKY-SKILL.md         # architecture, bug catalog, work report
 ├── docs/screenshots/           # README images
 ├── .github/workflows/          # tests.yml + release.yml
 └── LICENSE                     # MIT

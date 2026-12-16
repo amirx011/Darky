@@ -9,3 +9,5 @@
 - Renderer decisions and the P1–P5 roadmap live in `DESIGN.md`; keep it in sync with
   structural changes to `darky-render`.
 - Terminal output is untrusted input: new escape-sequence handling needs a fuzz/regression test.
+- Before touching the emulator, renderer, panes or protocols, read `docs/DARKY-SKILL.md`
+  (architecture contract, coordinate model, bug catalog and done checklist).
