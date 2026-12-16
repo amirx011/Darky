@@ -38,6 +38,7 @@ pub struct Defaults {
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub shell: String,
+    pub starship_theme: String,
     pub splash_seen: bool,
 }
 
@@ -100,6 +101,8 @@ pub struct Config {
     pub cursor_style: String,
     pub cursor_blink: bool,
     pub shell: String,
+    /// Starship palette name (`darky-blue`, `darky-purple`, ...).
+    pub starship_theme: String,
     pub splash_seen: bool,
     pub close_on_exit: bool,
     /// User-overridable shortcuts, keyed by action name.
@@ -109,6 +112,17 @@ pub struct Config {
     /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
     pub allow_osc52: bool,
 }
+
+pub const STARSHIP_THEMES: [&str; 8] = [
+    "darky-blue",
+    "darky-orange",
+    "darky-purple",
+    "darky-green",
+    "darky-blue-light",
+    "darky-orange-light",
+    "darky-purple-light",
+    "darky-green-light",
+];
 
 pub const KEYBINDING_ACTIONS: [&str; 19] = [
     "copy",
@@ -177,6 +191,7 @@ impl Config {
             cursor_style: d.cursor_style.clone(),
             cursor_blink: d.cursor_blink,
             shell: d.shell.clone(),
+            starship_theme: d.starship_theme.clone(),
             splash_seen: d.splash_seen,
             close_on_exit: false,
             keybindings: default_keybindings(),
@@ -233,6 +248,11 @@ impl Config {
         if let Some(v) = obj.get("shell").and_then(|v| v.as_str()) {
             cfg.shell = v.to_string();
         }
+        if let Some(v) = obj.get("starshipTheme").and_then(|v| v.as_str()) {
+            if STARSHIP_THEMES.contains(&v) {
+                cfg.starship_theme = v.to_string();
+            }
+        }
         if let Some(v) = obj.get("splashSeen").and_then(|v| v.as_bool()) {
             cfg.splash_seen = v;
         }
@@ -285,6 +305,7 @@ impl Config {
             "cursorStyle": self.cursor_style,
             "cursorBlink": self.cursor_blink,
             "shell": self.shell,
+            "starshipTheme": self.starship_theme,
             "splashSeen": self.splash_seen,
             "closeOnExit": self.close_on_exit,
             "restoreSession": self.restore_session,
@@ -345,6 +366,22 @@ mod tests {
     }
 
     #[test]
+    fn defaults_match_darky_legacy_surface_and_starship() {
+        let p = presets();
+        let cfg = Config::defaults(&p);
+        assert_eq!(cfg.theme, "blue");
+        assert_eq!(cfg.preset, "matte");
+        assert!((cfg.opacity - 0.88).abs() < 1e-6);
+        assert_eq!(cfg.starship_theme, "darky-blue");
+        assert_eq!(cfg.shell, "");
+        assert_eq!(p.defaults.starship_theme, "darky-blue");
+        // Dark themes were darkened for the new UI; light themes stay light.
+        assert_eq!(p.themes["blue"].background, "#10161D");
+        assert_eq!(p.themes["purple"].background, "#1F212C");
+        assert_eq!(p.themes["blue-light"].background, "#F4F7FC");
+    }
+
+    #[test]
     fn config_roundtrips_and_clamps() {
         let p = presets();
         let mut cfg = Config::defaults(&p);
@@ -369,7 +406,9 @@ mod tests {
         cfg.restore_session = false;
         cfg.confirm_paste = false;
         cfg.allow_osc52 = true;
+        cfg.starship_theme = "darky-purple".into();
         let parsed = Config::from_json(&cfg.to_json(), &p);
+        assert_eq!(parsed.starship_theme, "darky-purple");
         assert_eq!(parsed.keybindings["copy"], "Ctrl+Alt+C");
         assert_eq!(parsed.keybindings["new_tab"], "Ctrl+Shift+T");
         assert_eq!(parsed.keybindings["focus_left"], "Ctrl+Alt+Left");
@@ -398,7 +437,10 @@ mod tests {
         assert!(raw.contains("\"lineHeight\":1.2"), "{raw}");
         assert!(raw.contains("\"opacity\":0.88"), "{raw}");
         assert!(raw.contains("\"fontSize\":13"), "{raw}");
+        assert!(raw.contains("\"starshipTheme\":\"darky-blue\""), "{raw}");
         assert!(!raw.contains("0000"), "{raw}");
+        let bad = Config::from_json(r#"{"starshipTheme":"nope"}"#, &p);
+        assert_eq!(bad.starship_theme, "darky-blue");
     }
 
     #[test]

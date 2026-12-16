@@ -1,6 +1,7 @@
 //! Darky — native GPU terminal app (winit + wgpu + darky-term).
 
 mod i18n;
+mod integrations;
 mod ui;
 
 use arboard::Clipboard;
@@ -16,7 +17,7 @@ use darky_term::terminal::{
 use darky_term::{
     CursorShape, Image, KeyEventType, KeyInput, MouseEncoding, MouseMode, Rgb, Terminal,
 };
-use i18n::{detect_lang, fmt_num, messages, Lang};
+use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -67,6 +68,16 @@ pub struct TabInfo<'a> {
 }
 
 type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
+type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
+
+/// Pixels scrolled per wheel notch in the settings panel.
+const SETTINGS_WHEEL_STEP: f32 = 96.0;
+
+/// Next scroll offset for the settings panel. Kept pure so the speed and
+/// clamping rules are covered by unit tests.
+fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) -> f32 {
+    (current - delta_lines * SETTINGS_WHEEL_STEP * scale).clamp(0.0, max.max(0.0))
+}
 
 struct Tab {
     id: usize,
@@ -349,6 +360,7 @@ struct App {
     scene: Scene,
     pty: Arc<PtyManager>,
     pty_events: PtyQueue,
+    shell_install_slot: ShellInstallSlot,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: usize,
@@ -583,6 +595,7 @@ impl App {
             scene: Scene::new(),
             pty: Arc::new(PtyManager::new()),
             pty_events: Arc::new(Mutex::new(VecDeque::new())),
+            shell_install_slot: Arc::new(Mutex::new(None)),
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
@@ -846,7 +859,6 @@ impl App {
         let index = self.tabs.len() - 1;
         if select {
             self.active = index;
-            self.ui.shell_focus = false;
         }
         self.group_focus.entry(group).or_insert(tab_id);
         if select {
@@ -909,7 +921,6 @@ impl App {
         }
         self.selection_drag = false;
         self.split_drag = None;
-        self.ui.shell_focus = false;
         if self.search_open {
             self.recompute_search();
         }
@@ -926,7 +937,6 @@ impl App {
                 self.active = index;
                 self.selection_drag = false;
                 self.mouse_button_down = None;
-                self.ui.shell_focus = false;
                 self.last_input = Instant::now();
                 if self.search_open {
                     self.recompute_search();
@@ -1806,7 +1816,6 @@ impl App {
         }
         self.active = new_index;
         self.group_focus.insert(group, new_id);
-        self.ui.shell_focus = false;
         self.save_session();
         self.request_redraw();
     }
@@ -2069,10 +2078,118 @@ impl App {
 
     fn toggle_settings(&mut self) {
         self.ui.settings_open = !self.ui.settings_open;
-        self.ui.shell_focus = false;
-        self.ui.shell_buf = self.config.shell.trim().to_string();
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.shell_pending = None;
         self.ui.settings_scroll = 0.0;
+        self.ui.settings_notice = None;
         self.ui.drag_slider = None;
+        self.request_redraw();
+    }
+
+    fn close_settings(&mut self) {
+        self.ui.settings_open = false;
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.shell_pending = None;
+        self.ui.settings_scroll = 0.0;
+        self.ui.settings_notice = None;
+        self.ui.drag_slider = None;
+        self.request_redraw();
+    }
+
+    fn select_shell(&mut self, id: &str) {
+        let msg = messages(self.lang);
+        if id == "system" {
+            self.config.shell.clear();
+            self.ui.shell_pending = None;
+            self.ui.settings_notice = Some((fmt_arg(msg.shell_selected, msg.shell_system), false));
+            self.schedule_save();
+            self.request_redraw();
+            return;
+        }
+        match integrations::find_shell(id) {
+            Some(path) => {
+                self.config.shell = path.to_string_lossy().into_owned();
+                self.ui.shell_pending = None;
+                self.ui.settings_notice = Some((
+                    fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
+                    false,
+                ));
+                self.schedule_save();
+            }
+            None => {
+                // Never install without explicit permission: show the prompt.
+                self.ui.shell_pending = Some(id.to_string());
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn confirm_shell_install(&mut self) {
+        let Some(shell) = self.ui.shell_pending.take() else {
+            return;
+        };
+        self.ui.shell_installing = Some(shell.clone());
+        self.ui.settings_notice = None;
+        let slot = Arc::clone(&self.shell_install_slot);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = integrations::install_shell(&shell);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((shell, outcome));
+            }
+            proxy.wake_up();
+        });
+        self.request_redraw();
+    }
+
+    fn poll_shell_install(&mut self) {
+        let result = self
+            .shell_install_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some((shell, outcome)) = result else {
+            return;
+        };
+        self.ui.shell_installing = None;
+        let msg = messages(self.lang);
+        let display = integrations::shell_display_name(&shell);
+        match outcome {
+            Ok(path) => {
+                self.config.shell = path.to_string_lossy().into_owned();
+                self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
+                self.schedule_save();
+            }
+            Err(err) => {
+                let prefix = fmt_arg(msg.shell_install_failed, display);
+                self.ui.settings_notice = Some((format!("{prefix}{err}"), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn pick_starship_theme(&mut self, palette: &str) {
+        let msg = messages(self.lang);
+        let path = integrations::starship_config_path();
+        match integrations::apply_starship_palette(&path, palette) {
+            Ok(()) => {
+                self.config.starship_theme = palette.to_string();
+                let short = integrations::palette_short(palette);
+                let label = self
+                    .presets
+                    .themes
+                    .get(short)
+                    .map(|theme| i18n::theme_label(self.lang, short, &theme.name))
+                    .unwrap_or_else(|| palette.to_string());
+                self.ui.settings_notice = Some((fmt_arg(msg.starship_saved, &label), false));
+                self.schedule_save();
+            }
+            Err(err) => {
+                self.ui.settings_notice = Some((format!("{}{err}", msg.starship_failed), true));
+            }
+        }
         self.request_redraw();
     }
 
@@ -2111,10 +2228,16 @@ impl App {
     }
 
     fn handle_hit(&mut self, hit: HitBox, _x: f32, _y: f32, event_loop: &dyn ActiveEventLoop) {
-        if !matches!(hit.action, HitAction::ShellInput) && self.ui.shell_focus {
-            self.ui.shell_focus = false;
-            self.config.shell = self.ui.shell_buf.trim().to_string();
-            self.ui.shell_buf = self.config.shell.clone();
+        let keep_menu = matches!(
+            hit.action,
+            HitAction::ThemeMenuToggle
+                | HitAction::Theme(_)
+                | HitAction::StarshipMenuToggle
+                | HitAction::StarshipPick(_)
+        );
+        if !keep_menu {
+            self.ui.theme_menu_open = false;
+            self.ui.starship_menu_open = false;
         }
         match hit.action {
             HitAction::PaletteItem(index) => {
@@ -2150,16 +2273,7 @@ impl App {
             }
             HitAction::SelectTab(index) => self.select_group(index),
             HitAction::SettingsToggle => self.toggle_settings(),
-            HitAction::SettingsClose => {
-                self.ui.settings_open = false;
-                self.ui.settings_scroll = 0.0;
-                if self.ui.shell_focus {
-                    self.ui.shell_focus = false;
-                    self.config.shell = self.ui.shell_buf.trim().to_string();
-                    self.ui.shell_buf = self.config.shell.clone();
-                }
-                self.request_redraw();
-            }
+            HitAction::SettingsClose => self.close_settings(),
             HitAction::WinMin => {
                 if let Some(window) = &self.window {
                     window.set_minimized(true);
@@ -2175,12 +2289,27 @@ impl App {
                 self.save_session();
                 event_loop.exit();
             }
+            HitAction::ThemeMenuToggle => {
+                self.ui.theme_menu_open = !self.ui.theme_menu_open;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            HitAction::StarshipMenuToggle => {
+                self.ui.starship_menu_open = !self.ui.starship_menu_open;
+                self.ui.theme_menu_open = false;
+                self.request_redraw();
+            }
             HitAction::Theme(id) => {
                 if self.presets.themes.contains_key(&id) {
                     self.config.theme = id;
+                    self.ui.theme_menu_open = false;
                     self.apply_config();
                     self.schedule_save();
                 }
+            }
+            HitAction::StarshipPick(palette) => {
+                self.ui.starship_menu_open = false;
+                self.pick_starship_theme(&palette);
             }
             HitAction::Look(id) => {
                 if let Some(look) = self.presets.looks.get(&id) {
@@ -2194,22 +2323,6 @@ impl App {
                 self.ui.drag_slider = Some(kind);
                 self.update_slider(kind, hit.rect, _x);
             }
-            HitAction::CursorStyle(style) => {
-                self.config.cursor_style = style;
-                self.apply_config();
-                self.schedule_save();
-            }
-            HitAction::CursorBlink => {
-                self.config.cursor_blink = !self.config.cursor_blink;
-                self.last_input = Instant::now();
-                self.schedule_save();
-                self.request_redraw();
-            }
-            HitAction::CloseOnExit => {
-                self.config.close_on_exit = !self.config.close_on_exit;
-                self.schedule_save();
-                self.request_redraw();
-            }
             HitAction::FontFamily => {
                 const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
                 let current = self.config.font_family.as_str();
@@ -2221,18 +2334,25 @@ impl App {
                 self.apply_config();
                 self.schedule_save();
             }
-            HitAction::ShellInput => {
-                if !self.ui.shell_focus {
-                    self.ui.shell_buf = self.config.shell.trim().to_string();
-                }
-                self.ui.shell_focus = true;
+            HitAction::ShellSelect(id) => self.select_shell(&id),
+            HitAction::ShellInstallConfirm => self.confirm_shell_install(),
+            HitAction::ShellInstallCancel => {
+                self.ui.shell_pending = None;
                 self.request_redraw();
             }
+            HitAction::Noop => {}
             HitAction::Reset => {
                 let mut defaults = Config::defaults(&self.presets);
                 defaults.splash_seen = true;
                 self.config = defaults;
-                self.ui.shell_buf = self.config.shell.clone();
+                // Reset also restores the legacy Starship palette on disk.
+                let _ = integrations::apply_starship_palette(
+                    &integrations::starship_config_path(),
+                    &self.config.starship_theme,
+                );
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.ui.settings_notice = None;
                 self.ui.settings_scroll = 0.0;
                 self.apply_config();
                 self.schedule_save();
@@ -2384,77 +2504,29 @@ impl App {
         false
     }
 
-    fn commit_shell_buffer(&mut self) {
-        self.config.shell = self.ui.shell_buf.trim().to_string();
-        self.schedule_save();
-    }
-
-    fn handle_shell_key(&mut self, event: &KeyEvent) {
-        let mods = self.modifiers;
-        match &event.logical_key {
-            Key::Named(NamedKey::Escape)
-            | Key::Named(NamedKey::Enter)
-            | Key::Named(NamedKey::Tab) => {
-                self.ui.shell_focus = false;
-                self.ui.shell_buf = self.config.shell.trim().to_string();
-                self.request_redraw();
-                return;
-            }
-            Key::Named(NamedKey::Backspace) => {
-                if self.ui.shell_buf.pop().is_some() {
-                    self.commit_shell_buffer();
-                    self.request_redraw();
-                }
-                return;
-            }
-            Key::Named(NamedKey::Delete) => {
-                if !self.ui.shell_buf.is_empty() {
-                    self.ui.shell_buf.clear();
-                    self.commit_shell_buffer();
-                    self.request_redraw();
-                }
-                return;
-            }
-            _ => {}
-        }
-        let pk = match event.physical_key {
-            PhysicalKey::Code(code) => Some(code),
-            PhysicalKey::Unidentified(_) => None,
-        };
-        if mods.control_key() || mods.meta_key() {
-            if mods.control_key() && pk == Some(KeyCode::KeyV) {
-                if let Some(text) = self.clipboard_fetch() {
-                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if !filtered.is_empty() {
-                        self.ui.shell_buf.push_str(&filtered);
-                        self.commit_shell_buffer();
-                        self.request_redraw();
-                    }
-                }
-            } else if mods.control_key()
-                && pk == Some(KeyCode::KeyU)
-                && !self.ui.shell_buf.is_empty()
-            {
-                self.ui.shell_buf.clear();
-                self.commit_shell_buffer();
-                self.request_redraw();
-            }
-            return;
-        }
-        let Some(text) = &event.text else {
-            return;
-        };
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-        if !filtered.is_empty() {
-            self.ui.shell_buf.push_str(&filtered);
-            self.commit_shell_buffer();
-            self.request_redraw();
-        }
-    }
-
     fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
         if event.state == ElementState::Pressed && self.splash.is_some() {
             self.dismiss_splash(Instant::now());
+            return;
+        }
+        if event.state == ElementState::Pressed && self.ui.shell_pending.is_some() {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                self.ui.shell_pending = None;
+                self.request_redraw();
+            }
+            return;
+        }
+        if event.state == ElementState::Pressed && self.ui.shell_installing.is_some() {
+            return;
+        }
+        if event.state == ElementState::Pressed
+            && (self.ui.theme_menu_open || self.ui.starship_menu_open)
+        {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
             return;
         }
         if self.pending_paste.is_some() {
@@ -2476,12 +2548,6 @@ impl App {
         if self.search_open {
             if event.state == ElementState::Pressed {
                 self.handle_search_key(&event);
-            }
-            return;
-        }
-        if self.ui.shell_focus {
-            if event.state == ElementState::Pressed {
-                self.handle_shell_key(&event);
             }
             return;
         }
@@ -2549,15 +2615,6 @@ impl App {
             if !filtered.is_empty() {
                 self.search_query.push_str(&filtered);
                 self.recompute_search();
-                self.request_redraw();
-            }
-            return;
-        }
-        if self.ui.shell_focus {
-            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !filtered.is_empty() {
-                self.ui.shell_buf.push_str(&filtered);
-                self.commit_shell_buffer();
                 self.request_redraw();
             }
             return;
@@ -2715,11 +2772,9 @@ impl App {
                     }
                     return;
                 }
-                if self.ui.settings_open && self.ui.shell_focus {
-                    self.ui.shell_focus = false;
-                }
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
                 if self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y)) {
-                    self.ui.shell_focus = false;
                     let double = self.last_topbar_click.is_some_and(|t| {
                         now.saturating_duration_since(t) < Duration::from_millis(400)
                     });
@@ -2756,7 +2811,6 @@ impl App {
                 }
                 if self.pointer_in_terminal(x, y) {
                     self.last_input = now;
-                    self.ui.shell_focus = false;
                     if button == Some(MouseButton::Left) && self.modifiers.control_key() {
                         if self.modifiers.shift_key() {
                             if self.select_command_output_at(x, y) {
@@ -3048,8 +3102,12 @@ impl App {
                 if panel.contains(x, y) {
                     let dy = wheel_lines(delta);
                     if dy != 0.0 {
-                        let next = (self.ui.settings_scroll - dy * 34.0 * self.ui_scale())
-                            .clamp(0.0, self.ui.max_settings_scroll);
+                        let next = settings_scroll_target(
+                            self.ui.settings_scroll,
+                            dy,
+                            self.ui_scale(),
+                            self.ui.max_settings_scroll,
+                        );
                         if (next - self.ui.settings_scroll).abs() > 0.01 {
                             self.ui.settings_scroll = next;
                             self.request_redraw();
@@ -3490,6 +3548,7 @@ impl ApplicationHandler for App {
 
     fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.drain_pty_events();
+        self.poll_shell_install();
         if self.config.close_on_exit && self.tabs.is_empty() {
             event_loop.exit();
         }
@@ -3636,6 +3695,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.poll_shell_install();
         let now = Instant::now();
         let mut wake = now + Duration::from_secs(2);
 
@@ -5071,6 +5131,20 @@ mod tests {
         let requests = vec![b"clip".to_vec(), vec![0xff, 0xfe]];
         assert!(osc52_texts(requests.clone(), false).is_empty());
         assert_eq!(osc52_texts(requests, true), vec!["clip".to_string()]);
+    }
+
+    #[test]
+    fn settings_wheel_is_faster_and_clamps() {
+        // A single notch scrolls noticeably more than the old 34 px step.
+        assert_eq!(settings_scroll_target(0.0, -1.0, 1.0, 500.0), 96.0);
+        assert!(settings_scroll_target(0.0, -1.0, 1.0, 500.0) > 34.0);
+        // DPI scaling scales the step too.
+        assert_eq!(settings_scroll_target(0.0, 1.0, 1.25, 500.0), 0.0);
+        assert_eq!(settings_scroll_target(200.0, 1.0, 1.25, 500.0), 80.0);
+        // Never overscrolls past either end.
+        assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
+        assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
+        assert_eq!(settings_scroll_target(10.0, 1.0, 1.0, -5.0), 0.0);
     }
 
     #[test]

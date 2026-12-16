@@ -70,15 +70,16 @@ darky-app  (winit)  -- encode_key / mouse_report / paste --> darky-core::pty -->
 darky-term::Terminal::feed(bytes)
         |  grid + scrollback + marks + kitty graphics
         v
-darky-app::draw  ->  Scene (quads / texts / images / ui_quads / ui_texts / overlays)
+darky-app::draw  ->  Scene (quads / texts / images / ui_quads / ui_texts / overlays / overlay_texts)
         |
         v
 darky-render::Renderer  ->  offscreen texture  ->  composite  ->  swapchain
 ```
 
-Key point: **UI and terminal content are two separate layers.** Terminal text
-is drawn in pass one, UI quads and text in pass two, so the palette, search
-bar, paste modal and settings never end up underneath terminal text.
+Key point: **UI and terminal content are separate layers.** Terminal text is
+drawn in pass one; UI quads/text and then overlay quads/text are drawn in
+pass two, so settings, menus and modals never end up underneath terminal text
+or underneath earlier UI text.
 
 ---
 
@@ -103,8 +104,9 @@ Darky/
 ├── crates/
 │   ├── darky-app/              winit application
 │   │   └── src/
-│   │       ├── main.rs         ~4.7k lines: App, panes, input, session, helpers, tests
-│   │       ├── ui.rs           ~3.1k lines: layout, FrameBuilder, hit boxes, overlays
+│   │       ├── main.rs         ~5.1k lines: App, panes, input, session, shell/Starship hooks, tests
+│   │       ├── ui.rs           ~3.5k lines: layout, FrameBuilder, hit boxes, settings/dropdowns/modals
+│   │       ├── integrations.rs shell detection/install (pkexec/sudo) and atomic Starship palette writer
 │   │       └── i18n.rs         ~300 lines: EN/FA strings and palette labels
 │   ├── darky-term/             VT emulator
 │   │   ├── src/terminal.rs     ~2.7k lines: grid, scrollback, OSC/DCS, marks
@@ -115,7 +117,7 @@ Darky/
 │   │   └── tests/emulator.rs   36 regression tests
 │   ├── darky-render/           wgpu + glyphon
 │   │   └── src/
-│   │       ├── renderer.rs     ~1.2k lines: buffers, two text renderers, two passes
+│   │       ├── renderer.rs     ~1.3k lines: buffers, three text renderers (terminal/UI/overlay), two passes
 │   │       ├── theme.rs        Config, presets, keybindings
 │   │       ├── scene.rs        display list
 │   │       └── shaders.rs      WGSL
@@ -151,13 +153,17 @@ Darky/
 ### 4.2 `darky-render` — renderer
 
 - `Scene` contains `quads`, `texts`, `images`, `images_below`, `ui_quads`,
-  `ui_texts` and `overlays`.
+  `ui_texts`, `overlays` (quads) and `overlay_texts`.
 - Rendering targets an offscreen `Rgba8UnormSrgb` texture; two passes:
   1. `Clear`: quads -> negative-z images -> terminal text -> normal images.
-  2. `Load`: UI quads -> UI text -> overlays (rounded window outline).
+  2. `Load`: UI quads -> UI text -> overlay quads (dropdown menus, shell
+     modal, rounded window outline) -> overlay text.
   3. Composite onto the swapchain with opacity and rounded corners.
-- Two `glyphon::TextRenderer` instances (terminal and UI) share an atlas;
-  using one instance for both overwrites the vertex buffer.
+- Three `glyphon::TextRenderer` instances (terminal, UI and overlay) share an
+  atlas; using one instance for multiple layers overwrites the vertex buffer.
+  Quads in a pass are always drawn before that pass's text, so anything that
+  must cover UI text (dropdown labels/background, permission modal) has to
+  use the overlay layer (`FrameBuilder::overlay_layer`).
 - Persistent growable GPU buffers (`GrowBuffer`) updated with
   `queue.write_buffer`; `len` must be tracked so `slice()` never returns an
   empty range.
@@ -177,9 +183,19 @@ Darky/
   handles; `resize_panes` computes cols/rows/cell_px/screen_px per pane and
   updates `TIOCSWINSZ`.
 - **Modal input order:**
-  splash -> paste modal -> palette -> search -> settings shell field ->
-  configured shortcuts -> terminal key encoding.
-- IME commits follow the same order.
+  splash -> shell install prompt -> open dropdown menus -> paste modal ->
+  palette -> search -> configured shortcuts -> terminal key encoding.
+- IME commits follow the same order (no text field exists in settings any
+  more; shell selection is button-driven).
+- **Two-row top bar:** `topbar_heights(scale)` = `(34, 40) * scale`; the
+  titlebar shares the page colour, the toolbar is slightly lighter. Layout,
+  drag hit box and tooltips all use the summed `topbar_h`.
+- **Settings panel:** theme and Starship are dropdowns rendered last in the
+  overlay layer with a background no-op hit box; shell selection validates
+  bash/zsh/fish, shows a permission modal when missing and installs only
+  after confirmation in a background thread (`integrations.rs`); the body
+  wheel step is 96 px (scaled) instead of 34 px. Cursor/close-on-exit controls
+  were removed from the panel but their config keys remain supported.
 - **Click order:** UI hit boxes (most recently registered first) -> split
   handles -> pane focus -> Ctrl+click links -> selection/mouse reporting.
 - Search: `search_terminal` uses regex (escaped for plain search), scans
@@ -316,6 +332,9 @@ Rules:
 | 40 | OSC 52 wrote the system clipboard unconditionally | Opt-in `allowOsc52` (default `false`), unknown config keys still preserved; roundtrip test |
 | 41 | Kitty placements grew without limit | `MAX_PLACEMENTS = 1024`, oldest evicted first; test |
 | 42 | Text looked thin/blurry at 13 px and UI used dated DejaVu Sans | Horizontal hinting + pixel-snapped font/line/text coordinates, medium 500 weight, modern UI font fallback chain; layout/renderer tests |
+| 43 | Dropdown menus/modals over the settings panel let underlying UI text show through | New overlay quad + text layer (`Scene::overlays`/`overlay_texts`, `overlay_text_renderer`), `FrameBuilder::overlay_layer` used for dropdowns and shell modal |
+| 44 | Top bar was a single strip and settings scroll was sluggish (34 px/notch); cursor/close controls cluttered the panel | Split into page-coloured title bar + lighter toolbar (`topbar_heights`), 96 px scaled settings wheel step with clamp, removed cursor/blink/close-on-exit controls from the panel (config keys kept) |
+| 45 | Shell selection lived in the legacy installer; missing shells had no in-app flow; Starship palette was installer-only | Shell buttons in settings with executable lookup, permission modal + background `pkexec`/`sudo` package install for bash/zsh/fish, Starship dropdown atomically rewriting `palette` in `~/.config/starship.toml` (keeps custom tables + backup), legacy matte/darker defaults |
 
 ### Small but important guards
 
@@ -353,14 +372,15 @@ Rules:
 | Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
 | Docs | `ac31109` | engineering skill and references | - |
 | Stage 4 | `40a68c6`, `0cc446a` + follow-ups | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap, text quality | 79 workspace tests |
+| Stage 5 | this commit | two-row top bar, darker legacy defaults, theme/Starship dropdowns, shell selector + permission-gated install, overlay render layer, faster settings scroll | 91 workspace tests |
 
-Final validation (Stage 4):
+Final validation (Stage 5):
 
 ```text
 cargo fmt --all --check                                        OK
 cargo clippy --workspace --all-targets --offline -- -D warnings OK
-cargo test --workspace --offline                              OK  79 tests
-  darky-app 23 . darky-core 6 . darky-render 10 . darky-term 40
+cargo test --workspace --offline                              OK  91 tests
+  darky-app 34 . darky-core 6 . darky-render 11 . darky-term 40
 shellcheck -S warning -x -f gcc <scripts/packaging>           OK
 shellcheck -S error -x -f gcc <debian/arch/tests>             OK
 bash -n scripts/*.sh packaging/*.sh tests/run.sh               OK
@@ -424,7 +444,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Every bug fix has a regression test in the nearest crate.
 - [ ] `cargo fmt --all --check` is green.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
-- [ ] `cargo test --workspace` is green (keep at least the current 79 tests).
+- [ ] `cargo test --workspace` is green (keep at least the current 91 tests).
 - [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.

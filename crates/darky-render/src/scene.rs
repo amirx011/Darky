@@ -165,8 +165,10 @@ pub struct Scene {
     pub ui_quads: Vec<Quad>,
     /// Chrome text drawn above terminal text and `ui_quads`.
     pub ui_texts: Vec<TextItem>,
-    /// Quads drawn above everything (window borders).
+    /// Quads drawn above everything (window borders, dropdowns, modals).
     pub overlays: Vec<Quad>,
+    /// Text drawn above `overlays` (dropdown labels, modal copy).
+    pub overlay_texts: Vec<TextItem>,
 }
 
 impl Scene {
@@ -182,6 +184,7 @@ impl Scene {
         self.ui_quads.clear();
         self.ui_texts.clear();
         self.overlays.clear();
+        self.overlay_texts.clear();
     }
 
     pub fn quad(&mut self, quad: Quad) {
@@ -202,5 +205,9 @@ impl Scene {
 
     pub fn ui_text(&mut self, item: TextItem) {
         self.ui_texts.push(item);
+    }
+
+    pub fn overlay_text(&mut self, item: TextItem) {
+        self.overlay_texts.push(item);
     }
 }

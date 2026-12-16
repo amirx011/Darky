@@ -1,7 +1,11 @@
 //! Scene construction for the native Darky UI and terminal viewport.
 
-use crate::i18n::{fmt_percent, fmt_px, fmt_ratio, look_label, messages, theme_label, Lang};
+use crate::i18n::{
+    fmt_arg, fmt_percent, fmt_px, fmt_ratio, look_label, messages, theme_label, Lang,
+};
+use crate::integrations::{palette_short, shell_display_name, shell_id_from_config};
 use crate::{Selection, TabInfo};
+use darky_render::theme::STARSHIP_THEMES;
 use darky_render::{
     hex_to_rgb, rgba, Config, FontFamily, ImageDraw, PresetFile, Quad, Renderer, Scene, TextItem,
     TextSpan, ThemeDef,
@@ -99,13 +103,16 @@ pub enum HitAction {
     WinMax,
     WinClose,
     Theme(String),
+    ThemeMenuToggle,
+    StarshipPick(String),
+    StarshipMenuToggle,
     Look(String),
     Slider(SliderKind),
-    CursorStyle(String),
-    CursorBlink,
-    CloseOnExit,
     FontFamily,
-    ShellInput,
+    ShellSelect(String),
+    ShellInstallConfirm,
+    ShellInstallCancel,
+    Noop,
     Reset,
     PaletteItem(usize),
     PasteConfirm,
@@ -138,8 +145,14 @@ pub struct UiState {
     pub settings_open: bool,
     pub settings_scroll: f32,
     pub max_settings_scroll: f32,
-    pub shell_focus: bool,
-    pub shell_buf: String,
+    pub theme_menu_open: bool,
+    pub starship_menu_open: bool,
+    /// Shell waiting for the user's install permission.
+    pub shell_pending: Option<String>,
+    /// Shell currently being installed in the background.
+    pub shell_installing: Option<String>,
+    /// Small status line at the bottom of the settings body: (text, is_error).
+    pub settings_notice: Option<(String, bool)>,
     pub hits: Vec<HitBox>,
     pub hover: Option<(f32, f32)>,
     pub drag_slider: Option<SliderKind>,
@@ -204,7 +217,10 @@ pub struct Layout {
     pub scale: f32,
     pub width: f32,
     pub height: f32,
+    /// Total height of the title bar plus the toolbar.
     pub topbar_h: f32,
+    pub titlebar_h: f32,
+    pub toolbar_h: f32,
     pub settings_overlay: bool,
     pub panel: Option<Rect>,
     pub term: Rect,
@@ -217,6 +233,15 @@ pub struct Layout {
     pub bg_alpha: f32,
 }
 
+pub const TITLEBAR_BASE_H: f32 = 34.0;
+pub const TOOLBAR_BASE_H: f32 = 40.0;
+
+/// Heights of the two top bars: the window title bar (same colour as the page)
+/// and the slightly lighter toolbar carrying tabs, new-tab and settings.
+pub fn topbar_heights(scale: f32) -> (f32, f32) {
+    (TITLEBAR_BASE_H * scale, TOOLBAR_BASE_H * scale)
+}
+
 fn panel_and_term_rects(
     width: f32,
     height: f32,
@@ -224,7 +249,8 @@ fn panel_and_term_rects(
     settings_open: bool,
     rtl: bool,
 ) -> (bool, Option<Rect>, Rect) {
-    let topbar_h = 44.0 * scale;
+    let (title_h, tool_h) = topbar_heights(scale);
+    let topbar_h = title_h + tool_h;
     let settings_w = (340.0 * scale).min(width * 0.92);
     let settings_overlay = width < 760.0 * scale;
     let panel = if settings_open {
@@ -264,7 +290,8 @@ pub fn compute_layout(
     settings_open: bool,
     rtl: bool,
 ) -> Layout {
-    let topbar_h = 44.0 * scale;
+    let (titlebar_h, toolbar_h) = topbar_heights(scale);
+    let topbar_h = titlebar_h + toolbar_h;
     let (font_px, cell_h) = snapped_layout_metrics(config.font_size, scale, config.line_height);
     let probe = renderer.measure_text("M", FontFamily::Mono, font_px);
     let cell_w = if probe.is_finite() && probe > 0.0 {
@@ -280,6 +307,8 @@ pub fn compute_layout(
         width,
         height,
         topbar_h,
+        titlebar_h,
+        toolbar_h,
         settings_overlay,
         panel,
         term,
@@ -333,7 +362,6 @@ struct Colors {
     control_bg: [f32; 4],
     control_bg_hover: [f32; 4],
     control_border: [f32; 4],
-    input_bg: [f32; 4],
     track: [f32; 4],
     muted: [f32; 4],
     accent_bg: [f32; 4],
@@ -349,7 +377,7 @@ impl Colors {
         let panel_bg = if light {
             mix_rgb(bg, [0, 0, 0], 0.045)
         } else {
-            mix_rgb(bg, [0, 0, 0], 0.18)
+            mix_rgb(bg, [0, 0, 0], 0.22)
         };
         Self {
             bg,
@@ -376,11 +404,6 @@ impl Colors {
                 col([0, 0, 0], 0.13)
             } else {
                 col([255, 255, 255], 0.11)
-            },
-            input_bg: if light {
-                col([255, 255, 255], 0.55)
-            } else {
-                col([0, 0, 0], 0.28)
             },
             track: if light {
                 col([0, 0, 0], 0.15)
@@ -470,6 +493,34 @@ pub struct PaletteOverlay {
     pub selected: usize,
 }
 
+#[derive(Clone, Debug)]
+struct DropdownItem {
+    id: String,
+    label: String,
+    sub: String,
+    swatches: [String; 4],
+}
+
+/// Place a dropdown menu below its button, flipping above when the body is
+/// too short, and keep it inside the scrollable body rect.
+fn dropdown_menu_rect(button: Rect, item_count: usize, body: Rect, s: f32) -> Rect {
+    let pad = 4.0 * s;
+    let item_h = 30.0 * s;
+    let menu_h = item_count as f32 * item_h + pad * 2.0;
+    let gap = 4.0 * s;
+    let bounds = body.inset(0.0, 4.0 * s);
+    let below = button.bottom() + gap;
+    let above = button.y - gap - menu_h;
+    let top = if below + menu_h <= bounds.bottom() {
+        below
+    } else if above >= bounds.y {
+        above
+    } else {
+        (bounds.bottom() - menu_h).max(bounds.y)
+    };
+    Rect::new(button.x, top, button.w, menu_h)
+}
+
 pub struct FrameOverlays<'a> {
     pub search: Option<SearchOverlay>,
     pub palette: Option<PaletteOverlay>,
@@ -499,6 +550,9 @@ pub struct FrameBuilder<'a> {
     new_hits: Vec<HitBox>,
     quad_clip: Option<Rect>,
     ui_layer: bool,
+    /// When true, quads/text go to the top-most overlay pass so dropdowns and
+    /// modals cover the UI text painted underneath them.
+    overlay_layer: bool,
 }
 
 impl<'a> FrameBuilder<'a> {
@@ -541,6 +595,7 @@ impl<'a> FrameBuilder<'a> {
             new_hits: Vec::new(),
             quad_clip: None,
             ui_layer: false,
+            overlay_layer: false,
         }
     }
 
@@ -592,7 +647,9 @@ impl<'a> FrameBuilder<'a> {
             }
             quad = quad.clipped(clip.tuple());
         }
-        if self.ui_layer {
+        if self.overlay_layer {
+            self.scene.overlay(quad);
+        } else if self.ui_layer {
             self.scene.ui_quad(quad);
         } else {
             self.scene.quad(quad);
@@ -657,7 +714,9 @@ impl<'a> FrameBuilder<'a> {
             width: None,
             clip,
         };
-        if self.ui_layer {
+        if self.overlay_layer {
+            self.scene.overlay_text(item);
+        } else if self.ui_layer {
             self.scene.ui_text(item);
         } else {
             self.scene.text(item);
@@ -752,6 +811,11 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.paste_confirm {
             self.draw_paste_modal();
         }
+        if self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some() {
+            self.overlay_layer = true;
+            self.draw_shell_modal(full);
+            self.overlay_layer = false;
+        }
         self.draw_tooltip();
         self.ui_layer = false;
         // Rounded window outline.
@@ -828,31 +892,34 @@ impl<'a> FrameBuilder<'a> {
     fn draw_topbar(&mut self) {
         let s = self.s();
         let w = self.layout.width;
+        let title_h = self.layout.titlebar_h;
+        let tool_y = title_h;
+        let tool_h = self.layout.toolbar_h;
         let h = self.layout.topbar_h;
         let c = self.colors;
-        let top_bg = if c.light {
+        let rtl = self.layout.rtl;
+
+        self.ui.topbar_rect = Some(Rect::new(0.0, 0.0, w, h));
+        // First bar: the window title bar shares the terminal page colour.
+        self.quad(0.0, 0.0, w, title_h, col(c.bg, self.layout.bg_alpha));
+        // Second bar: tools, settings and tabs sit on a slightly lighter strip.
+        let tool_bg = if c.light {
             mix_rgb(c.bg, [255, 255, 255], 0.35)
         } else {
-            mix_rgb(c.bg, [255, 255, 255], 0.055)
+            mix_rgb(c.bg, [255, 255, 255], 0.075)
         };
-        self.ui.topbar_rect = Some(Rect::new(0.0, 0.0, w, h));
-        self.quad(0.0, 0.0, w, h, col(top_bg, self.layout.bg_alpha));
+        self.quad(0.0, tool_y, w, tool_h, col(tool_bg, self.layout.bg_alpha));
         self.quad(0.0, h - 1.0 * s, w, 1.0 * s, c.control_border);
 
-        let rtl = self.layout.rtl;
         let margin = 10.0 * s;
-        let brand_font = 13.5 * s;
-        let brand_text_w = self.measure_w("Darky", FontFamily::Ui, brand_font);
-        let logo_sz = 22.0 * s;
-        let brand_w = logo_sz + 7.0 * s + brand_text_w + 6.0 * s;
-        let ctrl_w = 30.0 * s;
-        let ctrl_h = 28.0 * s;
-        let controls_w = ctrl_w * 3.0 + 2.0 * s;
-        let icon_btn = 28.0 * s;
 
+        // ── Title bar: brand + window controls ──────
+        let brand_font = 12.5 * s;
+        let brand_text_w = self.measure_w("Darky", FontFamily::Ui, brand_font);
+        let logo_sz = 20.0 * s;
+        let brand_w = logo_sz + 7.0 * s + brand_text_w + 6.0 * s;
         let brand_x = if rtl { w - margin - brand_w } else { margin };
-        let brand_rect = Rect::new(brand_x, 0.0, brand_w, h);
-        let brand_y = (h - logo_sz) * 0.5;
+        let brand_y = (title_h - logo_sz) * 0.5;
         self.scene.images.push(ImageDraw {
             image_id: LOGO_SMALL_ID as u64,
             x: brand_x + 2.0 * s,
@@ -864,32 +931,34 @@ impl<'a> FrameBuilder<'a> {
             clip: [0.0, 0.0, self.layout.width, self.layout.height],
         });
         let btxt_x = brand_x + 2.0 * s + logo_sz + 7.0 * s;
-        let btxt_y = (h - brand_font * 1.35) * 0.5;
+        let btxt_y = (title_h - brand_font * 1.35) * 0.5;
         self.text(
             btxt_x,
             btxt_y,
             brand_font,
-            col(self.colors.fg, 0.95),
+            col(c.fg, 0.92),
             FontFamily::Ui,
             "Darky",
             true,
             None,
         );
 
-        // Window controls.
+        let ctrl_w = 32.0 * s;
+        let ctrl_h = (title_h - 8.0 * s).max(20.0 * s);
+        let controls_w = ctrl_w * 3.0 + 2.0 * s;
         let controls_x = if rtl {
             margin
         } else {
             w - 8.0 * s - controls_w
         };
-        let cy = (h - ctrl_h) * 0.5;
+        let cy = (title_h - ctrl_h) * 0.5;
         let buttons = [
-            (self.msg().minimize, HitAction::WinMin, true),
-            (self.msg().maximize, HitAction::WinMax, false),
-            (self.msg().close, HitAction::WinClose, false),
+            (self.msg().minimize, HitAction::WinMin),
+            (self.msg().maximize, HitAction::WinMax),
+            (self.msg().close, HitAction::WinClose),
         ];
         let symbols = ["–", "□", "×"];
-        for (i, (label, action, _)) in buttons.iter().enumerate() {
+        for (i, (label, action)) in buttons.iter().enumerate() {
             let bx = controls_x + i as f32 * (ctrl_w + 1.0 * s);
             let rect = Rect::new(bx, cy, ctrl_w, ctrl_h);
             let is_close = matches!(action, HitAction::WinClose);
@@ -902,7 +971,7 @@ impl<'a> FrameBuilder<'a> {
                 [0.0; 4]
             };
             if bg[3] > 0.0 {
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg);
+                self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg);
             }
             if hovered {
                 self.tooltip_under(rect, label);
@@ -915,7 +984,7 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.muted
             };
             let sym = symbols[i];
-            let sym_size = if i == 1 { 12.0 * s } else { 14.0 * s };
+            let sym_size = if i == 1 { 11.5 * s } else { 13.5 * s };
             self.text_aligned(
                 rect,
                 sym,
@@ -929,13 +998,13 @@ impl<'a> FrameBuilder<'a> {
             self.register(rect, action.clone(), None);
         }
 
+        // ── Toolbar: settings, new tab and tabs ─────
+        let icon_btn = (tool_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
+        let btn_y = tool_y + (tool_h - icon_btn) * 0.5;
+
         // Settings toggle.
-        let settings_x = if rtl {
-            margin + controls_w + 6.0 * s
-        } else {
-            controls_x - 6.0 * s - icon_btn
-        };
-        let settings_rect = Rect::new(settings_x, (h - icon_btn) * 0.5, icon_btn, icon_btn);
+        let settings_x = if rtl { margin } else { w - margin - icon_btn };
+        let settings_rect = Rect::new(settings_x, btn_y, icon_btn, icon_btn);
         let settings_hover = self.hovered(&settings_rect);
         if self.ui.settings_open {
             self.rounded(
@@ -1000,7 +1069,7 @@ impl<'a> FrameBuilder<'a> {
         } else {
             settings_x - 4.0 * s - icon_btn
         };
-        let new_rect = Rect::new(new_x, (h - icon_btn) * 0.5, icon_btn, icon_btn);
+        let new_rect = Rect::new(new_x, btn_y, icon_btn, icon_btn);
         let new_hover = self.hovered(&new_rect);
         if new_hover {
             self.rounded(
@@ -1043,16 +1112,12 @@ impl<'a> FrameBuilder<'a> {
 
         // Tabs.
         let tabs_left = if rtl {
-            new_x + icon_btn + 6.0 * s
+            new_x + icon_btn + 8.0 * s
         } else {
-            brand_rect.right() + 8.0 * s
+            margin
         };
-        let tabs_right = if rtl {
-            brand_x - 8.0 * s
-        } else {
-            new_x - 6.0 * s
-        };
-        let tabs_region = Rect::new(tabs_left, 0.0, (tabs_right - tabs_left).max(0.0), h);
+        let tabs_right = if rtl { w - margin } else { new_x - 8.0 * s };
+        let tabs_region = Rect::new(tabs_left, tool_y, (tabs_right - tabs_left).max(0.0), tool_h);
         self.draw_tabs(tabs_region);
     }
 
@@ -1088,7 +1153,7 @@ impl<'a> FrameBuilder<'a> {
         };
 
         let tab_h = 30.0 * s;
-        let ty = (self.layout.topbar_h - tab_h) * 0.5;
+        let ty = region.y + (region.h - tab_h) * 0.5;
         let mut x = region.x;
         let mut hover_tab = None;
         for i in 0..n {
@@ -2143,7 +2208,7 @@ impl<'a> FrameBuilder<'a> {
     fn draw_settings(&mut self, panel: Rect) {
         let s = self.s();
         let c_bg = self.colors.panel_bg;
-        let panel_alpha = if self.colors.light { 0.88 } else { 0.82 };
+        let panel_alpha = if self.colors.light { 0.90 } else { 0.86 };
         self.quad_clip = None;
         self.quad(panel.x, panel.y, panel.w, panel.h, col(c_bg, panel_alpha));
         let border_x = if self.layout.rtl {
@@ -2169,6 +2234,103 @@ impl<'a> FrameBuilder<'a> {
         let inner_w = (panel.w - 2.0 * pad - 4.0 * s).max(10.0);
         let label_x = if rtl { inner_x + inner_w } else { inner_x };
 
+        // Build dropdown data before mutating the frame builder.
+        let theme_ids = [
+            "blue",
+            "orange",
+            "purple",
+            "green",
+            "blue-light",
+            "orange-light",
+            "purple-light",
+            "green-light",
+        ];
+        let theme_items: Vec<DropdownItem> = theme_ids
+            .iter()
+            .filter_map(|id| {
+                let theme = self.presets.themes.get(*id)?;
+                Some(DropdownItem {
+                    id: (*id).to_string(),
+                    label: theme_label(lang, id, &theme.name),
+                    sub: if theme.light {
+                        msg.theme_light.to_string()
+                    } else {
+                        msg.theme_dark.to_string()
+                    },
+                    swatches: [
+                        theme.background.clone(),
+                        theme.accent.clone(),
+                        theme
+                            .palette
+                            .get(2)
+                            .cloned()
+                            .unwrap_or_else(|| theme.foreground.clone()),
+                        theme.foreground.clone(),
+                    ],
+                })
+            })
+            .collect();
+        let starship_items: Vec<DropdownItem> = STARSHIP_THEMES
+            .iter()
+            .filter_map(|palette_id| {
+                let short = palette_short(palette_id);
+                let theme = self.presets.themes.get(short)?;
+                Some(DropdownItem {
+                    id: (*palette_id).to_string(),
+                    label: theme_label(lang, short, &theme.name),
+                    sub: if theme.light {
+                        msg.theme_light.to_string()
+                    } else {
+                        msg.theme_dark.to_string()
+                    },
+                    swatches: [
+                        theme.background.clone(),
+                        theme.accent.clone(),
+                        theme
+                            .palette
+                            .get(2)
+                            .cloned()
+                            .unwrap_or_else(|| theme.foreground.clone()),
+                        theme.foreground.clone(),
+                    ],
+                })
+            })
+            .collect();
+        let current_theme_label = theme_label(lang, &self.config.theme, &self.theme.name);
+        let current_theme_sub = if self.theme.light {
+            msg.theme_light
+        } else {
+            msg.theme_dark
+        };
+        let current_theme_swatches = [
+            self.theme.background.clone(),
+            self.theme.accent.clone(),
+            self.theme
+                .palette
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| self.theme.foreground.clone()),
+            self.theme.foreground.clone(),
+        ];
+        let starship_current = starship_items
+            .iter()
+            .find(|item| item.id == self.config.starship_theme)
+            .or_else(|| starship_items.first());
+        let (starship_label, starship_sub, starship_swatches) = match starship_current {
+            Some(item) => (item.label.clone(), item.sub.clone(), item.swatches.clone()),
+            None => (
+                "Darky Blue".to_string(),
+                msg.theme_dark.to_string(),
+                [
+                    "#10161D".to_string(),
+                    "#94B9F8".to_string(),
+                    "#8CD2A0".to_string(),
+                    "#F3F7FD".to_string(),
+                ],
+            ),
+        };
+        let active_shell = shell_id_from_config(&self.config.shell);
+
         // Fixed header; only the body below scrolls.
         let header_h = 62.0 * s;
         let header_clip = Rect::new(panel.x, panel.y, panel.w, header_h);
@@ -2183,7 +2345,7 @@ impl<'a> FrameBuilder<'a> {
 
         let mut y = body.y + 18.0 * s - self.ui.settings_scroll;
 
-        // ── Color theme ─────────────────────────────
+        // ── Color theme (dropdown) ───────────────────
         self.section_heading(
             y,
             label_x,
@@ -2194,38 +2356,19 @@ impl<'a> FrameBuilder<'a> {
             clip,
         );
         y += 18.0 * s;
-        let gap = 6.0 * s;
-        let card_w = (inner_w - gap) * 0.5;
-        let card_h = 40.0 * s;
-        let theme_ids = [
-            "blue",
-            "orange",
-            "purple",
-            "green",
-            "blue-light",
-            "orange-light",
-            "purple-light",
-            "green-light",
-        ];
-        for (idx, id) in theme_ids.iter().enumerate() {
-            let Some(theme) = self.presets.themes.get(*id) else {
-                continue;
-            };
-            let col_i = idx % 2;
-            let row_i = idx / 2;
-            let cx = if rtl {
-                inner_x + (1 - col_i) as f32 * (card_w + gap)
-            } else {
-                inner_x + col_i as f32 * (card_w + gap)
-            };
-            let cy = y + row_i as f32 * (card_h + gap);
-            let rect = Rect::new(cx, cy, card_w, card_h);
-            self.draw_theme_card(
-                rect, id, theme, inner_x, inner_w, clip, lang, msg, &theme_ids,
-            );
-        }
-        let rows_used = (theme_ids.len() as f32 / 2.0).ceil();
-        y += rows_used * (card_h + gap);
+        let btn_h = 34.0 * s;
+        let theme_btn = Rect::new(inner_x, y, inner_w, btn_h);
+        let theme_open = self.ui.theme_menu_open;
+        self.draw_select_button(
+            theme_btn,
+            &current_theme_label,
+            current_theme_sub,
+            &current_theme_swatches,
+            theme_open,
+            clip,
+            HitAction::ThemeMenuToggle,
+        );
+        y += btn_h + 14.0 * s;
         y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
         // ── Surface ─────────────────────────────────
@@ -2371,34 +2514,23 @@ impl<'a> FrameBuilder<'a> {
             clip,
             panel,
         );
-        y = self.section_divider(y, 10.0 * s, inner_x, inner_w, s);
+        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
-        // ── Terminal ────────────────────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.terminal, heading_size, clip);
+        // ── Shell selector ──────────────────────────
+        self.section_heading(y, label_x, inner_w, rtl, msg.shell, heading_size, clip);
         y += 18.0 * s;
-        let seg_w = (inner_w - label_w - 4.0 * s).max(90.0 * s);
-        self.row_label(
-            y, label_x, rtl, msg.cursor, body_size, fg, small_size, clip, row_h,
-        );
-        let seg_x = if rtl {
-            inner_x
-        } else {
-            inner_x + inner_w - seg_w
-        };
-        let styles = [
-            ("block", msg.cursor_block),
-            ("bar", msg.cursor_bar),
-            ("underline", msg.cursor_underline),
-        ];
-        let each = (seg_w - 4.0 * s) / 3.0;
-        for (idx, (id, label)) in styles.iter().enumerate() {
+        let shell_gap = 4.0 * s;
+        let shell_ids = ["system", "bash", "zsh", "fish"];
+        let shell_w = (inner_w - shell_gap * 3.0) / 4.0;
+        let shell_h = 30.0 * s;
+        for (idx, id) in shell_ids.iter().enumerate() {
             let bx = if rtl {
-                seg_x + seg_w - (idx as f32 + 1.0) * each - idx as f32 * 2.0 * s
+                inner_x + inner_w - (idx as f32 + 1.0) * shell_w - idx as f32 * shell_gap
             } else {
-                seg_x + idx as f32 * (each + 2.0 * s)
+                inner_x + idx as f32 * (shell_w + shell_gap)
             };
-            let rect = Rect::new(bx, y, each, 28.0 * s);
-            let active = self.config.cursor_style == *id;
+            let rect = Rect::new(bx, y, shell_w, shell_h);
+            let active = active_shell == Some(*id);
             let hovered = self.hovered(&rect);
             let bg = if active {
                 col(accent, 0.16)
@@ -2413,9 +2545,20 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_border
             };
             self.bordered(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg, 1.0 * s, border);
+            let label = if *id == "system" {
+                msg.shell_system.to_string()
+            } else {
+                shell_display_name(id).to_string()
+            };
+            let shown = self.elide(
+                &label,
+                FontFamily::Ui,
+                10.0 * s,
+                (shell_w - 8.0 * s).max(10.0),
+            );
             self.text_aligned(
                 rect,
-                label,
+                &shown,
                 10.0 * s,
                 if active { col(accent, 1.0) } else { fg },
                 FontFamily::Ui,
@@ -2423,284 +2566,77 @@ impl<'a> FrameBuilder<'a> {
                 Align::Center,
                 Some(clip.tuple()),
             );
-            self.register(rect, HitAction::CursorStyle((*id).to_string()), Some(clip));
+            self.register(rect, HitAction::ShellSelect((*id).to_string()), Some(clip));
         }
-        y += row_h + 6.0 * s;
-
-        // Cursor blink checkbox.
-        let check_rect = Rect::new(inner_x, y, inner_w, 24.0 * s);
-        let box_rect = Rect::new(
-            if rtl {
-                inner_x + inner_w - 16.0 * s
-            } else {
-                inner_x
-            },
-            y + 4.0 * s,
-            16.0 * s,
-            16.0 * s,
-        );
-        let bx_hover = self.hovered(&check_rect);
-        if bx_hover {
-            self.rounded(
-                check_rect.x,
-                check_rect.y,
-                check_rect.w,
-                check_rect.h,
-                6.0 * s,
-                col(self.colors.fg, 0.04),
-            );
-        }
-        let checked = self.config.cursor_blink;
-        if checked {
-            self.bordered(
-                box_rect.x,
-                box_rect.y,
-                box_rect.w,
-                box_rect.h,
-                4.0 * s,
-                col(accent, 0.9),
-                1.0 * s,
-                col(accent, 0.9),
-            );
-            self.text_aligned(
-                box_rect,
-                "✓",
-                11.0 * s,
-                col([12, 18, 26], 1.0),
-                FontFamily::Ui,
-                true,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-        } else {
-            self.bordered(
-                box_rect.x,
-                box_rect.y,
-                box_rect.w,
-                box_rect.h,
-                4.0 * s,
-                self.colors.control_bg,
-                1.0 * s,
-                self.colors.control_border,
-            );
-        }
-        let blink_label = msg.cursor_blink;
-        let blink_w = self.measure_w(blink_label, FontFamily::Ui, body_size);
-        let blink_x = if rtl {
-            box_rect.x - 8.0 * s - blink_w
-        } else {
-            box_rect.right() + 8.0 * s
-        };
-        let blink_y = y + (24.0 * s - body_size * 1.35) * 0.5;
-        self.text(
-            blink_x,
-            blink_y,
-            body_size,
-            fg,
-            FontFamily::Ui,
-            blink_label,
-            false,
-            Some(clip.tuple()),
-        );
-        self.register(check_rect, HitAction::CursorBlink, Some(clip));
-        y += 24.0 * s + 12.0 * s;
-
-        // Close on exit.
-        let exit_hit = Rect::new(inner_x, y, inner_w, 24.0 * s);
-        let exit_box = Rect::new(
-            if rtl {
-                inner_x + inner_w - 16.0 * s
-            } else {
-                inner_x
-            },
-            y + 4.0 * s,
-            16.0 * s,
-            16.0 * s,
-        );
-        let exit_checked = self.config.close_on_exit;
-        if exit_checked {
-            self.bordered(
-                exit_box.x,
-                exit_box.y,
-                exit_box.w,
-                exit_box.h,
-                4.0 * s,
-                col(accent, 0.9),
-                1.0 * s,
-                col(accent, 0.9),
-            );
-            self.text_aligned(
-                exit_box,
-                "✓",
-                11.0 * s,
-                col([12, 18, 26], 1.0),
-                FontFamily::Ui,
-                true,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-        } else {
-            self.bordered(
-                exit_box.x,
-                exit_box.y,
-                exit_box.w,
-                exit_box.h,
-                4.0 * s,
-                self.colors.control_bg,
-                1.0 * s,
-                self.colors.control_border,
-            );
-        }
-        let exit_label = msg.close_on_exit;
-        let exit_w = self.measure_w(exit_label, FontFamily::Ui, body_size);
-        let exit_x = if rtl {
-            exit_box.x - 8.0 * s - exit_w
-        } else {
-            exit_box.right() + 8.0 * s
-        };
-        let exit_y = y + (24.0 * s - body_size * 1.35) * 0.5;
-        self.text(
-            exit_x,
-            exit_y,
-            body_size,
-            fg,
-            FontFamily::Ui,
-            exit_label,
-            false,
-            Some(clip.tuple()),
-        );
-        self.register(exit_hit, HitAction::CloseOnExit, Some(clip));
-        y += 24.0 * s + 12.0 * s;
-
-        // Shell override.
-        let shell_label = msg.shell_override;
-        let shell_hint = msg.shell_override_hint;
-        let sl_y = y;
-        let shell_lw = self.measure_w(shell_label, FontFamily::Ui, body_size);
+        y += shell_h + 7.0 * s;
+        let shell_hint = msg.shell_hint;
         let hint_w = self.measure_w(shell_hint, FontFamily::Ui, small_size);
-        if rtl {
-            self.text(
-                label_x - shell_lw,
-                sl_y,
-                body_size,
-                fg,
-                FontFamily::Ui,
-                shell_label,
-                false,
-                Some(clip.tuple()),
-            );
-            self.text(
-                inner_x + inner_w - shell_lw - hint_w - 4.0 * s,
-                sl_y + 1.0 * s,
-                small_size,
-                muted,
-                FontFamily::Ui,
-                shell_hint,
-                false,
-                Some(clip.tuple()),
-            );
-        } else {
-            self.text(
-                label_x,
-                sl_y,
-                body_size,
-                fg,
-                FontFamily::Ui,
-                shell_label,
-                false,
-                Some(clip.tuple()),
-            );
-            self.text(
-                label_x + shell_lw + 4.0 * s,
-                sl_y + 1.0 * s,
-                small_size,
-                muted,
-                FontFamily::Ui,
-                shell_hint,
-                false,
-                Some(clip.tuple()),
-            );
-        }
-        y += 22.0 * s;
-        let input_rect = Rect::new(inner_x, y, inner_w, 32.0 * s);
-        let focused = self.ui.shell_focus;
-        self.bordered(
-            input_rect.x,
-            input_rect.y,
-            input_rect.w,
-            input_rect.h,
-            8.0 * s,
-            self.colors.input_bg,
-            1.0 * s,
-            if focused {
-                col(accent, 0.72)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let shell_value = if focused {
-            self.ui.shell_buf.clone()
-        } else {
-            self.config.shell.trim().to_string()
-        };
-        let placeholder = "/bin/zsh";
-        let empty = shell_value.is_empty();
-        let display = if empty {
-            placeholder.to_string()
-        } else {
-            shell_value
-        };
-        let display_color = if empty { col(self.colors.fg, 0.35) } else { fg };
-        let input_size = 11.5 * s;
-        let input_clip = input_rect.inset(6.0 * s, 0.0);
-        let value_w = self.measure_w(&display, FontFamily::Mono, input_size);
-        let show_tail = value_w > input_clip.w;
-        let shown = if show_tail {
-            let mut tail = display;
-            while !tail.is_empty()
-                && self.measure_w(&tail, FontFamily::Mono, input_size) > input_clip.w
-            {
-                let mut chars = tail.chars();
-                chars.next();
-                tail = chars.as_str().to_string();
-            }
-            tail
-        } else {
-            display
-        };
-        let shown_w = self.measure_w(&shown, FontFamily::Mono, input_size);
-        let input_text_y = input_rect.y + (input_rect.h - input_size * 1.35) * 0.5;
-        let input_text_x = if rtl {
-            input_rect.right() - 9.0 * s - shown_w
-        } else {
-            input_rect.x + 9.0 * s
-        };
+        let hint_x = if rtl { label_x - hint_w } else { inner_x };
         self.text(
-            input_text_x,
-            input_text_y,
-            input_size,
-            display_color,
-            FontFamily::Mono,
-            &shown,
+            hint_x,
+            y,
+            small_size,
+            muted,
+            FontFamily::Ui,
+            shell_hint,
             false,
-            Some(input_clip.tuple()),
+            Some(clip.tuple()),
         );
-        if focused && !show_tail {
-            let caret_x = if rtl {
-                input_text_x - 1.5 * s
+        y += small_size * 1.35 + 7.0 * s;
+        if let Some(notice) = self.ui.settings_notice.clone() {
+            let (text, is_error) = notice;
+            let color = if is_error {
+                [0.95, 0.5, 0.5, 1.0]
             } else {
-                input_text_x + shown_w + 1.5 * s
+                col(accent, 1.0)
             };
-            self.quad(
-                caret_x,
-                input_rect.y + 7.0 * s,
-                1.5 * s,
-                input_rect.h - 14.0 * s,
-                col(accent, 0.9),
+            let shown = self.elide(&text, FontFamily::Ui, 10.0 * s, inner_w);
+            let text_w = self.measure_w(&shown, FontFamily::Ui, 10.0 * s);
+            let nx = if rtl { label_x - text_w } else { inner_x };
+            self.text(
+                nx,
+                y,
+                10.0 * s,
+                color,
+                FontFamily::Ui,
+                &shown,
+                false,
+                Some(clip.tuple()),
             );
+            y += 10.0 * s * 1.35 + 7.0 * s;
         }
-        self.register(input_rect, HitAction::ShellInput, Some(clip));
-        y += 32.0 * s + 16.0 * s;
+        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+
+        // ── Starship prompt theme ───────────────────
+        self.section_heading(y, label_x, inner_w, rtl, msg.starship, heading_size, clip);
+        y += 18.0 * s;
+        let starship_btn = Rect::new(inner_x, y, inner_w, btn_h);
+        let starship_open = self.ui.starship_menu_open;
+        self.draw_select_button(
+            starship_btn,
+            &starship_label,
+            &starship_sub,
+            &starship_swatches,
+            starship_open,
+            clip,
+            HitAction::StarshipMenuToggle,
+        );
+        y += btn_h + 6.0 * s;
+        let starship_hint = msg.starship_hint;
+        let shint_w = self.measure_w(starship_hint, FontFamily::Ui, small_size);
+        let shint_x = if rtl { label_x - shint_w } else { inner_x };
+        self.text(
+            shint_x,
+            y,
+            small_size,
+            muted,
+            FontFamily::Ui,
+            starship_hint,
+            false,
+            Some(clip.tuple()),
+        );
+        y += small_size * 1.35 + 14.0 * s;
+        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
         // Reset button.
         let reset_rect = Rect::new(inner_x, y, inner_w, 34.0 * s);
@@ -2847,6 +2783,404 @@ impl<'a> FrameBuilder<'a> {
             self.tooltip_under(close_rect, label);
         }
         self.register(close_rect, HitAction::SettingsClose, Some(header_clip));
+
+        // Open dropdown menus are painted last so they cover the body and
+        // their hit boxes win over the controls underneath.
+        self.overlay_layer = true;
+        if theme_open {
+            let selected = self.config.theme.clone();
+            self.draw_dropdown_menu(theme_btn, &theme_items, &selected, body, true);
+        }
+        if starship_open {
+            let selected = self.config.starship_theme.clone();
+            self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
+        }
+        self.overlay_layer = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_select_button(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        sub: &str,
+        swatches: &[String; 4],
+        open: bool,
+        clip: Rect,
+        action: HitAction,
+    ) {
+        let s = self.s();
+        let rtl = self.layout.rtl;
+        let hovered = self.hovered(&rect);
+        let bg = if open {
+            self.colors.accent_bg
+        } else if hovered {
+            self.colors.control_bg_hover
+        } else {
+            self.colors.control_bg
+        };
+        let border = if open {
+            col(self.colors.accent, 0.6)
+        } else {
+            self.colors.control_border
+        };
+        self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
+
+        let sw_w = 7.0 * s;
+        let sw_h = 18.0 * s;
+        let sw_total = sw_w * 4.0;
+        let sw_x = if rtl {
+            rect.right() - 10.0 * s - sw_total
+        } else {
+            rect.x + 10.0 * s
+        };
+        let sw_y = rect.y + (rect.h - sw_h) * 0.5;
+        for (i, color) in swatches.iter().enumerate() {
+            self.quad(sw_x + i as f32 * sw_w, sw_y, sw_w, sw_h, rgba(color, 1.0));
+        }
+        self.push_quad(
+            Quad::rect(sw_x, sw_y, sw_total, sw_h, [0.0; 4])
+                .rounded(4.0 * s)
+                .bordered(1.0 * s, self.colors.control_border),
+        );
+        let chev_rect = Rect::new(
+            if rtl {
+                rect.x + 6.0 * s
+            } else {
+                rect.right() - 24.0 * s
+            },
+            rect.y,
+            18.0 * s,
+            rect.h,
+        );
+        let text_x = if rtl {
+            chev_rect.right() + 4.0 * s
+        } else {
+            sw_x + sw_total + 8.0 * s
+        };
+        let text_right = if rtl {
+            sw_x - 8.0 * s
+        } else {
+            chev_rect.x - 4.0 * s
+        };
+        let text_w = (text_right - text_x).max(0.0);
+        let display = format!("{label}  ·  {sub}");
+        let shown = self.elide(&display, FontFamily::Ui, 11.5 * s, text_w);
+        let text_clip = Rect::new(text_x, rect.y, text_w.max(0.0), rect.h).intersect(&clip);
+        self.text_aligned(
+            Rect::new(text_x, rect.y, text_w, rect.h),
+            &shown,
+            11.5 * s,
+            col(self.colors.fg, 1.0),
+            FontFamily::Ui,
+            false,
+            if rtl { Align::End } else { Align::Start },
+            text_clip.map(|r| r.tuple()).or(Some(clip.tuple())),
+        );
+        self.text_aligned(
+            chev_rect,
+            if open { "▴" } else { "▾" },
+            10.0 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            Some(clip.tuple()),
+        );
+        self.register(rect, action, Some(clip));
+    }
+
+    fn draw_dropdown_menu(
+        &mut self,
+        button: Rect,
+        items: &[DropdownItem],
+        selected: &str,
+        body: Rect,
+        is_theme: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let s = self.s();
+        let rtl = self.layout.rtl;
+        let menu = dropdown_menu_rect(button, items.len(), body, s);
+        self.quad_clip = Some(body);
+        let menu_bg = mix_rgb(self.colors.panel_bg, [0, 0, 0], 0.18);
+        self.push_quad(
+            Quad::rect(menu.x, menu.y, menu.w, menu.h, col(menu_bg, 1.0))
+                .rounded(10.0 * s)
+                .bordered(1.0 * s, self.colors.control_border),
+        );
+        // Swallow clicks on the menu padding so they cannot reach the
+        // controls painted underneath the dropdown.
+        self.register(menu, HitAction::Noop, Some(body));
+        let pad = 4.0 * s;
+        let item_h = 30.0 * s;
+        let clip_tuple = body.tuple();
+        for (idx, item) in items.iter().enumerate() {
+            let rect = Rect::new(
+                menu.x + pad,
+                menu.y + pad + idx as f32 * item_h,
+                (menu.w - pad * 2.0).max(1.0),
+                item_h,
+            );
+            let selected_item = item.id == selected;
+            let hovered = self.hovered(&rect);
+            if selected_item {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    7.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if hovered {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    7.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let sw_w = 7.0 * s;
+            let sw_h = 16.0 * s;
+            let sw_total = sw_w * 4.0;
+            let sw_x = if rtl {
+                rect.right() - 8.0 * s - sw_total
+            } else {
+                rect.x + 8.0 * s
+            };
+            let sw_y = rect.y + (rect.h - sw_h) * 0.5;
+            for (i, color) in item.swatches.iter().enumerate() {
+                self.quad(sw_x + i as f32 * sw_w, sw_y, sw_w, sw_h, rgba(color, 1.0));
+            }
+            let check_w = 18.0 * s;
+            let check_rect = Rect::new(
+                if rtl {
+                    rect.x + 4.0 * s
+                } else {
+                    rect.right() - 4.0 * s - check_w
+                },
+                rect.y,
+                check_w,
+                rect.h,
+            );
+            let text_x = if rtl {
+                check_rect.right() + 4.0 * s
+            } else {
+                sw_x + sw_total + 8.0 * s
+            };
+            let text_right = if rtl {
+                sw_x - 8.0 * s
+            } else {
+                check_rect.x - 4.0 * s
+            };
+            let text_w = (text_right - text_x).max(0.0);
+            let display = format!("{}  ·  {}", item.label, item.sub);
+            let shown = self.elide(&display, FontFamily::Ui, 11.0 * s, text_w);
+            self.text_aligned(
+                Rect::new(text_x, rect.y, text_w, rect.h),
+                &shown,
+                11.0 * s,
+                if selected_item {
+                    col(self.colors.accent, 1.0)
+                } else {
+                    col(self.colors.fg, 1.0)
+                },
+                FontFamily::Ui,
+                selected_item,
+                if rtl { Align::End } else { Align::Start },
+                Some(clip_tuple),
+            );
+            if selected_item {
+                self.text_aligned(
+                    check_rect,
+                    "✓",
+                    11.0 * s,
+                    col(self.colors.accent, 1.0),
+                    FontFamily::Ui,
+                    true,
+                    Align::Center,
+                    Some(clip_tuple),
+                );
+            }
+            let action = if is_theme {
+                HitAction::Theme(item.id.clone())
+            } else {
+                HitAction::StarshipPick(item.id.clone())
+            };
+            self.register(rect, action, Some(body));
+        }
+        self.quad_clip = None;
+    }
+
+    fn draw_shell_modal(&mut self, full: Rect) {
+        let pending = self.ui.shell_pending.clone();
+        let installing_id = self.ui.shell_installing.clone();
+        let Some(shell_id) = pending.clone().or_else(|| installing_id.clone()) else {
+            return;
+        };
+        let installing = installing_id.is_some();
+        let s = self.s();
+        let c = self.colors;
+        let msg = self.msg();
+        let rtl = self.layout.rtl;
+        let accent_fg = if c.accent.iter().map(|v| *v as u32).sum::<u32>() > 3 * 165 {
+            col([12, 18, 26], 1.0)
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        self.quad_clip = None;
+        self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.42]);
+        self.register(
+            full,
+            if installing {
+                HitAction::Noop
+            } else {
+                HitAction::ShellInstallCancel
+            },
+            None,
+        );
+        let card_w = (420.0 * s).min((full.w - 28.0 * s).max(120.0));
+        let card_h = (if installing { 158.0 } else { 196.0 }) * s;
+        let card = Rect::new(
+            full.center_x() - card_w * 0.5,
+            full.center_y() - card_h * 0.5,
+            card_w,
+            card_h,
+        );
+        let card_bg = mix_rgb(c.panel_bg, [0, 0, 0], 0.12);
+        self.bordered(
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            14.0 * s,
+            col(card_bg, 1.0),
+            1.0 * s,
+            col(c.fg, 0.14),
+        );
+        self.register(card, HitAction::Noop, None);
+        let pad = 20.0 * s;
+        let content_x = card.x + pad;
+        let content_w = (card.w - 2.0 * pad).max(10.0);
+        let align = if rtl { Align::End } else { Align::Start };
+        self.text_aligned(
+            Rect::new(content_x, card.y + 18.0 * s, content_w, 22.0 * s),
+            msg.shell_not_installed_title,
+            14.0 * s,
+            col(c.fg, 1.0),
+            FontFamily::Ui,
+            true,
+            align,
+            Some(card.tuple()),
+        );
+        let name = shell_display_name(&shell_id);
+        if installing {
+            self.ui.shell_pending = None;
+            let line = fmt_arg(msg.shell_installing, name);
+            let shown = self.elide(&line, FontFamily::Ui, 12.0 * s, content_w);
+            self.text_aligned(
+                Rect::new(content_x, card.y + 64.0 * s, content_w, 22.0 * s),
+                &shown,
+                12.0 * s,
+                col(c.fg, 0.88),
+                FontFamily::Ui,
+                false,
+                align,
+                Some(card.tuple()),
+            );
+            return;
+        }
+        let line1 = fmt_arg(msg.shell_not_installed, name);
+        self.text_aligned(
+            Rect::new(content_x, card.y + 58.0 * s, content_w, 20.0 * s),
+            &line1,
+            12.5 * s,
+            col(c.fg, 0.95),
+            FontFamily::Ui,
+            false,
+            align,
+            Some(card.tuple()),
+        );
+        let line2 = self.elide(
+            msg.shell_install_question,
+            FontFamily::Ui,
+            11.5 * s,
+            content_w,
+        );
+        self.text_aligned(
+            Rect::new(content_x, card.y + 84.0 * s, content_w, 18.0 * s),
+            &line2,
+            11.5 * s,
+            self.colors.muted,
+            FontFamily::Ui,
+            false,
+            align,
+            Some(card.tuple()),
+        );
+        let btn_h = 34.0 * s;
+        let btn_w = (116.0 * s).min((content_w - 10.0 * s) * 0.5).max(60.0 * s);
+        let by = card.bottom() - pad - btn_h;
+        let (install_x, cancel_x) = if rtl {
+            (content_x, content_x + btn_w + 10.0 * s)
+        } else {
+            (
+                content_x + content_w - btn_w,
+                content_x + content_w - 2.0 * btn_w - 10.0 * s,
+            )
+        };
+        let install_rect = Rect::new(install_x, by, btn_w, btn_h);
+        let install_hover = self.hovered(&install_rect);
+        self.rounded(
+            install_rect.x,
+            install_rect.y,
+            install_rect.w,
+            install_rect.h,
+            9.0 * s,
+            col(c.accent, if install_hover { 1.0 } else { 0.88 }),
+        );
+        self.text_aligned(
+            install_rect,
+            msg.shell_install,
+            11.5 * s,
+            accent_fg,
+            FontFamily::Ui,
+            true,
+            Align::Center,
+            None,
+        );
+        self.register(install_rect, HitAction::ShellInstallConfirm, None);
+        let cancel_rect = Rect::new(cancel_x, by, btn_w, btn_h);
+        let cancel_hover = self.hovered(&cancel_rect);
+        self.bordered(
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            9.0 * s,
+            if cancel_hover {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            },
+            1.0 * s,
+            self.colors.control_border,
+        );
+        self.text_aligned(
+            cancel_rect,
+            msg.shell_cancel,
+            11.5 * s,
+            col(c.fg, 0.95),
+            FontFamily::Ui,
+            false,
+            Align::Center,
+            None,
+        );
+        self.register(cancel_rect, HitAction::ShellInstallCancel, None);
     }
 
     fn section_divider(&mut self, y: f32, gap: f32, x: f32, w: f32, s: f32) -> f32 {
@@ -2878,123 +3212,6 @@ impl<'a> FrameBuilder<'a> {
             true,
             Some(clip.tuple()),
         );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_theme_card(
-        &mut self,
-        rect: Rect,
-        id: &str,
-        theme: &ThemeDef,
-        _inner_x: f32,
-        _inner_w: f32,
-        clip: Rect,
-        _lang: Lang,
-        _msg: &crate::i18n::Msg,
-        lang_holder: &[&str; 8],
-    ) {
-        let _ = lang_holder;
-        let s = self.s();
-        let active = self.config.theme == id;
-        let hovered = self.hovered(&rect);
-        let bg = if active {
-            self.colors.accent_bg
-        } else if hovered {
-            self.colors.control_bg_hover
-        } else {
-            self.colors.control_bg
-        };
-        let border = if active {
-            col(self.colors.accent, 0.72)
-        } else {
-            self.colors.control_border
-        };
-        self.bordered(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            10.0 * s,
-            bg,
-            1.0 * s,
-            border,
-        );
-        let rtl = self.layout.rtl;
-        let sw_w = 9.0 * s;
-        let sw_h = 24.0 * s;
-        let sw_total = sw_w * 4.0;
-        let sw_x = if rtl {
-            rect.right() - 9.0 * s - sw_total
-        } else {
-            rect.x + 9.0 * s
-        };
-        let sw_y = rect.y + (rect.h - sw_h) * 0.5;
-        let colors4 = [
-            theme.background.as_str(),
-            theme.accent.as_str(),
-            theme
-                .palette
-                .get(2)
-                .map(String::as_str)
-                .unwrap_or("#000000"),
-            theme.foreground.as_str(),
-        ];
-        for (i, color) in colors4.iter().enumerate() {
-            let x = sw_x + i as f32 * sw_w;
-            self.quad(x, sw_y, sw_w, sw_h, rgba(color, 1.0));
-        }
-        // Border around swatches.
-        self.push_quad(
-            Quad::rect(sw_x, sw_y, sw_total, sw_h, [0.0; 4])
-                .rounded(5.0 * s)
-                .bordered(1.0 * s, self.colors.control_border),
-        );
-        let text_x0 = if rtl {
-            rect.x + 7.0 * s
-        } else {
-            sw_x + sw_total + 8.0 * s
-        };
-        let text_w = if rtl {
-            sw_x - 7.0 * s - text_x0
-        } else {
-            rect.right() - 7.0 * s - text_x0
-        };
-        let raw_label = theme_label(self.lang, id, &theme.name);
-        let label_size = 11.0 * s;
-        let small_size = 9.5 * s;
-        let label = self.elide(&raw_label, FontFamily::Ui, label_size, text_w);
-        let clip_rect = Rect::new(text_x0, rect.y, text_w.max(0.0), rect.h);
-        let align = if rtl { Align::End } else { Align::Start };
-        if let Some(text_clip) = clip_rect.intersect(&clip) {
-            let label_rect = Rect::new(text_x0, rect.y + 5.0 * s, text_w, 15.0 * s);
-            self.text_aligned(
-                label_rect,
-                &label,
-                label_size,
-                col(self.colors.fg, 1.0),
-                FontFamily::Ui,
-                active,
-                align,
-                Some(text_clip.tuple()),
-            );
-            let kind = if theme.light {
-                self.msg().theme_light
-            } else {
-                self.msg().theme_dark
-            };
-            let small_rect = Rect::new(text_x0, rect.y + 21.0 * s, text_w, 13.0 * s);
-            self.text_aligned(
-                small_rect,
-                kind,
-                small_size,
-                self.colors.muted,
-                FontFamily::Ui,
-                false,
-                align,
-                Some(text_clip.tuple()),
-            );
-        }
-        self.register(rect, HitAction::Theme(id.to_string()), Some(clip));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3233,5 +3450,42 @@ mod tests {
         assert_eq!(panel.expect("panel").x, 0.0);
         assert_eq!(term.x, 0.0);
         assert_eq!(term.w, 640.0);
+    }
+
+    #[test]
+    fn topbar_splits_into_titlebar_and_toolbar() {
+        let (title_h, tool_h) = topbar_heights(1.0);
+        assert_eq!((title_h, tool_h), (34.0, 40.0));
+        assert_eq!(title_h + tool_h, 74.0);
+        let (title_h, tool_h) = topbar_heights(1.25);
+        assert_eq!((title_h, tool_h), (42.5, 50.0));
+        // The terminal and settings panel start below both bars.
+        let (_, panel, term) = panel_and_term_rects(980.0, 620.0, 1.0, true, false);
+        assert_eq!(panel.expect("panel").y, 74.0);
+        assert_eq!(term.y, 74.0);
+        assert_eq!(term.h, 620.0 - 74.0);
+    }
+
+    #[test]
+    fn dropdown_menu_fits_inside_body() {
+        use super::dropdown_menu_rect;
+        let body = Rect::new(0.0, 100.0, 340.0, 400.0);
+        let button = Rect::new(20.0, 130.0, 300.0, 34.0);
+        let menu = dropdown_menu_rect(button, 8, body, 1.0);
+        assert_eq!(menu.x, button.x);
+        assert_eq!(menu.w, button.w);
+        assert_eq!(menu.h, 8.0 * 30.0 + 8.0);
+        assert!(menu.y >= body.y && menu.bottom() <= body.bottom());
+        assert!(menu.y >= button.bottom());
+        // Near the bottom edge the menu flips above the button.
+        let low_button = Rect::new(20.0, 420.0, 300.0, 34.0);
+        let flipped = dropdown_menu_rect(low_button, 4, body, 1.0);
+        assert!(flipped.bottom() <= low_button.y);
+        assert!(flipped.y >= body.y);
+        // A tiny body still keeps the menu inside its clipped bounds.
+        let tiny = Rect::new(0.0, 100.0, 340.0, 120.0);
+        let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
+        assert_eq!(clamped.y, tiny.y + 4.0);
+        assert_eq!(clamped.x, button.x);
     }
 }

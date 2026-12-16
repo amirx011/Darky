@@ -90,15 +90,18 @@ Darky 0.2 is a packaged native Linux app:
 
 ### App interface
 
-- Window opens at 980×620, minimum 640×400, frameless custom top bar
+- Window opens at 980×620, minimum 640×400, frameless two-row top bar: a
+  page-coloured title bar for the brand, drag and window controls, and a
+  slightly lighter toolbar for tabs, new-tab and settings
 - Tabs show the current directory basename; hovering shows the full path;
   middle-click closes a tab
 - Windows-style controls (minimize, maximize/restore, close) with drag to move
   and double-click title bar to maximize
 - First-run splash with the origami bat mark, auto-dismiss or any key/click
-- Settings panel (`Ctrl+,`) with color themes, surface presets, opacity,
-  typography, cursor and shell override; native sliders, elided labels and
-  wheel scrolling
+- Settings panel (`Ctrl+,`) with a colour-theme dropdown, surface presets,
+  opacity, typography, a shell selector (with a permission prompt and
+  package-manager install for missing bash/zsh/fish) and a Starship theme
+  dropdown; native sliders, elided labels and fast wheel scrolling
 - Selection anchored to absolute lines (survives scrolling and new output),
   double-click word and triple-click line selection, shift-click extend,
   copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
@@ -290,21 +293,28 @@ first-run splash right away.
 
 ![Settings panel](docs/screenshots/settings.png)
 
-- **Color theme** — 8 themes: Blue, Orange, Purple, Green and their light
-  variants. Each card previews background, accent, secondary and foreground
-  swatches.
+- **Color theme** — a dropdown of 8 themes (Blue, Orange, Purple, Green and
+  their light variants), each row previewing background, accent, secondary
+  and foreground swatches. Darker legacy-inspired backgrounds are the default.
 - **Surface** — Glass (80% opaque), Matte glass (88%, default), Solid (100%);
   the opacity slider creates a custom look between presets.
 - **Typography** — JetBrainsMono Nerd Font (default), JetBrains Mono or system
   monospace; size 10–22 px; line height 1.00–1.60; padding 0–28 px.
-- **Terminal** — cursor block/bar/underline, blinking cursor toggle and a
-  shell override (blank uses `$SHELL`).
-- **Reset to defaults** — restores the defaults above while keeping the
-  first-run splash suppressed.
+- **Shell** — System (`$SHELL`), Bash, Zsh or Fish buttons. Choosing a shell
+  that is not installed shows a prompt explaining that it is missing and asks
+  permission before installing it through the system package manager
+  (`pkexec`/`sudo`); new tabs open with the chosen shell.
+- **Starship theme** — a dropdown of the 8 `darky-*` prompt palettes
+  (`darky-blue` is the default). Selecting one atomically rewrites the
+  top-level `palette` line in `~/.config/starship.toml`, keeping personal
+  prompt customisations and creating a one-time backup.
+- **Reset to defaults** — restores the defaults above (including the default
+  Starship palette) while keeping the first-run splash suppressed.
 
 Settings changes are applied live and saved automatically. The panel body
-scrolls with the mouse wheel or trackpad; the header with the close button
-stays fixed.
+scrolls quickly (96 px per wheel notch, scaled by DPI) with the mouse wheel or
+trackpad; the header with the close button stays fixed. Cursor shape, blinking
+and close-on-exit remain available as config-file keys.
 
 ### Language and direction
 
@@ -325,10 +335,10 @@ reordered.
 
 | ID | Name | Mode | Background | Accent |
 | --- | --- | --- | --- | --- |
-| `blue` | Darky Blue | Dark | `#151C24` | `#94B9F8` |
-| `orange` | Darky Orange | Dark | `#1C1511` | `#E95420` |
-| `purple` | Darky Purple | Dark | `#282A36` | `#BD93F9` |
-| `green` | Darky Green | Dark | `#151C24` | `#9DD6A4` |
+| `blue` | Darky Blue | Dark | `#10161D` | `#94B9F8` |
+| `orange` | Darky Orange | Dark | `#15100D` | `#E95420` |
+| `purple` | Darky Purple | Dark | `#1F212C` | `#BD93F9` |
+| `green` | Darky Green | Dark | `#10161D` | `#9DD6A4` |
 | `blue-light` | Darky Blue Light | Light | `#F4F7FC` | `#2E6BD6` |
 | `orange-light` | Darky Orange Light | Light | `#FDF6F0` | `#C2410C` |
 | `purple-light` | Darky Purple Light | Light | `#F8F7FC` | `#6D4AC7` |
@@ -367,6 +377,7 @@ Default configuration:
   "cursorStyle": "block",
   "cursorBlink": true,
   "shell": "",
+  "starshipTheme": "darky-blue",
   "splashSeen": false,
   "closeOnExit": false,
   "restoreSession": true,
@@ -397,9 +408,13 @@ Default configuration:
 ```
 
 `assets/presets.json` is embedded into the renderer at compile time as the
-source of defaults and theme palettes. Every key is optional: `closeOnExit`
-selects whether a tab closes when its shell exits (and the app quits with the
-last tab), `cursorStyle` accepts `block`, `bar`/`beam` and `underline`.
+source of defaults and theme palettes (including the legacy Darky defaults:
+Blue theme, Matte surface at 88% opacity, `darky-blue` Starship palette).
+Every key is optional: `closeOnExit` selects whether a tab closes when its
+shell exits (and the app quits with the last tab), `cursorStyle` accepts
+`block`, `bar`/`beam` and `underline`, `shell` is the shell path for new tabs
+(empty means `$SHELL`), and `starshipTheme` is one of the `darky-*` palettes
+written to `~/.config/starship.toml` when changed in settings.
 `restoreSession` toggles restoring the previous tab/pane layout from
 `~/.config/darky/session.json`, `confirmPaste` toggles the unsafe-paste
 confirmation dialog, and `allowOsc52` (default `false`) opts into applications

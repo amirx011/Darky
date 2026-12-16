@@ -11,38 +11,39 @@
     "cursorStyle": "block",
     "cursorBlink": true,
     "shell": "",
-    "splashSeen": false
+    "splashSeen": false,
+    "starshipTheme": "darky-blue"
   },
   "looks": {
     "glass": {
       "name": "Glass",
       "opacity": 0.8,
-      "description": "80% opaque \u2014 more see-through"
+      "description": "80% opaque — more see-through"
     },
     "matte": {
       "name": "Matte glass",
       "opacity": 0.88,
-      "description": "88% opaque \u2014 subtle transparency"
+      "description": "88% opaque — subtle transparency"
     },
     "solid": {
       "name": "Solid",
       "opacity": 1.0,
-      "description": "100% opaque \u2014 no transparency"
+      "description": "100% opaque — no transparency"
     }
   },
   "themes": {
     "blue": {
       "name": "Darky Blue",
       "light": false,
-      "background": "#151C24",
+      "background": "#10161D",
       "foreground": "#F3F7FD",
       "cursor": "#94B9F8",
-      "selectionBackground": "#263241",
+      "selectionBackground": "#1E2833",
       "selectionForeground": "#F3F7FD",
       "accent": "#94B9F8",
       "secondary": "#C5DAFF",
       "palette": [
-        "#151C24",
+        "#10161D",
         "#F08282",
         "#8CD2A0",
         "#E6C88C",
@@ -63,15 +64,15 @@
     "orange": {
       "name": "Darky Orange",
       "light": false,
-      "background": "#1C1511",
+      "background": "#15100D",
       "foreground": "#F0E8DE",
       "cursor": "#F08C5F",
-      "selectionBackground": "#30261E",
+      "selectionBackground": "#261D17",
       "selectionForeground": "#F6F0E8",
       "accent": "#E95420",
       "secondary": "#FFB489",
       "palette": [
-        "#1E1713",
+        "#15100D",
         "#F08282",
         "#8CD2A0",
         "#E6C88C",
@@ -92,15 +93,15 @@
     "purple": {
       "name": "Darky Purple",
       "light": false,
-      "background": "#282A36",
+      "background": "#1F212C",
       "foreground": "#F8F8F2",
       "cursor": "#BD93F9",
-      "selectionBackground": "#44475A",
+      "selectionBackground": "#33364A",
       "selectionForeground": "#F8F8F2",
       "accent": "#BD93F9",
       "secondary": "#D6ACFF",
       "palette": [
-        "#21222C",
+        "#191A23",
         "#FF5555",
         "#50FA7B",
         "#F1FA8C",
@@ -121,15 +122,15 @@
     "green": {
       "name": "Darky Green",
       "light": false,
-      "background": "#151C24",
+      "background": "#10161D",
       "foreground": "#F3F7FD",
       "cursor": "#9DD6A4",
-      "selectionBackground": "#263241",
+      "selectionBackground": "#1E2833",
       "selectionForeground": "#F3F7FD",
       "accent": "#9DD6A4",
       "secondary": "#C5F0C8",
       "palette": [
-        "#151C24",
+        "#10161D",
         "#F08282",
         "#8CD2A0",
         "#E6C88C",

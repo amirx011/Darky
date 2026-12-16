@@ -26,14 +26,19 @@ terminal text without a second surface:
    search highlights), below-text images (negative-z Kitty placements),
    terminal text (`text_renderer`), then regular images (Kitty placements,
    logos; each instance carries its own clip rect)
-2. `Load` pass — UI quads (`ui_quads`: top bar, split handles, settings
-   background, search bar, palette, paste dialog, tooltips), UI text
-   (`ui_text_renderer`), then the rounded window outline (`overlays`)
+2. `Load` pass — UI quads (`ui_quads`: two-row top bar, split handles,
+   settings background, search bar, palette, paste dialog, tooltips), UI text
+   (`ui_text_renderer`), overlay quads (`overlays`: dropdown menus, shell
+   install modal backdrop/card, rounded window outline), then overlay text
+   (`overlay_text_renderer`)
 3. composite pass — draws the offscreen texture onto the swapchain with
    opacity and rounded corners
 
-Terminal text and UI text use two `glyphon` renderers sharing font state, so
-one layer's vertex buffer never overwrites the other. Vertex and glyph data are
+Terminal, UI and overlay text use three `glyphon` renderers sharing font and
+atlas state, so one layer's vertex buffer never overwrites another. Because
+all quads in a pass are issued before all text, dropdown menus and modals
+must go through the overlay layer: an opaque UI quad cannot hide UI text that
+was already queued underneath it. Vertex and glyph data are
 uploaded into persistent growable GPU buffers with `queue.write_buffer`
 instead of allocating per frame; the layout keeps a length so empty slices are
 never submitted. Shaped terminal lines are cached by content key (run text,
@@ -93,6 +98,20 @@ resulting change is persisted with the debounced config writer.
 
 ## Panes, overlays and state
 
+- **Two-row top bar.** The title bar (`titlebar_h`, page colour) carries the
+  brand, drag region, double-click maximize and window controls. The toolbar
+  (`toolbar_h`, slightly lighter) carries the tab strip, new-tab button and
+  settings toggle. `Layout::topbar_h` is their sum and both the terminal and
+  the settings panel start below it.
+- **Settings overlays.** The panel scrolls its body at 96 px per wheel notch
+  (scaled by DPI) under a fixed header. Theme and Starship selectors are
+  dropdowns whose menus are hit-tested above the body (reverse registration
+  order, with a no-op hit box over the menu background); the shell selector
+  checks for an executable bash/zsh/fish and either applies it, or opens a
+  permission modal that runs the package manager in a background thread
+  (`ShellInstallSlot` + `proxy_wake_up`) only after the user confirms.
+  Starship palette changes rewrite only the top-level `palette` line of
+  `~/.config/starship.toml` atomically, keeping unknown tables and a backup.
 - **Tabs are pane groups.** The top bar shows one entry per group; a group's
   tree of `SplitNode`s (Leaf or Split{axis, ratio}) tiles the terminal area and
   is laid out recursively. Each pane owns an independent `Terminal` and PTY.
@@ -115,12 +134,13 @@ resulting change is persisted with the debounced config writer.
 - **Command palette** is a filtered, localized list of 22 actions sharing the
   same input routing as keybindings; unknown shortcut actions in config are
   ignored.
-- **Input routing** is modal: splash → paste confirmation → palette → search →
-  settings shell field → configured shortcuts → terminal key encoding. IME
-  commits follow the same overlay order. Mouse input checks overlay hits
-  (topmost first, reverse registration order), then split handles, pane focus,
-  link clicks (Ctrl+click on detected URLs / OSC 8), and selection/mouse
-  reporting.
+- **Input routing** is modal: splash → shell install prompt → open dropdown
+  menus → paste confirmation → palette → search → configured shortcuts →
+  terminal key encoding. IME commits follow the same overlay order. Mouse
+  input checks overlay hits (topmost first, reverse registration order; the
+  shell modal backdrop cancels on outside clicks), then split handles, pane
+  focus, link clicks (Ctrl+click on detected URLs / OSC 8), and
+  selection/mouse reporting.
 - **Keybindings** map action ids to normalized shortcuts (`"Ctrl+Shift+C"`,
   `"Ctrl+Alt+Left"`, `"Ctrl++"` → `ctrl+=`); matching normalizes modifier
   order, aliases and the `Ctrl+Shift+=` form of zoom-in.

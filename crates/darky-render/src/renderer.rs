@@ -47,6 +47,7 @@ pub struct Renderer {
     atlas: TextAtlas,
     text_renderer: TextRenderer,
     ui_text_renderer: TextRenderer,
+    overlay_text_renderer: TextRenderer,
 
     offscreen: Option<Offscreen>,
     images: HashMap<u64, GpuImage>,
@@ -652,6 +653,8 @@ impl Renderer {
             TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
         let ui_text_renderer =
             TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
+        let overlay_text_renderer =
+            TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
 
         Self {
             globals_buffer,
@@ -670,6 +673,7 @@ impl Renderer {
             atlas,
             text_renderer,
             ui_text_renderer,
+            overlay_text_renderer,
             offscreen: None,
             images: HashMap::new(),
             mono_family: "JetBrains Mono".to_string(),
@@ -951,6 +955,16 @@ impl Renderer {
             mono_installed,
             ui_installed,
         );
+        let overlay_keys = shape_items(
+            &mut self.font_system,
+            &mut self.shaped,
+            frame,
+            &scene.overlay_texts,
+            &mono_name,
+            &ui_name,
+            mono_installed,
+            ui_installed,
+        );
         // Bound the shaping cache immediately during fast bursts of output.
         while self.shaped.len() > 2048 {
             let Some(oldest) = self
@@ -997,6 +1011,28 @@ impl Renderer {
                 &mut self.swash_cache,
             ) {
                 eprintln!("darky: ui text prepare failed: {err:?}");
+            }
+        }
+
+        let has_overlay_text = !scene.overlay_texts.is_empty();
+        if has_overlay_text {
+            let areas = build_text_areas(
+                &scene.overlay_texts,
+                &overlay_keys,
+                &self.shaped,
+                width,
+                height,
+            );
+            if let Err(err) = self.overlay_text_renderer.prepare(
+                device,
+                queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                areas,
+                &mut self.swash_cache,
+            ) {
+                eprintln!("darky: overlay text prepare failed: {err:?}");
             }
         }
 
@@ -1176,6 +1212,15 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.overlay_buffer.slice());
                 pass.draw(0..6, 0..overlay_count);
+            }
+
+            if has_overlay_text {
+                if let Err(err) =
+                    self.overlay_text_renderer
+                        .render(&self.atlas, &self.viewport, &mut pass)
+                {
+                    eprintln!("darky: overlay text render failed: {err:?}");
+                }
             }
         }
 
