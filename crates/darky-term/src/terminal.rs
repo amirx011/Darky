@@ -337,15 +337,46 @@ impl Terminal {
     }
 
     /// Convert a viewport row (0 = top of the visible area) to an absolute
-    /// scrollback+screen row that survives scrolling and new output.
+    /// history row based on `scrolled_lines` that survives scrollback trimming
+    /// and new output.
     pub fn absolute_row(&self, view_row: usize) -> usize {
-        self.scrollback.len().saturating_sub(self.scroll_offset) + view_row
+        let top = self
+            .scrolled_lines
+            .saturating_sub(self.scroll_offset as u64)
+            .min(usize::MAX as u64) as usize;
+        top.saturating_add(view_row)
     }
 
     /// Convert an absolute row back to a viewport row, if it is visible.
     pub fn viewport_row(&self, absolute: usize) -> Option<usize> {
-        let start = self.scrollback.len().saturating_sub(self.scroll_offset);
-        absolute.checked_sub(start).filter(|row| *row < self.rows)
+        let top = self.scrolled_lines.saturating_sub(self.scroll_offset as u64);
+        let absolute = absolute as u64;
+        absolute
+            .checked_sub(top)
+            .filter(|row| *row < self.rows as u64)
+            .map(|row| row as usize)
+    }
+
+    /// Look up a line directly by its absolute history row (scrollback +
+    /// active screen), independent of the current scroll offset.
+    pub fn absolute_line(&self, absolute: usize) -> Option<&Line> {
+        let absolute = absolute as u64;
+        if self.alt_active {
+            let index = absolute.checked_sub(self.scrolled_lines)?;
+            return self.alt.lines.get(index as usize);
+        }
+        let oldest = self
+            .scrolled_lines
+            .saturating_sub(self.scrollback.len() as u64);
+        if absolute < oldest {
+            return None;
+        }
+        if absolute < self.scrolled_lines {
+            let index = absolute.checked_sub(oldest)? as usize;
+            return self.scrollback.lines.get(index);
+        }
+        let index = absolute.checked_sub(self.scrolled_lines)? as usize;
+        self.primary.lines.get(index)
     }
 
     /// Return a line from the combined scrollback + active screen. `row` is
@@ -752,24 +783,39 @@ impl Terminal {
 
     fn scroll_up(&mut self, count: usize) {
         let rows = self.rows;
+        let cols = self.cols;
         let alt = self.alt_active;
         let top = self.active_screen().scroll_top.min(rows - 1);
         let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let (left, right) = self.horizontal_margins();
         let pen = self.erase_pen();
         if alt {
-            scroll_region_up(&mut self.alt.lines, top, bottom, count, &pen);
+            scroll_region_up(&mut self.alt.lines, top, bottom, count, &pen, left, right);
         } else {
             for _ in 0..count {
-                if top == 0 && !self.primary.lines.is_empty() {
-                    // Removing the top row already shifts the rest up; only a
-                    // fresh blank row is needed at the bottom (no clone).
+                if top == 0
+                    && bottom + 1 == rows
+                    && left == 0
+                    && right == cols
+                    && !self.primary.lines.is_empty()
+                {
+                    // Full-width scroll at the top: move the line into history
+                    // and append a blank row at the bottom.
                     let line = self.primary.lines.remove(0);
                     self.scrollback.push(line);
                     self.scrolled_lines += 1;
                     let cols = self.cols;
                     self.primary.lines.insert(bottom, Line::new(cols, &pen));
                 } else {
-                    scroll_region_up(&mut self.primary.lines, top, bottom, 1, &pen);
+                    scroll_region_up(
+                        &mut self.primary.lines,
+                        top,
+                        bottom,
+                        1,
+                        &pen,
+                        left,
+                        right,
+                    );
                 }
             }
         }
@@ -783,12 +829,21 @@ impl Terminal {
         let alt = self.alt_active;
         let top = self.active_screen().scroll_top.min(rows - 1);
         let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let (left, right) = self.horizontal_margins();
         let pen = self.erase_pen();
         if alt {
-            scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen);
+            scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen, left, right);
         } else {
             for _ in 0..count {
-                scroll_region_down(&mut self.primary.lines, top, bottom, 1, &pen);
+                scroll_region_down(
+                    &mut self.primary.lines,
+                    top,
+                    bottom,
+                    1,
+                    &pen,
+                    left,
+                    right,
+                );
             }
         }
         self.dirty = true;
@@ -799,9 +854,10 @@ impl Terminal {
         match byte {
             0x07 => self.bell_pending = true,
             0x08 => {
+                let left = self.horizontal_margins().0;
                 let s = self.active_screen_mut();
                 s.wrap_next = false;
-                if s.cursor_x > 0 {
+                if s.cursor_x > left {
                     s.cursor_x -= 1;
                 }
             }
@@ -882,7 +938,11 @@ impl Terminal {
         let (mut x, mut y) = (x.min(cols - 1), y.min(rows - 1));
         let (left_m, right_m) = self.horizontal_margins();
         if self.slrm_enabled {
-            x = x.clamp(left_m, right_m.saturating_sub(1));
+            if origin {
+                x = x.saturating_add(left_m).min(right_m.saturating_sub(1));
+            } else {
+                x = x.clamp(left_m, right_m.saturating_sub(1));
+            }
         }
         if origin {
             y = (y + top).min(bottom);
@@ -1344,12 +1404,21 @@ impl Terminal {
                 let y = self.active_screen().cursor_y;
                 let top = self.active_screen().scroll_top;
                 let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
+                let (left, right) = self.horizontal_margins();
                 let pen = self.erase_pen();
                 let screen = self.active_screen_mut();
                 if y >= top && y <= bottom {
-                    scroll_region_down(&mut screen.lines, y, bottom, count, &pen);
+                    scroll_region_down(
+                        &mut screen.lines,
+                        y,
+                        bottom,
+                        count,
+                        &pen,
+                        left,
+                        right,
+                    );
                 }
-                self.active_screen_mut().cursor_x = 0;
+                self.active_screen_mut().cursor_x = left;
                 self.active_screen_mut().wrap_next = false;
                 let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
                 if y <= end {
@@ -1363,12 +1432,13 @@ impl Terminal {
                 let y = self.active_screen().cursor_y;
                 let top = self.active_screen().scroll_top;
                 let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
+                let (left, right) = self.horizontal_margins();
                 let pen = self.erase_pen();
                 let screen = self.active_screen_mut();
                 if y >= top && y <= bottom {
-                    scroll_region_up(&mut screen.lines, y, bottom, count, &pen);
+                    scroll_region_up(&mut screen.lines, y, bottom, count, &pen, left, right);
                 }
-                self.active_screen_mut().cursor_x = 0;
+                self.active_screen_mut().cursor_x = left;
                 self.active_screen_mut().wrap_next = false;
                 let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
                 if y <= end {
@@ -2061,7 +2131,7 @@ impl Terminal {
                     let oldest = self
                         .scrolled_lines
                         .saturating_sub(self.scrollback.len() as u64);
-                    if marker == 'A' || marker == 'D' {
+                    if marker == 'A' {
                         self.prompt_markers.push(absolute);
                         self.prompt_markers.retain(|&m| m >= oldest);
                         while self.prompt_markers.len() > 64 {
@@ -2324,29 +2394,98 @@ fn normalize_wide(line: &mut Line, pen: &Pen) {
     }
 }
 
-fn scroll_region_up(lines: &mut Vec<Line>, top: usize, bottom: usize, count: usize, pen: &Pen) {
+fn scroll_region_up(
+    lines: &mut Vec<Line>,
+    top: usize,
+    bottom: usize,
+    count: usize,
+    pen: &Pen,
+    left: usize,
+    right: usize,
+) {
     let rows = lines.len();
-    if rows == 0 || top >= rows || bottom >= rows || top > bottom {
+    if rows == 0 || top >= rows || bottom >= rows || top > bottom || left >= right {
         return;
     }
     let count = count.min(bottom - top + 1);
-    let cols = lines[top].cells.len();
-    let at = bottom + 1 - count;
-    lines.drain(top..top + count);
-    let blanks: Vec<Line> = (0..count).map(|_| Line::new(cols, pen)).collect();
-    lines.splice(at..at, blanks);
+    if count == 0 {
+        return;
+    }
+    for y in top..=bottom.saturating_sub(count) {
+        let src = y + count;
+        if src >= rows {
+            continue;
+        }
+        let width = lines[y].cells.len().min(lines[src].cells.len());
+        let full_width = left == 0 && right >= width;
+        let left = left.min(width);
+        let right = right.min(width);
+        let slice: Vec<Cell> = lines[src].cells[left..right].to_vec();
+        lines[y].cells[left..right].clone_from_slice(&slice);
+        if full_width {
+            lines[y].wrapped = lines[src].wrapped;
+        }
+        normalize_wide(&mut lines[y], pen);
+    }
+    let start_blank = bottom + 1 - count;
+    for y in start_blank..=bottom {
+        let width = lines[y].cells.len();
+        let full_width = left == 0 && right >= width;
+        let left = left.min(width);
+        let right = right.min(width);
+        for cell in &mut lines[y].cells[left..right] {
+            *cell = Cell::blank(pen);
+        }
+        if full_width {
+            lines[y].wrapped = false;
+        }
+        normalize_wide(&mut lines[y], pen);
+    }
 }
 
-fn scroll_region_down(lines: &mut Vec<Line>, top: usize, bottom: usize, count: usize, pen: &Pen) {
+fn scroll_region_down(
+    lines: &mut Vec<Line>,
+    top: usize,
+    bottom: usize,
+    count: usize,
+    pen: &Pen,
+    left: usize,
+    right: usize,
+) {
     let rows = lines.len();
-    if rows == 0 || top >= rows || bottom >= rows || top > bottom {
+    if rows == 0 || top >= rows || bottom >= rows || top > bottom || left >= right {
         return;
     }
     let count = count.min(bottom - top + 1);
-    let cols = lines[top].cells.len();
-    lines.drain(bottom + 1 - count..=bottom);
-    let blanks: Vec<Line> = (0..count).map(|_| Line::new(cols, pen)).collect();
-    lines.splice(top..top, blanks);
+    if count == 0 {
+        return;
+    }
+    for y in (top + count..=bottom).rev() {
+        let src = y - count;
+        let width = lines[y].cells.len().min(lines[src].cells.len());
+        let full_width = left == 0 && right >= width;
+        let left = left.min(width);
+        let right = right.min(width);
+        let slice: Vec<Cell> = lines[src].cells[left..right].to_vec();
+        lines[y].cells[left..right].clone_from_slice(&slice);
+        if full_width {
+            lines[y].wrapped = lines[src].wrapped;
+        }
+        normalize_wide(&mut lines[y], pen);
+    }
+    for y in top..top + count {
+        let width = lines[y].cells.len();
+        let full_width = left == 0 && right >= width;
+        let left = left.min(width);
+        let right = right.min(width);
+        for cell in &mut lines[y].cells[left..right] {
+            *cell = Cell::blank(pen);
+        }
+        if full_width {
+            lines[y].wrapped = false;
+        }
+        normalize_wide(&mut lines[y], pen);
+    }
 }
 
 fn parse_params(raw: &[u8]) -> Vec<Vec<u16>> {

@@ -284,11 +284,17 @@ impl PtyManager {
 /// Ask the child's process group to hang up, wait briefly for a clean exit,
 /// then kill it. Runs on a background thread only.
 fn reap_session(mut session: PtySession) {
+    // Close our ends first so the child sees EOF/HUP immediately instead of
+    // staying blocked for the full grace period.
+    drop(session.writer);
+    drop(session.master);
     #[cfg(unix)]
     if let Some(pid) = session.pid {
-        // The shell is a session leader, so its pid is its process group id.
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGHUP);
+        if pid > 1 && pid <= i32::MAX as u32 {
+            // The shell is a session leader, so its pid is its process group id.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGHUP);
+            }
         }
     }
     let deadline = Instant::now() + Duration::from_millis(1500);

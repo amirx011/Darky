@@ -139,7 +139,7 @@ impl TextItem {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ImageDraw {
-    pub image_id: u32,
+    pub image_id: u64,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -147,6 +147,8 @@ pub struct ImageDraw {
     /// Normalised source rectangle `(u0, v0, u1, v1)`.
     pub uv: [f32; 4],
     pub alpha: f32,
+    /// Screen-space clip rectangle `(x0, y0, x1, y1)`.
+    pub clip: [f32; 4],
 }
 
 #[derive(Default)]

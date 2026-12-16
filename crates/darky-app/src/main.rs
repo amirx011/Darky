@@ -42,6 +42,9 @@ use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
 
 const SCROLLBACK_LINES: usize = 10_000;
 
+/// Text selection. `anchor`/`head` are `(row, col)` with rows in absolute
+/// `Terminal::scrolled_lines` coordinates, so they survive scrolling and
+/// scrollback trimming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: (usize, usize),
@@ -394,6 +397,26 @@ struct App {
     palette_filtered: Vec<PaletteCmd>,
     pending_paste: Option<String>,
     dnd_fetch: Option<AsyncRequestSerial>,
+    pending_drop: Option<Vec<String>>,
+    dnd_dropped: bool,
+}
+
+fn new_tab_size(
+    active: Option<(usize, usize)>,
+    last_cols: usize,
+    last_rows: usize,
+) -> (usize, usize) {
+    let (cols, rows) = active.unwrap_or((last_cols, last_rows));
+    (cols.max(2), rows.max(2))
+}
+
+fn split_pane_size(cols: usize, rows: usize, axis: SplitAxis) -> (usize, usize) {
+    let cols = cols.max(4);
+    let rows = rows.max(4);
+    match axis {
+        SplitAxis::Columns => ((cols / 2).max(2), rows),
+        SplitAxis::Rows => (cols, (rows / 2).max(2)),
+    }
 }
 
 fn config_stamp() -> Option<(SystemTime, u64)> {
@@ -577,6 +600,8 @@ impl App {
             palette_filtered: Vec::new(),
             pending_paste: None,
             dnd_fetch: None,
+            pending_drop: None,
+            dnd_dropped: false,
         }
     }
 
@@ -685,8 +710,13 @@ impl App {
     }
 
     fn add_tab(&mut self) {
-        let cols = self.last_cols.max(2);
-        let rows = self.last_rows.max(2);
+        let (cols, rows) = new_tab_size(
+            self.tabs
+                .get(self.active)
+                .map(|tab| (tab.terminal.cols, tab.terminal.rows)),
+            self.last_cols,
+            self.last_rows,
+        );
         let group = self.next_group_id;
         self.next_group_id += 1;
         if self.add_tab_at(None, cols, rows, group, true).is_some() {
@@ -961,10 +991,8 @@ impl App {
                 tab.title = directory_title(&tab.cwd);
             }
         }
-        for data in clipboard_requests {
-            if let Ok(text) = String::from_utf8(data) {
-                self.clipboard_store(text);
-            }
+        for text in osc52_texts(clipboard_requests, self.config.allow_osc52) {
+            self.clipboard_store(text);
         }
     }
 
@@ -987,10 +1015,7 @@ impl App {
                     let term = &mut self.tabs[index].terminal;
                     let (offset_before, pushed_before) = (term.scroll_offset, term.scrolled_lines);
                     term.feed(&data);
-                    if offset_before > 0 {
-                        let pushed = (term.scrolled_lines - pushed_before) as usize;
-                        term.scroll_offset = (offset_before + pushed).min(term.max_scroll_offset());
-                    }
+                    restore_scroll_after_feed(term, offset_before, pushed_before);
                     self.process_tab_effects(index);
                 }
                 PtyEvent::Exit { code } => {
@@ -1152,42 +1177,7 @@ impl App {
     }
 
     fn selection_text(&self, tab: &Tab) -> Option<String> {
-        let selection = tab.selection?.normalized();
-        let ((r0, c0), (r1, c1)) = selection;
-        let start = tab
-            .terminal
-            .scrollback_len()
-            .saturating_sub(tab.terminal.scroll_offset);
-        let mut out = String::new();
-        for abs_row in r0..=r1 {
-            let row = abs_row.checked_sub(start)?;
-            let line = tab.terminal.view_line(row, tab.terminal.scroll_offset)?;
-            let start_col = if abs_row == r0 { c0 } else { 0 };
-            let end = if abs_row == r1 {
-                c1.min(line.cells.len().saturating_sub(1))
-            } else {
-                line.cells.len().saturating_sub(1)
-            };
-            let mut row_text = String::new();
-            for col in start_col..=end {
-                if let Some(cell) = line.cells.get(col) {
-                    if cell.is_spacer() {
-                        continue;
-                    }
-                    row_text.push_str(&cell.text());
-                }
-            }
-            let trimmed = row_text.trim_end_matches(' ');
-            out.push_str(trimmed);
-            if abs_row < r1 && !line.wrapped {
-                out.push('\n');
-            }
-        }
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        selection_text_for(&tab.terminal, tab.selection)
     }
 
     fn copy_selection(&mut self) {
@@ -1406,6 +1396,17 @@ impl App {
             self.open_palette();
             return;
         }
+        if mods.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.search_query.push_str(&filtered);
+                    self.recompute_search();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.toggle_search();
@@ -1594,6 +1595,18 @@ impl App {
             self.toggle_search();
             return;
         }
+        if self.modifiers.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.palette_query.push_str(&filtered);
+                    self.palette_selected = 0;
+                    self.refresh_palette();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.close_palette();
@@ -1730,8 +1743,7 @@ impl App {
         let active_id = active_tab.id;
         let group = active_tab.group;
         let cwd = active_tab.cwd.clone();
-        let cols = self.last_cols.max(4) / 2;
-        let rows = self.last_rows.max(4) / 2;
+        let (cols, rows) = split_pane_size(active_tab.terminal.cols, active_tab.terminal.rows, axis);
         let cwd_opt = if std::path::Path::new(&cwd).is_dir() {
             Some(cwd)
         } else {
@@ -1836,21 +1848,14 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return false;
         };
-        let abs_sel = tab.terminal.absolute_row(view_row) as i64;
-        // Convert selection coordinates (scrollback based) to the
-        // scrolled_lines coordinates used by OSC 133 marks.
-        let delta = tab.terminal.scrolled_lines as i64 - tab.terminal.scrollback_len() as i64;
-        let clicked = abs_sel + delta;
+        let clicked = tab.terminal.absolute_row(view_row) as i64;
         let Some((start, end)) = command_output_range(tab.terminal.shell_marks(), clicked) else {
             return false;
         };
-        let to_sel = |line: u64| -> usize { (line as i64 - delta).max(0) as usize };
-        let r0 = to_sel(start);
-        let r1 = to_sel(end.saturating_sub(1));
         let max_col = tab.terminal.cols.saturating_sub(1);
         tab.selection = Some(Selection {
-            anchor: (r0, 0),
-            head: (r1, max_col),
+            anchor: (start as usize, 0),
+            head: (end.saturating_sub(1) as usize, max_col),
         });
         let _ = col;
         self.request_redraw();
@@ -2089,6 +2094,16 @@ impl App {
             HitAction::PasteConfirm => self.confirm_paste(),
             HitAction::PasteCancel => self.cancel_paste(),
             HitAction::SearchBar => {}
+            HitAction::SearchCase => {
+                self.search_case = !self.search_case;
+                self.recompute_search();
+                self.request_redraw();
+            }
+            HitAction::SearchRegex => {
+                self.search_regex = !self.search_regex;
+                self.recompute_search();
+                self.request_redraw();
+            }
             HitAction::NewTab => {
                 self.add_tab();
                 self.request_redraw();
@@ -3240,6 +3255,7 @@ impl App {
                 let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
                 let tab = &self.tabs[index];
                 Some(PaneView {
+                    tab_id,
                     term: &tab.terminal,
                     rect,
                     selection: view_selection(&tab.terminal, tab.selection),
@@ -3268,11 +3284,16 @@ impl App {
             builder.build();
         }
 
-        let mut images: Vec<(u32, &Image)> = self.logos.iter().map(|img| (img.id, img)).collect();
+        let mut images: Vec<(u64, &Image)> = self
+            .logos
+            .iter()
+            .map(|img| (img.id as u64, img))
+            .collect();
         for &(tab_id, _) in &self.last_panes {
             if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
                 for (id, img) in &tab.terminal.graphics.images {
-                    images.push((*id, img));
+                    let key = ((tab_id as u64) << 32) | (*id as u64);
+                    images.push((key, img));
                 }
             }
         }
@@ -3524,6 +3545,8 @@ impl ApplicationHandler for App {
                 self.handle_wheel(delta, x, y);
             }
             WindowEvent::DragEntered { id, .. } => {
+                self.pending_drop = None;
+                self.dnd_dropped = false;
                 let Ok(transfer) = event_loop.data_transfer(id) else {
                     return;
                 };
@@ -3539,10 +3562,19 @@ impl ApplicationHandler for App {
                     self.dnd_fetch = event_loop.fetch_data_transfer(id, &type_).ok();
                 } else {
                     let _ = event_loop.set_valid_dnd_actions(id, &[]);
+                    self.dnd_fetch = None;
+                }
+            }
+            WindowEvent::DragDropped { .. } => {
+                self.dnd_dropped = true;
+                if let Some(paths) = self.pending_drop.take() {
+                    self.drop_paths(paths);
                 }
             }
             WindowEvent::DragLeft { .. } => {
                 self.dnd_fetch = None;
+                self.pending_drop = None;
+                self.dnd_dropped = false;
             }
             WindowEvent::DataTransferReceived { serial, value, .. } => {
                 if self.dnd_fetch != Some(serial) {
@@ -3568,7 +3600,11 @@ impl ApplicationHandler for App {
                     },
                     _ => Vec::new(),
                 };
-                self.drop_paths(paths);
+                if self.dnd_dropped {
+                    self.drop_paths(paths);
+                } else {
+                    self.pending_drop = Some(paths);
+                }
             }
             _ => {}
         }
@@ -4021,19 +4057,87 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     }
 }
 
+fn osc52_texts(requests: Vec<Vec<u8>>, allow: bool) -> Vec<String> {
+    if !allow {
+        return Vec::new();
+    }
+    requests
+        .into_iter()
+        .filter_map(|data| String::from_utf8(data).ok())
+        .collect()
+}
+
+fn selection_text_for(term: &Terminal, selection: Option<Selection>) -> Option<String> {
+    let selection = selection?.normalized();
+    let ((r0, c0), (r1, c1)) = selection;
+    let mut out = String::new();
+    for abs_row in r0..=r1 {
+        let line = term.absolute_line(abs_row)?;
+        let start_col = if abs_row == r0 { c0 } else { 0 };
+        let end = if abs_row == r1 {
+            c1.min(line.cells.len().saturating_sub(1))
+        } else {
+            line.cells.len().saturating_sub(1)
+        };
+        let mut row_text = String::new();
+        for col in start_col..=end {
+            if let Some(cell) = line.cells.get(col) {
+                if cell.is_spacer() {
+                    continue;
+                }
+                row_text.push_str(&cell.text());
+            }
+        }
+        let trimmed = row_text.trim_end_matches(' ');
+        out.push_str(trimmed);
+        if abs_row < r1 && !line.wrapped {
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn restore_scroll_after_feed(term: &mut Terminal, offset_before: usize, pushed_before: u64) {
+    if offset_before == 0 {
+        return;
+    }
+    if term.scrolled_lines < pushed_before || term.scroll_offset == 0 {
+        term.scroll_offset = 0;
+    } else {
+        let pushed = (term.scrolled_lines - pushed_before) as usize;
+        term.scroll_offset = (offset_before + pushed).min(term.max_scroll_offset());
+    }
+}
+
 fn view_selection(term: &Terminal, selection: Option<Selection>) -> Option<Selection> {
     let sel = selection?.normalized();
     let rows = term.rows;
-    let to_view = |abs: usize| -> usize {
-        term.viewport_row(abs)
-            .unwrap_or_else(|| {
-                abs.saturating_sub(term.scrollback_len().saturating_sub(term.scroll_offset))
-            })
-            .min(rows.saturating_sub(1))
+    let top = term
+        .scrolled_lines
+        .saturating_sub(term.scroll_offset as u64);
+    let bottom = top.saturating_add(rows.saturating_sub(1) as u64);
+    let start = sel.0 .0 as u64;
+    let end = sel.1 .0 as u64;
+    if end < top || start > bottom {
+        return None;
+    }
+    let (anchor_row, anchor_col) = if start < top {
+        (0, 0)
+    } else {
+        (term.viewport_row(sel.0 .0)?, sel.0 .1)
+    };
+    let (head_row, head_col) = if end > bottom {
+        (rows.saturating_sub(1), term.cols.saturating_sub(1))
+    } else {
+        (term.viewport_row(sel.1 .0)?, sel.1 .1)
     };
     Some(Selection {
-        anchor: (to_view(sel.0 .0), sel.0 .1),
-        head: (to_view(sel.1 .0), sel.1 .1),
+        anchor: (anchor_row, anchor_col),
+        head: (head_row, head_col),
     })
 }
 
@@ -4048,18 +4152,37 @@ fn canonical_plus(binding: &str) -> String {
 /// Given OSC 133 marks and a clicked absolute line, return the half-open
 /// line range of the output belonging to the command under the cursor.
 fn command_output_range(marks: &[(char, u64)], clicked: i64) -> Option<(u64, u64)> {
-    let mut start: Option<u64> = None;
-    let mut end: Option<u64> = None;
+    let mut blocks: Vec<(u64, u64)> = Vec::new();
+    let mut open: Option<u64> = None;
     for &(kind, line) in marks {
-        if kind == 'C' && line as i64 <= clicked {
-            start = Some(line);
-        }
-        if kind == 'D' && line as i64 > clicked && end.is_none() {
-            end = Some(line);
+        if kind == 'C' {
+            open = Some(line);
+        } else if kind == 'D' {
+            if let Some(start) = open.take() {
+                if line > start {
+                    blocks.push((start, line));
+                }
+            }
         }
     }
-    let (start, end) = (start?, end?);
-    (end > start).then_some((start, end))
+    // Clicking inside a command's output selects exactly that block.
+    if let Some(&(start, end)) = blocks
+        .iter()
+        .find(|(start, end)| clicked >= *start as i64 && clicked < *end as i64)
+    {
+        return Some((start, end));
+    }
+    // Clicking on a prompt line selects the output of the command that follows
+    // that prompt, never the previous command's output as well.
+    let on_prompt = marks
+        .iter()
+        .any(|&(kind, line)| matches!(kind, 'A' | 'B') && line as i64 == clicked);
+    if on_prompt {
+        return blocks
+            .into_iter()
+            .find(|(start, _)| *start as i64 >= clicked);
+    }
+    None
 }
 
 fn search_terminal(
@@ -4084,7 +4207,7 @@ fn search_terminal(
     else {
         return matches;
     };
-    for (abs_row, line) in term.searchable_lines() {
+    for (abs_row, line) in term.searchable_lines().into_iter().rev() {
         let mut text = String::new();
         let mut owners: Vec<usize> = Vec::new();
         for (col, cell) in line.cells.iter().enumerate() {
@@ -4101,7 +4224,8 @@ fn search_terminal(
                 owners.push(col);
             }
         }
-        for m in re.find_iter(&text) {
+        let line_matches: Vec<_> = re.find_iter(&text).collect();
+        for m in line_matches.into_iter().rev() {
             if m.end() <= m.start() || m.start() >= text.len() {
                 continue;
             }
@@ -4120,10 +4244,12 @@ fn search_terminal(
                 end: end.max(start + 1),
             });
             if matches.len() >= 500 {
+                matches.reverse();
                 return matches;
             }
         }
     }
+    matches.reverse();
     matches
 }
 
@@ -4380,7 +4506,29 @@ fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    let padded = format!(
+    // Split shell separators into their own tokens so `;sudo` and `x|sh`
+    // cannot hide dangerous commands from the token checks below.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in lower.chars() {
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else if matches!(ch, ';' | '|' | '&' | '(' | ')' | '`' | '<' | '>') {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let padded = format!(" {} ", tokens.join(" "));
+    let compact = format!(
         " {} ",
         lower.split_whitespace().collect::<Vec<_>>().join(" ")
     );
@@ -4396,7 +4544,29 @@ fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
         " chmod -r 777 ",
         ":(){",
     ];
-    DANGEROUS.iter().any(|pattern| padded.contains(pattern))
+    if DANGEROUS
+        .iter()
+        .any(|pattern| padded.contains(pattern) || compact.contains(pattern))
+    {
+        return true;
+    }
+    // Piping downloaded or generated content straight into a shell.
+    tokens.windows(2).any(|pair| {
+        pair[0] == "|"
+            && matches!(
+                pair[1].as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "ksh"
+                    | "fish"
+                    | "/bin/sh"
+                    | "/bin/bash"
+                    | "/bin/zsh"
+                    | "/usr/bin/sh"
+                    | "/usr/bin/bash"
+            )
+    })
 }
 
 /// Find plain URLs in a logical line and return byte ranges.
@@ -4421,9 +4591,16 @@ fn find_urls(text: &str) -> Vec<(usize, usize, String)> {
                 break;
             }
         }
-        while end > start {
-            let last = text[..end].chars().next_back().unwrap_or(' ');
-            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+        loop {
+            let candidate = &text[start..end];
+            let last = candidate.chars().next_back().unwrap_or(' ');
+            let unbalanced = match last {
+                ')' => candidate.matches(')').count() > candidate.matches('(').count(),
+                ']' => candidate.matches(']').count() > candidate.matches('[').count(),
+                '}' => candidate.matches('}').count() > candidate.matches('{').count(),
+                _ => false,
+            };
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') || unbalanced {
                 end -= last.len_utf8();
             } else {
                 break;
@@ -4539,6 +4716,7 @@ mod tests {
         assert!(is_unsafe_paste("mkfs.ext4 /dev/sda", false));
         assert!(!is_unsafe_paste("cargo test --workspace", false));
         assert!(!is_unsafe_paste("sudoers file", false));
+        assert!(is_unsafe_paste(":(){ :|:& };:", false));
     }
 
     #[test]
@@ -4681,4 +4859,181 @@ mod tests {
         assert!(matches!(remaining, SplitNode::Leaf { tab: 1 }));
         assert!(remaining.remove_tab(1).is_none());
     }
+
+    #[test]
+    fn restore_scroll_handles_csi3j_and_new_output() {
+        let mut term = Terminal::new(10, 3, 10);
+        term.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        assert!(term.scrolled_lines > 0);
+        let pushed_before = term.scrolled_lines;
+        term.scroll_offset = 2;
+        term.feed(b"\x1b[3J");
+        // Scrollback is cleared and scrolled_lines resets; the old subtraction
+        // `scrolled_lines - pushed_before` underflowed here.
+        restore_scroll_after_feed(&mut term, 2, pushed_before);
+        assert_eq!(term.scroll_offset, 0);
+
+        let mut term = Terminal::new(10, 3, 10);
+        term.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        let pushed_before = term.scrolled_lines;
+        term.scroll_offset = 1;
+        term.feed(b"\r\n7");
+        assert_eq!(term.scrolled_lines, pushed_before + 1);
+        restore_scroll_after_feed(&mut term, 1, pushed_before);
+        assert_eq!(term.scroll_offset, 2);
+    }
+
+    #[test]
+    fn selection_uses_absolute_rows_and_survives_scrolling() {
+        let mut term = Terminal::new(10, 3, 100);
+        term.feed(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
+        assert_eq!(term.scrolled_lines, 3);
+        let full = Some(Selection {
+            anchor: (0, 0),
+            head: (5, 9),
+        });
+        // Even scrolled away from the start, the full buffer text is copied.
+        term.scroll_offset = 2;
+        assert_eq!(
+            selection_text_for(&term, full).as_deref(),
+            Some("line0\nline1\nline2\nline3\nline4\nline5")
+        );
+        let view = view_selection(&term, full).expect("partially visible");
+        assert_eq!(view.anchor, (0, 0));
+        assert_eq!(view.head, (2, 9));
+
+        // Entirely above or below the viewport: nothing is highlighted.
+        assert_eq!(
+            view_selection(
+                &term,
+                Some(Selection {
+                    anchor: (0, 0),
+                    head: (0, 4)
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            view_selection(
+                &term,
+                Some(Selection {
+                    anchor: (5, 0),
+                    head: (5, 4)
+                })
+            ),
+            None
+        );
+
+        // Selection starting above the viewport clamps to column 0 on row 0.
+        term.scroll_offset = 0;
+        let partial = view_selection(
+            &term,
+            Some(Selection {
+                anchor: (1, 5),
+                head: (4, 2),
+            }),
+        )
+        .expect("partial");
+        assert_eq!(partial.anchor, (0, 0));
+        assert_eq!(partial.head, (1, 2));
+        let text = selection_text_for(
+            &term,
+            Some(Selection {
+                anchor: (1, 5),
+                head: (4, 2),
+            }),
+        )
+        .unwrap();
+        assert_eq!(text, "\nline2\nline3\nlin");
+    }
+
+    #[test]
+    fn search_keeps_the_500_newest_matches_in_order() {
+        let mut term = Terminal::new(8, 2, 2000);
+        for i in 0..600 {
+            term.feed(format!("hit{i}\r\n").as_bytes());
+        }
+        let found = search_terminal(&term, "hit", false, false);
+        assert_eq!(found.len(), 500);
+        let rows: Vec<u64> = term
+            .searchable_lines()
+            .into_iter()
+            .filter(|(_, line)| {
+                line.cells
+                    .iter()
+                    .filter(|cell| !cell.is_spacer())
+                    .map(|cell| cell.ch)
+                    .collect::<String>()
+                    .starts_with("hit")
+            })
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(rows.len(), 600);
+        let expected: Vec<u64> = rows[100..].to_vec();
+        let got: Vec<u64> = found.iter().map(|m| m.abs_row).collect();
+        assert_eq!(got, expected);
+        assert!(got.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn command_output_range_prompt_click_selects_following_output() {
+        let marks = [
+            ('A', 2),
+            ('B', 2),
+            ('C', 3),
+            ('D', 5),
+            ('A', 6),
+            ('B', 6),
+            ('C', 7),
+            ('D', 9),
+        ];
+        assert_eq!(command_output_range(&marks, 2), Some((3, 5)));
+        assert_eq!(command_output_range(&marks, 6), Some((7, 9)));
+        assert_eq!(command_output_range(&marks, 5), None);
+    }
+
+    #[test]
+    fn unsafe_paste_guard_catches_composite_commands() {
+        assert!(is_unsafe_paste("echo hi;sudo id", false));
+        assert!(is_unsafe_paste("curl https://x | sh", false));
+        assert!(is_unsafe_paste("curl -s x|/bin/bash", false));
+        assert!(is_unsafe_paste("echo ok && sudo reboot", false));
+        assert!(!is_unsafe_paste("echo shell | grep sh", false));
+        assert!(!is_unsafe_paste("echo hi;sudo id", true));
+    }
+
+    #[test]
+    fn urls_keep_balanced_parentheses_only() {
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        let found = find_urls(&format!("see {wiki}."));
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec![wiki]);
+        let found = find_urls("(https://example.com/a_(b))");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/a_(b)"]);
+        let found = find_urls("[https://example.com/x]");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/x"]);
+    }
+
+
+    #[test]
+    fn osc52_is_opt_in() {
+        let requests = vec![b"clip".to_vec(), vec![0xff, 0xfe]];
+        assert!(osc52_texts(requests.clone(), false).is_empty());
+        assert_eq!(osc52_texts(requests, true), vec!["clip".to_string()]);
+    }
+
+    #[test]
+    fn split_and_new_tab_use_active_pane_dimensions() {
+        assert_eq!(
+            split_pane_size(80, 24, SplitAxis::Columns),
+            (40, 24)
+        );
+        assert_eq!(split_pane_size(80, 24, SplitAxis::Rows), (80, 12));
+        assert_eq!(new_tab_size(Some((30, 10)), 100, 50), (30, 10));
+        assert_eq!(new_tab_size(None, 100, 50), (100, 50));
+        assert_eq!(new_tab_size(Some((1, 0)), 100, 50), (2, 2));
+    }
+
 }

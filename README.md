@@ -66,7 +66,7 @@ Darky 0.2 is a packaged native Linux app:
   bold, faint, italic, underline styles (single, double, curly, dotted,
   dashed), strikethrough, overline, inverse, hidden, blink, underline colour
 - OSC 0/2 titles, OSC 7 working-directory reporting, OSC 8 hyperlinks,
-  OSC 52 system clipboard write, OSC 133 shell integration markers
+  OSC 52 clipboard write (opt-in via `allowOsc52`), OSC 133 shell integration markers
   (prompt/command/output/finished marks tracked in absolute coordinates),
   OSC 4/10/11/12 colour queries
 - Device attributes, DSR/CPR, DECRQM private-mode queries, DECSCUSR,
@@ -101,8 +101,9 @@ Darky 0.2 is a packaged native Linux app:
   copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
   through `arboard`
 - Scrollback search overlay (`Ctrl+Shift+F`): highlights every match on the
-  GPU quad layer, case-sensitive toggle (`Ctrl+F` while the bar is open),
-  regex toggle (`Alt+R`), match counter, `Enter` / `Shift+Enter` to step
+  GPU quad layer, case-sensitive toggle (`Ctrl+F` or the clickable `Aa`
+  button), regex toggle (`Alt+R` or `.*`), match counter, `Enter` /
+  `Shift+Enter` to step; `Ctrl+V` pastes into the search or palette field
 - Split panes: each tab can be split into a nested tree of columns/rows
   panes, each with its own PTY and working directory; click a pane or use
   `Ctrl+Alt+Arrow` to focus, drag the divider to resize
@@ -155,7 +156,7 @@ Arch source build files are in `packaging/arch/PKGBUILD` and `.SRCINFO`.
 
 ### Build from source
 
-Darky needs a Rust toolchain (1.80+) and the native Linux development
+Darky needs a Rust toolchain (1.90+) and the native Linux development
 libraries:
 
 ```bash
@@ -273,9 +274,11 @@ app polls `/proc/<pid>/cwd` and also honours `OSC 7` from the shell, so
 
 All shortcuts except `Ctrl+Tab` and the mouse gestures are configurable; see
 `keybindings` under [Configuration](#configuration). While the search bar is
-open, `Ctrl+F` toggles case sensitivity, `Alt+R` toggles regex and `Enter` /
-`Shift+Enter` cycle matches. In the command palette, type to filter, use
-`Up`/`Down` (or `Ctrl+P`/`Ctrl+N`) to select and `Enter` to run.
+open, `Ctrl+F` or clicking `Aa` toggles case sensitivity, `Alt+R` or clicking
+`.*` toggles regex, `Ctrl+V` pastes clipboard text into the field and
+`Enter` / `Shift+Enter` cycle matches. In the command palette, type to filter,
+use `Up`/`Down` (or `Ctrl+P`/`Ctrl+N`) to select, `Ctrl+V` pastes and `Enter`
+runs the selected action.
 
 Clicking the splash, pressing any key, or clicking/tapping dismisses the
 first-run splash right away.
@@ -365,6 +368,7 @@ Default configuration:
   "closeOnExit": false,
   "restoreSession": true,
   "confirmPaste": true,
+  "allowOsc52": false,
   "keybindings": {
     "copy": "Ctrl+Shift+C",
     "paste": "Ctrl+Shift+V",
@@ -394,8 +398,9 @@ source of defaults and theme palettes. Every key is optional: `closeOnExit`
 selects whether a tab closes when its shell exits (and the app quits with the
 last tab), `cursorStyle` accepts `block`, `bar`/`beam` and `underline`.
 `restoreSession` toggles restoring the previous tab/pane layout from
-`~/.config/darky/session.json`, and `confirmPaste` toggles the unsafe-paste
-confirmation dialog. `keybindings` maps action names (the keys shown in the
+`~/.config/darky/session.json`, `confirmPaste` toggles the unsafe-paste
+confirmation dialog, and `allowOsc52` (default `false`) opts into applications
+writing to the system clipboard through OSC 52. `keybindings` maps action names (the keys shown in the
 excerpt above) to shortcuts such as `"Ctrl+Alt+C"`, `"Alt+Shift+Left"` or
 `"F2"`; unknown actions and blank shortcuts are ignored. `splashSeen` is
 missing-false in older configs, so upgrading from a pre-0.2 install shows the
@@ -597,7 +602,7 @@ one-time config backup.
 # Fast type check of every crate
 cargo check --workspace
 
-# All workspace tests: emulator (15), renderer (4), core, legacy
+# All workspace tests: emulator (40), renderer (8), app (21), core (6), legacy
 cargo test --workspace --locked
 
 # Run the app in development (debug profile)

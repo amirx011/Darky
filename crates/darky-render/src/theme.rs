@@ -106,6 +106,8 @@ pub struct Config {
     pub keybindings: std::collections::BTreeMap<String, String>,
     pub restore_session: bool,
     pub confirm_paste: bool,
+    /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
+    pub allow_osc52: bool,
 }
 
 pub const KEYBINDING_ACTIONS: [&str; 19] = [
@@ -180,6 +182,7 @@ impl Config {
             keybindings: default_keybindings(),
             restore_session: true,
             confirm_paste: true,
+            allow_osc52: false,
         }
     }
 
@@ -242,6 +245,9 @@ impl Config {
         if let Some(v) = obj.get("confirmPaste").and_then(|v| v.as_bool()) {
             cfg.confirm_paste = v;
         }
+        if let Some(v) = obj.get("allowOsc52").and_then(|v| v.as_bool()) {
+            cfg.allow_osc52 = v;
+        }
         if let Some(map) = obj.get("keybindings").and_then(|v| v.as_object()) {
             for (action, value) in map {
                 if let Some(shortcut) = value.as_str() {
@@ -283,6 +289,7 @@ impl Config {
             "closeOnExit": self.close_on_exit,
             "restoreSession": self.restore_session,
             "confirmPaste": self.confirm_paste,
+            "allowOsc52": self.allow_osc52,
             "keybindings": serde_json::Value::Object(
                 self.keybindings
                     .iter()
@@ -361,6 +368,7 @@ mod tests {
         cfg.keybindings.insert("copy".into(), "Ctrl+Alt+C".into());
         cfg.restore_session = false;
         cfg.confirm_paste = false;
+        cfg.allow_osc52 = true;
         let parsed = Config::from_json(&cfg.to_json(), &p);
         assert_eq!(parsed.keybindings["copy"], "Ctrl+Alt+C");
         assert_eq!(parsed.keybindings["new_tab"], "Ctrl+Shift+T");
@@ -368,6 +376,16 @@ mod tests {
         assert_eq!(parsed.keybindings["focus_down"], "Ctrl+Alt+Down");
         assert!(!parsed.restore_session);
         assert!(!parsed.confirm_paste);
+        assert!(parsed.allow_osc52);
+        assert!(!Config::defaults(&p).allow_osc52);
+        let unknown = Config::from_json(
+            r#"{"theme":"blue","futureKey":{"nested":true}}"#,
+            &p,
+        );
+        let merged = unknown.to_json_merged(Some(
+            r#"{"theme":"blue","futureKey":{"nested":true}}"#,
+        ));
+        assert!(merged.contains("futureKey"), "{merged}");
         assert_eq!(parsed.keybindings.len(), cfg.keybindings.len());
         // Unknown actions and empty shortcuts are ignored.
         let raw = r#"{"keybindings":{"copy":"","bogus":"Ctrl+X"}}"#;

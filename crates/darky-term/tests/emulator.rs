@@ -805,6 +805,8 @@ fn shell_integration_marks_track_prompt_command_and_output() {
     assert!(d_line > c_line);
     assert!(!t.prompt_markers.contains(&c_line));
     assert!(t.prompt_markers.contains(&0));
+    // Only prompt start marks are tracked for prompt navigation (not D/B/C).
+    assert_eq!(t.prompt_markers, vec![0]);
 }
 
 #[test]
@@ -925,4 +927,94 @@ fn random_input_never_panics() {
         }
         t.take_responses();
     }
+}
+
+#[test]
+fn decslrm_scrolls_only_inside_margins() {
+    let initial = b"0123456789\r\nabcdefghij\r\nABCDEFGHIJ\r\nklmnopqrst";
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(initial);
+    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[S");
+    assert_eq!(row_text(&t, 0), "01cdefg789");
+    assert_eq!(row_text(&t, 1), "abCDEFGhij");
+    assert_eq!(row_text(&t, 2), "ABmnopqHIJ");
+    assert_eq!(row_text(&t, 3), "kl     rst");
+
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(initial);
+    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[T");
+    assert_eq!(row_text(&t, 0), "01     789");
+    assert_eq!(row_text(&t, 1), "ab23456hij");
+    assert_eq!(row_text(&t, 2), "ABcdefgHIJ");
+    assert_eq!(row_text(&t, 3), "klCDEFGrst");
+
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(initial);
+    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[2;1H\x1b[L");
+    assert_eq!(row_text(&t, 0), "0123456789");
+    assert_eq!(row_text(&t, 1), "ab     hij");
+    assert_eq!(row_text(&t, 2), "ABcdefgHIJ");
+    assert_eq!(row_text(&t, 3), "klCDEFGrst");
+    assert_eq!(t.cursor_position(), (2, 1));
+
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(initial);
+    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[2;1H\x1b[M");
+    assert_eq!(row_text(&t, 0), "0123456789");
+    assert_eq!(row_text(&t, 1), "abCDEFGhij");
+    assert_eq!(row_text(&t, 2), "ABmnopqHIJ");
+    assert_eq!(row_text(&t, 3), "kl     rst");
+    assert_eq!(t.cursor_position(), (2, 1));
+}
+
+#[test]
+fn decslrm_origin_cursor_and_backspace_respect_left_margin() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b[?69h\x1b[3;7s");
+    t.feed(b"\x1b[?6h");
+    t.feed(b"\x1b[1;1H");
+    assert_eq!(t.cursor_position(), (2, 0));
+    t.feed(b"\x1b[1;4H");
+    assert_eq!(t.cursor_position(), (5, 0));
+    t.feed(b"\x1b[1;99H");
+    assert_eq!(t.cursor_position(), (6, 0));
+    // Vertical origin is relative to the scroll region.
+    t.feed(b"\x1b[2;3r\x1b[1;1H");
+    assert_eq!(t.cursor_position(), (2, 1));
+    t.feed(b"\x1b[2;1H");
+    assert_eq!(t.cursor_position(), (2, 2));
+    // Backspace stops at the left margin.
+    t.feed(b"\x08\x08\x08X");
+    assert_eq!(t.cursor_position(), (3, 2));
+    assert_eq!(row_text(&t, 2), "  X");
+    // Disabling origin and margins restores column zero.
+    t.feed(b"\x1b[?6l\x1b[?69l\x1b[1;1H\x08Y");
+    assert_eq!(t.cursor_position(), (1, 0));
+    assert_eq!(row_text(&t, 0), "Y");
+}
+
+#[test]
+fn erase_saved_lines_resets_scroll_offset() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour");
+    assert!(t.scrolled_lines >= 2);
+    t.scroll_offset = 1;
+    t.feed(b"\x1b[3J");
+    assert_eq!(t.scrolled_lines, 0);
+    assert_eq!(t.scroll_offset, 0);
+    assert_eq!(t.scrollback_len(), 0);
+}
+
+#[test]
+fn kitty_placements_are_capped_oldest_first() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    let original_y = t.graphics.placements[0].cell_y;
+    t.feed(b"\x1b[4;1H");
+    for _ in 0..1025 {
+        t.feed(b"\x1b_Ga=p,i=1,c=1,r=1\x1b\\");
+    }
+    assert_eq!(t.graphics.placements.len(), 1024);
+    assert!(t.graphics.placements.iter().all(|p| p.cell_y != original_y));
 }

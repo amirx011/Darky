@@ -8,7 +8,7 @@ metadata:
   project: Darky
   version: 0.2.1
   head_commit: ac31109
-  updated: 2026-12-16
+  updated: 2026-12-17
 ---
 
 # Darky — engineering skill, architecture and work report
@@ -182,9 +182,23 @@ Darky/
 - IME commits follow the same order.
 - **Click order:** UI hit boxes (most recently registered first) -> split
   handles -> pane focus -> Ctrl+click links -> selection/mouse reporting.
-- Search: `search_terminal` uses regex (escaped for plain search), caps at
-  500 matches and draws highlights in absolute coordinates.
-- Palette: 22 commands, case-insensitive filtering, EN/FA labels.
+- Search: `search_terminal` uses regex (escaped for plain search), scans
+  newest-to-oldest, keeps the 500 most recent matches and returns them in
+  ascending absolute-row order; highlights are placed in absolute
+  coordinates. The `Aa` (case) and `.*` (regex) buttons are clickable, and
+  `Ctrl+V` pastes into the search field. Prompt markers record only `'A'`
+  (prompt start); `Ctrl+Shift+click` output selection is bounded to the
+  clicked command block.
+- Selection is anchored on absolute rows (`scrolled_lines`) and copied via
+  `Terminal::absolute_line`, so it survives scrolling and scrollback trim;
+  offscreen rows are dropped and columns are clamped at the edges.
+- Palette: 22 commands, case-insensitive filtering, EN/FA labels, `Ctrl+V`
+  paste.
+- OSC 52 is opt-in (`Config.allow_osc52` / `allowOsc52`, default `false`);
+  clipboard writes happen only when enabled.
+- DnD: `DragEntered` prefetches into `pending_drop`, paths are sent only on
+  `DragDropped` (or a late data-transfer event after a recorded drop), and
+  `DragLeft`/`DragEntered` clear stale data.
 - Panes: `Ctrl+Shift+D/E` to split, `Ctrl+Alt+Arrow` to focus, drag divider
   to resize, collapse tree on pane close.
 - Session: `save_session` on layout change/exit; `restore_session` only when
@@ -213,23 +227,25 @@ We have three coordinate systems, and mixing them up is almost always a bug:
 | System | Basis | Example use |
 | --- | --- | --- |
 | viewport row | top of the visible area, 0..rows-1 | mouse clicks, drawing |
-| scrollback row | 0 = oldest scrollback line | `selection.anchor/head` |
-| absolute/mark row | 0 = start of `scrolled_lines` history | OSC 133, Kitty placements, search matches |
+| absolute/mark row | 0 = start of `scrolled_lines` history | OSC 133, Kitty placements, search matches, `selection.anchor/head` |
 
 Conversions:
 
 ```text
-absolute_row(view_row) = scrollback.len() - scroll_offset + view_row
+absolute_row(view_row) = scrolled_lines - scroll_offset + view_row
 viewport_top_absolute  = scrolled_lines - scroll_offset
-mark_row - (scrolled_lines - scrollback.len()) = scrollback_row
+scrollback_row         = absolute - (scrolled_lines - scrollback.len())
 ```
 
 Rules:
 
-- **Anything tied to OSC 133, Kitty placements or search** is stored in
-  absolute coordinates and rebased/pruned on ED3 or scrollback trim.
-- **Selection** is stored in scrollback rows so it does not shift while
-  scrolling.
+- **Anything tied to OSC 133, Kitty placements, search or selection** is
+  stored in absolute coordinates and rebased/pruned on ED3 or scrollback
+  trim. Never store `selection.anchor/head` relative to the visible or
+  scrollback window.
+- **Selection** is stored in absolute rows so it does not shift while
+  scrolling or when old scrollback is trimmed; `viewport_row` maps it back
+  lazily and drops rows outside the viewport.
 - Search must still work on older scrollback; clamp the offset
   (`max_scroll_offset`) and never let it go negative.
 - On resize, especially shrinking, `scrolled_lines` may pull back; markers
@@ -284,6 +300,22 @@ Rules:
 | 29 | Tab and pane concepts were mixed | Tab = pane group; separate `group_focus` and `split_trees` |
 | 30 | First wheel/click on an inactive pane used the old pane's coordinates | Focus happens first; for mouse-mode wheel the first event may be lost (known limitation) |
 
+### Stage 4 — audit release fixes (this commit)
+
+| # | Bug | Fix / current guard |
+| --- | --- | --- |
+| 31 | `Globals` uniform layout differed between quad/image/composite shaders | One `Globals { screen, radius, _pad }` layout in all three; `globals_uniform` writes `[w, h, radius, 0]`; shader/uniform tests |
+| 32 | DnD paths were sent on `DragEntered` / before a real drop | `pending_drop` prefetch, send only on `DragDropped` (or late transfer after `dnd_dropped`), clear on `DragLeft`/new enter |
+| 33 | CSI 3J restore-scroll undid new output | `restore_scroll_after_feed` guard checks `scrolled_lines`/`scroll_offset`; regression test |
+| 34 | RTL settings panel overlapped terminal, sliders/close used LTR x | `panel_and_term_rects` (term.x = settings_w in RTL), slider uses `inner_x`, close hitbox fixed; RTL test |
+| 35 | Image ids keyed by 32-bit id collided across tabs; missing image clip; settings backdrop in wrong pass | 64-bit key `((tab << 32) \| image.id)`, 64-bit renderer map, per-instance clip + `discard`; settings background drawn in UI pass; `exclude_tip` removed |
+| 36 | Selection stored in scrollback rows shifted on trim/scroll | Absolute-row `anchor/head`, clamped viewport conversion, copy via `absolute_line`; selection test |
+| 37 | Search kept the oldest matches; highlight scan and click targets wrong; prompt marker collisions | Newest 500 kept then sorted ascending, `partition_point` highlights, clickable `Aa`/`.*` hitboxes, `Ctrl+V`, only `'A'` prompt markers, bounded `command_output_range`; tests |
+| 38 | DECSLRM scrolled whole row, cursor/backspace ignored margins, ED3 left `scroll_offset` | Margin-only scroll/IL/DL preserving outer columns, origin cursor shifts by `left_margin`, Backspace clamps at `left_margin`, `erase_saved_lines` resets offset; tests |
+| 39 | Measure cache ignored font family and grew unbounded; shaping cache and image placements unbounded; split/new tab used wrong pane size; URL paren trim and unsafe paste bypasses | Font-keyed 4096 measure cache, 2048 shaped hard cap, 1024 Kitty placements (oldest evicted), `split_pane_size`/`new_tab_size`, balanced URL trimming, `is_unsafe_paste` separator/pipe checks, reap drops fds first and validates PID; tests |
+| 40 | OSC 52 wrote the system clipboard unconditionally | Opt-in `allowOsc52` (default `false`), unknown config keys still preserved; roundtrip test |
+| 41 | Kitty placements grew without limit | `MAX_PLACEMENTS = 1024`, oldest evicted first; test |
+
 ### Small but important guards
 
 - `normalize_paste`: `\r\n`/`\n` -> `\r`, strips `ESC` and control
@@ -292,15 +324,21 @@ Rules:
   non-local URIs.
 - `shell_quote_path`: always single-quotes and escapes `'`.
 - `is_unsafe_paste`: only when bracketed paste is off; multi-line text or
-  `sudo`/`rm -rf`/`mkfs`/`dd if=`/fork bomb.
-- `search_terminal`: caps at 500 matches and sets `size_limit` for regex.
-- `url_at_view_cell`: walks soft-wrapped lines and maps char -> cell.
+  `sudo`/`rm -rf`/`mkfs`/`dd if=`/fork bomb, including separator/pipe forms
+  and the compact fork-bomb pattern.
+- `search_terminal`: keeps the 500 newest matches in ascending order and
+  sets `size_limit` for regex.
+- `url_at_view_cell`: walks soft-wrapped lines and maps char -> cell;
+  `find_urls` trims only balanced/unmatched closing punctuation.
 - `restore_session`: existing directories only, max 32 panes, split tree must
   cover every leaf exactly once or fall back to a chain.
 - `close_tab`: fixes `active` when the closed index is before it; picks the
   replacement pane from the same group; collapses the tree.
-- `process_tab_effects`: consumes emulator replies and clipboard requests;
-  applies CWD/title changes too.
+- `process_tab_effects`: consumes emulator replies and clipboard requests
+  (writing the clipboard only when `allow_osc52` is enabled); applies
+  CWD/title changes too.
+- `reap_session`: drops writer/master before signalling and only reaps
+  `1 < pid <= i32::MAX`.
 
 ---
 
@@ -313,16 +351,23 @@ Rules:
 | Stage 2 | `ccad845`, `8bbea86` | persistent buffers, text cache, XTGETTCAP, DECSLRM, negative z, hot reload | 35 emulator tests |
 | Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
 | Docs | `ac31109` | engineering skill and references | - |
+| Stage 4 | this commit | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap | 75 workspace tests |
 
-Final validation (HEAD before the docs commit = `875a583`):
+Final validation (Stage 4):
 
 ```text
-cargo fmt --all --check                                      OK
-cargo clippy --workspace --all-targets --offline -D warnings OK
-cargo test --workspace --offline                             OK  59 tests
-  darky-app 12 . darky-core 6 . darky-render 5 . darky-term 36
-Wayland smoke test (split session + palette + search + paste modal) OK
+cargo test --workspace --offline                             OK  75 tests
+  darky-app 21 . darky-core 6 . darky-render 8 . darky-term 40
+bash -n scripts/*.sh packaging/*.sh tests/run.sh              OK
+bash tests/run.sh (temporary HOME)                           OK
+headless / Wayland smoke with temporary XDG_CONFIG_HOME      OK
 ```
+
+On this machine `cargo fmt`, `cargo clippy`, `rustup` and `shellcheck` were
+not installed, so formatting/lint/shell-check could not be run locally; the
+gates above (workspace tests, `bash -n`, shell/installer tests, smoke) were
+executed instead. Re-run fmt/clippy/shellcheck in CI or on a machine that has
+them before release.
 
 Release note: these three stages are on `main` after 0.2.1 while `VERSION`
 is still `0.2.1`. Bump the version and create a new tag before the next
@@ -375,7 +420,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Every bug fix has a regression test in the nearest crate.
 - [ ] `cargo fmt --all --check` is green.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
-- [ ] `cargo test --workspace` is green (keep at least the current 59 tests).
+- [ ] `cargo test --workspace` is green (keep at least the current 75 tests).
 - [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.
@@ -408,7 +453,8 @@ To test split layout/session restore, place a `session.json` under
   lines (links are). Join logical lines first if that is ever needed.
 - The palette filters by substring, not fuzzy ranking; the command count is
   fixed at 22.
-- Text DnD accepts only existing paths and does not expand `~`.
+- Text DnD accepts only existing paths and does not expand `~`; paths are
+  kept pending until `DragDropped`.
 - The first wheel event on an inactive pane in mouse-reporting mode may be
   lost because the new pane's grid is not ready until the next frame.
 - The session is saved on structural changes/exit; focus-only tab switches

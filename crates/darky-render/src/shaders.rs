@@ -4,6 +4,7 @@ pub const QUAD_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
     radius: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -87,8 +88,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 pub const IMAGE_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
-    opacity: f32,
     radius: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -100,12 +101,15 @@ struct ImageIn {
     @location(1) size: vec2<f32>,
     @location(2) uv: vec4<f32>,
     @location(3) alpha: f32,
+    @location(4) clip: vec4<f32>,
 };
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
+    @location(2) clip: vec4<f32>,
+    @location(3) screen_pos: vec2<f32>,
 };
 
 @vertex
@@ -128,11 +132,16 @@ fn vs_main(@builtin(vertex_index) idx: u32, inst: ImageIn) -> VsOut {
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     out.uv = mix(inst.uv.xy, inst.uv.zw, corner);
     out.alpha = inst.alpha;
+    out.clip = inst.clip;
+    out.screen_pos = px;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.screen_pos.x < in.clip.x || in.screen_pos.y < in.clip.y || in.screen_pos.x > in.clip.z || in.screen_pos.y > in.clip.w) {
+        discard;
+    }
     let c = textureSample(tex, samp, in.uv);
     let a = c.a * in.alpha;
     return vec4<f32>(c.rgb * a, a);
@@ -142,8 +151,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 pub const COMPOSITE_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
-    opacity: f32,
     radius: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -191,3 +200,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c.rgb * mask, c.a * mask);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn globals_block(shader: &str) -> &str {
+        let start = shader.find("struct Globals").expect("Globals struct");
+        let end = shader[start..].find("};").expect("Globals end");
+        &shader[start..start + end + 2]
+    }
+
+    #[test]
+    fn all_shaders_share_the_same_globals_layout() {
+        for shader in [QUAD_WGSL, IMAGE_WGSL, COMPOSITE_WGSL] {
+            let block = globals_block(shader);
+            let screen = block.find("screen: vec2<f32>").expect("screen");
+            let radius = block.find("radius: f32").expect("radius");
+            let pad = block.find("_pad: f32").expect("pad");
+            assert!(screen < radius && radius < pad, "{block}");
+            assert!(!block.contains("opacity"), "{block}");
+        }
+    }
+
+    #[test]
+    fn image_shader_clips_and_composite_uses_radius() {
+        assert!(IMAGE_WGSL.contains("clip: vec4<f32>"));
+        assert!(IMAGE_WGSL.contains("discard"));
+        assert!(COMPOSITE_WGSL.contains("globals.radius > 0.0"));
+        assert!(QUAD_WGSL.contains("in.clip"));
+    }
+}

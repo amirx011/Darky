@@ -48,7 +48,7 @@ pub struct Renderer {
     ui_text_renderer: TextRenderer,
 
     offscreen: Option<Offscreen>,
-    images: HashMap<u32, GpuImage>,
+    images: HashMap<u64, GpuImage>,
     pub mono_family: String,
     pub ui_family: String,
     installed_cache: HashMap<String, bool>,
@@ -175,6 +175,7 @@ struct ImageInstance {
     uv: [f32; 4],
     alpha: f32,
     _pad: [f32; 3],
+    clip: [f32; 4],
 }
 
 /// Convert an sRGB channel (0..=1) to linear light. The offscreen target and
@@ -526,6 +527,11 @@ impl Renderer {
                             offset: 32,
                             shader_location: 3,
                         },
+                        VertexAttribute {
+                            format: VertexFormat::Float32x4,
+                            offset: 48,
+                            shader_location: 4,
+                        },
                     ],
                 })],
             },
@@ -703,7 +709,7 @@ impl Renderer {
         });
     }
 
-    pub fn upload_images(&mut self, device: &Device, queue: &Queue, images: &[(u32, &Image)]) {
+    pub fn upload_images(&mut self, device: &Device, queue: &Queue, images: &[(u64, &Image)]) {
         for (id, image) in images {
             let needs_upload = match self.images.get(id) {
                 Some(existing) => existing.generation != image.generation,
@@ -830,7 +836,7 @@ impl Renderer {
         width: u32,
         height: u32,
         scene: &Scene,
-        images: &[(u32, &Image)],
+        images: &[(u64, &Image)],
         _background: [f32; 3],
         opacity: f32,
         corner_radius: f32,
@@ -850,7 +856,7 @@ impl Renderer {
         // The composite shader only needs the screen size and corner radius;
         // window opacity is already carried by the alpha of every quad.
         let _ = effective_opacity;
-        let globals: [f32; 4] = [width as f32, height as f32, effective_radius, 0.0];
+        let globals = globals_uniform(width, height, effective_radius);
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&globals));
 
         // Derive physical pixel rects for the full screen.
@@ -889,6 +895,18 @@ impl Renderer {
             mono_installed,
             ui_installed,
         );
+        // Bound the shaping cache immediately during fast bursts of output.
+        while self.shaped.len() > 2048 {
+            let Some(oldest) = self
+                .shaped
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.shaped.remove(&oldest);
+        }
 
         if self.viewport_size != (width, height) {
             self.viewport.update(queue, Resolution { width, height });
@@ -951,7 +969,7 @@ impl Renderer {
 
         // Image instances (only those whose texture exists).
         let mut image_instances: Vec<ImageInstance> = Vec::new();
-        let mut image_owners: Vec<u32> = Vec::new();
+        let mut image_owners: Vec<u64> = Vec::new();
         for draw in &scene.images {
             if !self.images.contains_key(&draw.image_id) {
                 continue;
@@ -962,6 +980,7 @@ impl Renderer {
                 uv: draw.uv,
                 alpha: draw.alpha,
                 _pad: [0.0; 3],
+                clip: draw.clip,
             });
             image_owners.push(draw.image_id);
         }
@@ -974,7 +993,7 @@ impl Renderer {
         // Negative z-index placements: uploaded to their own buffer and
         // drawn before the glyphs.
         let mut below_instances: Vec<ImageInstance> = Vec::new();
-        let mut below_owners: Vec<u32> = Vec::new();
+        let mut below_owners: Vec<u64> = Vec::new();
         for draw in &scene.images_below {
             if !self.images.contains_key(&draw.image_id) {
                 continue;
@@ -985,6 +1004,7 @@ impl Renderer {
                 uv: draw.uv,
                 alpha: draw.alpha,
                 _pad: [0.0; 3],
+                clip: draw.clip,
             });
             below_owners.push(draw.image_id);
         }
@@ -1130,7 +1150,7 @@ impl Renderer {
         self.atlas.trim();
     }
 
-    pub fn needs_redraw_on_image_change(&self, images: &[(u32, &Image)]) -> bool {
+    pub fn needs_redraw_on_image_change(&self, images: &[(u64, &Image)]) -> bool {
         images.iter().any(|(id, image)| match self.images.get(id) {
             Some(existing) => existing.generation != image.generation,
             None => true,
@@ -1201,4 +1221,21 @@ pub fn configure_surface(
     };
     surface.configure(device, &config);
     (config, transparent)
+}
+
+fn globals_uniform(width: u32, height: u32, radius: f32) -> [f32; 4] {
+    [width as f32, height as f32, radius, 0.0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globals_uniform_matches_shader_layout() {
+        let globals = globals_uniform(980, 620, 12.0);
+        assert_eq!(globals, [980.0, 620.0, 12.0, 0.0]);
+        assert!(globals[2] > 0.0);
+        assert_eq!(std::mem::size_of::<[f32; 4]>(), 16);
+    }
 }

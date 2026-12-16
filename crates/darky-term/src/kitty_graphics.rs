@@ -9,6 +9,7 @@ const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024; // one RGBA image
 const MAX_TOTAL_BYTES: usize = 320 * 1024 * 1024; // all images in one terminal
 const MAX_PAYLOAD_B64: usize = 180 * 1024 * 1024; // chunked transfer in flight
+const MAX_PLACEMENTS: usize = 1024; // per terminal, oldest evicted first
 
 #[derive(Clone, Debug)]
 pub struct Image {
@@ -415,7 +416,7 @@ impl KittyGraphics {
         } else {
             src_h
         };
-        if self.placements.len() >= 1024 {
+        if self.placements.len() >= MAX_PLACEMENTS {
             self.placements.remove(0);
         }
         self.placements.push(Placement {

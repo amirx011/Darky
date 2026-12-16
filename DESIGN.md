@@ -25,10 +25,10 @@ terminal text without a second surface:
 1. `Clear` pass — scene quads (pane backgrounds, cell backgrounds, selection,
    search highlights), below-text images (negative-z Kitty placements),
    terminal text (`text_renderer`), then regular images (Kitty placements,
-   logos)
-2. `Load` pass — UI quads (`ui_quads`: top bar, split handles, settings,
-   search bar, palette, paste dialog, tooltips), UI text (`ui_text_renderer`),
-   then the rounded window outline (`overlays`)
+   logos; each instance carries its own clip rect)
+2. `Load` pass — UI quads (`ui_quads`: top bar, split handles, settings
+   background, search bar, palette, paste dialog, tooltips), UI text
+   (`ui_text_renderer`), then the rounded window outline (`overlays`)
 3. composite pass — draws the offscreen texture onto the swapchain with
    opacity and rounded corners
 
@@ -37,8 +37,16 @@ one layer's vertex buffer never overwrites the other. Vertex and glyph data are
 uploaded into persistent growable GPU buffers with `queue.write_buffer`
 instead of allocating per frame; the layout keeps a length so empty slices are
 never submitted. Shaped terminal lines are cached by content key (run text,
-colour, weight, italic, script class, font) and stale entries are swept
-periodically, so scrolling and blinking do not re-shape unchanged text.
+colour, weight, italic, script class, font), stale entries are swept
+periodically and the cache is hard-capped at 2048 entries, so scrolling,
+blinking and output bursts do not re-shape unchanged text or grow without
+bound. Glyph measurement is cached per font family (mono/UI) up to 4096
+entries.
+
+All fullscreen passes share one `Globals` uniform layout
+`[screen_w, screen_h, radius, 0.0]`; image instances carry `image_id` as a
+64-bit key `((tab_id << 32) | image_id)` plus a clip rectangle checked in the
+fragment shader (`discard`).
 
 Colour handling: theme colours are sRGB. Quads and images convert sRGB to
 linear in the shader; glyphon's `ColorMode::Accurate` expects sRGB input and
@@ -65,7 +73,14 @@ and the PTY receives matching text-area pixel sizes on spawn and resize.
 
 Kitty placements store the absolute scrollback+screen line they were created on,
 so images scroll with the text instead of sticking to the viewport. Negative-z
-placements are routed to a below-text image list in the scene.
+placements are routed to a below-text image list in the scene. At most 1024
+placements are retained; the oldest is evicted first.
+
+DECSLRM margins constrain scrolling, insert/delete line, cursor placement and
+backspace to the active left..right columns; columns outside the margins are
+preserved. Selection anchors use absolute rows (`scrolled_lines`), so a
+selection survives scrolling and scrollback trimming; viewport rows are
+computed lazily and clamped at pane edges.
 
 Font zoom updates `config.fontSize`, which flows through layout into cell
 metrics, terminal grid dimensions and `TIOCSWINSZ` on the next frame; the
@@ -85,10 +100,13 @@ resulting change is persisted with the debounced config writer.
   split tree covers every pane exactly once else falls back to a chain) and
   never half-restores a corrupt file.
 - **Scrollback search** is an overlay computed from the emulator's
-  `searchable_lines()` with a compiled `regex` (escaped for plain search),
-  capped at 500 matches. Matches use emulator-coordinate rows so they remain
-  aligned while scrolling, and the overlay renders highlights as quads plus a
-  focused match colour.
+  `searchable_lines()` with a compiled `regex` (escaped for plain search). It
+  scans newest-to-oldest, keeps the 500 most recent matches and returns them
+  in ascending absolute-row order. Matches are stored in absolute coordinates
+  so they remain aligned while scrolling; highlights use `partition_point`
+  over the visible rows and the bar's `Aa` (case) and `.*` (regex) buttons
+  are clickable. The overlay renders highlights as quads plus a focused
+  match colour.
 - **Command palette** is a filtered, localized list of 22 actions sharing the
   same input routing as keybindings; unknown shortcut actions in config are
   ignored.
@@ -103,7 +121,17 @@ resulting change is persisted with the debounced config writer.
   order, aliases and the `Ctrl+Shift+=` form of zoom-in.
 - **Drag and drop** accepts URI lists (`file://` URIs decoded and percent-
   unescaped) or plain-text paths that exist on disk, shell-quotes each path
-  with single quotes, and sends them to the active pane's PTY.
+  with single quotes, and sends them to the active pane's PTY. `DragEntered`
+  only prefetches into `pending_drop`; paths are sent on `DragDropped` (or a
+  late `DataTransferReceived` after an already-recorded drop), and
+  `DragLeft`/`DragEntered` clear stale pending data. `winit` is pinned to
+  `=0.31.0-beta.5` for this DnD API.
+- **OSC 52 clipboard writes are opt-in** (`allowOsc52`, default `false`):
+  the emulator records the requested text, and the app only writes it to the
+  system clipboard when the setting is enabled.
+- **PTY lifecycle:** closing a pane drops the writer and master fds before
+  sending `SIGHUP` to the process group and reaping only valid PIDs
+  (`1 < pid <= i32::MAX`).
 - **Unsafe paste guard** checks clipboard text on paste when bracketed paste is
   off; multi-line text or dangerous commands open a move-blocking confirmation
   modal instead of sending input.

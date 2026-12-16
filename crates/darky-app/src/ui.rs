@@ -111,6 +111,8 @@ pub enum HitAction {
     PasteConfirm,
     PasteCancel,
     SearchBar,
+    SearchCase,
+    SearchRegex,
 }
 
 #[derive(Clone, Debug)]
@@ -163,8 +165,10 @@ impl UiState {
 
 #[derive(Default)]
 pub struct MeasureCache {
-    widths: HashMap<(String, u8, i32), f32>,
+    widths: HashMap<(String, u8, String, i32), f32>,
 }
+
+const MAX_MEASURE_CACHE: usize = 4096;
 
 impl MeasureCache {
     pub fn width(
@@ -174,12 +178,23 @@ impl MeasureCache {
         family: FontFamily,
         size: f32,
     ) -> f32 {
-        let fam = if family == FontFamily::Mono { 1u8 } else { 0u8 };
-        let key = (text.to_string(), fam, (size * 10.0).round() as i32);
+        let (fam, font_name) = match family {
+            FontFamily::Mono => (1u8, renderer.mono_family.clone()),
+            FontFamily::Ui => (0u8, renderer.ui_family.clone()),
+        };
+        let key = (
+            text.to_string(),
+            fam,
+            font_name,
+            (size * 10.0).round() as i32,
+        );
         if let Some(w) = self.widths.get(&key) {
             return *w;
         }
         let w = renderer.measure_text(text, family, size);
+        if self.widths.len() >= MAX_MEASURE_CACHE {
+            self.widths.clear();
+        }
         self.widths.insert(key, w);
         w
     }
@@ -202,6 +217,36 @@ pub struct Layout {
     pub bg_alpha: f32,
 }
 
+fn panel_and_term_rects(
+    width: f32,
+    height: f32,
+    scale: f32,
+    settings_open: bool,
+    rtl: bool,
+) -> (bool, Option<Rect>, Rect) {
+    let topbar_h = 44.0 * scale;
+    let settings_w = (340.0 * scale).min(width * 0.92);
+    let settings_overlay = width < 760.0 * scale;
+    let panel = if settings_open {
+        let x = if rtl { 0.0 } else { width - settings_w };
+        Some(Rect::new(x, topbar_h, settings_w, height - topbar_h))
+    } else {
+        None
+    };
+    let term_w = if settings_open && !settings_overlay {
+        width - settings_w
+    } else {
+        width
+    };
+    let term_x = if rtl && settings_open && !settings_overlay {
+        settings_w
+    } else {
+        0.0
+    };
+    let term = Rect::new(term_x, topbar_h, term_w, (height - topbar_h).max(1.0));
+    (settings_overlay, panel, term)
+}
+
 pub fn compute_layout(
     renderer: &mut Renderer,
     width: f32,
@@ -221,20 +266,8 @@ pub fn compute_layout(
     };
     let cell_h = font_px * config.line_height;
     let pad = config.padding * scale;
-    let settings_w = (340.0 * scale).min(width * 0.92);
-    let settings_overlay = width < 760.0 * scale;
-    let panel = if settings_open {
-        let x = if rtl { 0.0 } else { width - settings_w };
-        Some(Rect::new(x, topbar_h, settings_w, height - topbar_h))
-    } else {
-        None
-    };
-    let term_w = if settings_open && !settings_overlay {
-        width - settings_w
-    } else {
-        width
-    };
-    let term = Rect::new(0.0, topbar_h, term_w, (height - topbar_h).max(1.0));
+    let (settings_overlay, panel, term) =
+        panel_and_term_rects(width, height, scale, settings_open, rtl);
     Layout {
         scale,
         width,
@@ -401,6 +434,7 @@ pub struct SearchMatch {
 
 #[derive(Clone, Copy)]
 pub struct PaneView<'a> {
+    pub tab_id: usize,
     pub term: &'a Terminal,
     pub rect: Rect,
     pub selection: Option<Selection>,
@@ -692,10 +726,10 @@ impl<'a> FrameBuilder<'a> {
         );
         let panes = self.panes;
         for pane in panes.iter().filter(|pane| !pane.focused) {
-            self.draw_terminal(pane.rect, pane.term, pane.selection, false);
+            self.draw_terminal(pane.tab_id, pane.rect, pane.term, pane.selection, false);
         }
         for pane in panes.iter().filter(|pane| pane.focused) {
-            self.draw_terminal(pane.rect, pane.term, pane.selection, true);
+            self.draw_terminal(pane.tab_id, pane.rect, pane.term, pane.selection, true);
         }
         self.ui_layer = true;
         self.draw_split_handles();
@@ -746,13 +780,14 @@ impl<'a> FrameBuilder<'a> {
         );
         let logo = info.logo;
         self.scene.images.push(ImageDraw {
-            image_id: LOGO_BIG_ID,
+            image_id: LOGO_BIG_ID as u64,
             x: logo.x,
             y: logo.y,
             w: logo.w,
             h: logo.h,
             uv: [0.0, 0.0, 1.0, 1.0],
             alpha: info.alpha,
+            clip: [0.0, 0.0, self.layout.width, self.layout.height],
         });
         let title = "Darky";
         let title_size = 28.0 * s;
@@ -812,13 +847,14 @@ impl<'a> FrameBuilder<'a> {
         let brand_rect = Rect::new(brand_x, 0.0, brand_w, h);
         let brand_y = (h - logo_sz) * 0.5;
         self.scene.images.push(ImageDraw {
-            image_id: LOGO_SMALL_ID,
+            image_id: LOGO_SMALL_ID as u64,
             x: brand_x + 2.0 * s,
             y: brand_y,
             w: logo_sz,
             h: logo_sz,
             uv: [0.0, 0.0, 1.0, 1.0],
             alpha: 1.0,
+            clip: [0.0, 0.0, self.layout.width, self.layout.height],
         });
         let btxt_x = brand_x + 2.0 * s + logo_sz + 7.0 * s;
         let btxt_y = (h - brand_font * 1.35) * 0.5;
@@ -1266,6 +1302,7 @@ impl<'a> FrameBuilder<'a> {
 
     fn draw_terminal(
         &mut self,
+        tab_id: usize,
         term_rect: Rect,
         term: &Terminal,
         selection: Option<Selection>,
@@ -1333,8 +1370,6 @@ impl<'a> FrameBuilder<'a> {
             self.ui.grid = Some(grid);
             self.ui.term_rect = Some(term_rect);
         }
-        let exclude_tip = self.ui.tooltip_rect;
-
         let sel = selection.map(|sel| sel.normalized());
         let scroll = term.scroll_offset;
         let cursor = term.cursor_position();
@@ -1388,19 +1423,15 @@ impl<'a> FrameBuilder<'a> {
             if !dst.intersects(&var_clip) {
                 continue;
             }
-            if let Some(tip) = exclude_tip {
-                if dst.intersects(&tip) {
-                    continue;
-                }
-            }
             let draw = ImageDraw {
-                image_id: image.id,
+                image_id: ((tab_id as u64) << 32) | image.id as u64,
                 x: px,
                 y: py,
                 w: dw,
                 h: dh,
                 uv: [src_x, src_y, src_x + src_w, src_y + src_h],
                 alpha: 1.0,
+                clip: var_clip.tuple().into(),
             };
             if placement.z_index < 0 {
                 self.scene.images_below.push(draw);
@@ -1469,20 +1500,11 @@ impl<'a> FrameBuilder<'a> {
                 let span = if cell.width >= 2 { 2 } else { 1 };
                 let x = ox + col_i as f32 * cell_w;
                 let cw = cell_w * span as f32;
-                let rect = Rect::new(x, row_y, cw, cell_h);
                 if x + cw <= var_clip.x || x >= var_clip.right() {
                     flush_run(
                         self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
                     );
                     continue;
-                }
-                if let Some(tip) = exclude_tip {
-                    if rect.intersects(&tip) {
-                        flush_run(
-                            self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
-                        );
-                        continue;
-                    }
                 }
                 // Selection test.
                 let selected = sel.is_some_and(|((r0, c0), (r1, c1))| {
@@ -1515,8 +1537,13 @@ impl<'a> FrameBuilder<'a> {
                     } else {
                         term.scrolled_lines.saturating_sub(scroll as u64) + row as u64
                     };
-                    for (mi, m) in self.overlays.search_matches.iter().enumerate() {
-                        if m.abs_row == abs_row && col_i >= m.start && col_i < m.end {
+                    let matches = self.overlays.search_matches;
+                    let row_start = matches.partition_point(|m| m.abs_row < abs_row);
+                    let row_end = row_start
+                        + matches[row_start..].partition_point(|m| m.abs_row <= abs_row);
+                    for (offset, m) in matches[row_start..row_end].iter().enumerate() {
+                        if col_i >= m.start && col_i < m.end {
+                            let mi = row_start + offset;
                             let current = self.overlays.search_current == Some(mi);
                             let color = if current {
                                 [1.0, 0.62, 0.12, 0.48]
@@ -1707,8 +1734,7 @@ impl<'a> FrameBuilder<'a> {
             let cx = ox + cursor.0 as f32 * cell_w;
             let cy = oy + cursor.1 as f32 * cell_h;
             let rect = Rect::new(cx, cy, cell_w, cell_h);
-            let visible =
-                rect.intersects(&var_clip) && exclude_tip.is_none_or(|t| !rect.intersects(&t));
+            let visible = rect.intersects(&var_clip);
             if visible && cursor.0 < cols && cursor.1 < rows {
                 let cursor_col = col(cursor_color, 0.9);
                 match term.cursor_shape {
@@ -1770,6 +1796,7 @@ impl<'a> FrameBuilder<'a> {
         let h = 40.0 * s;
         let x = area.right() - w - 12.0 * s;
         let y = area.y + 10.0 * s;
+        let bar = Rect::new(x, y, w, h);
         self.bordered(
             x,
             y,
@@ -1780,12 +1807,7 @@ impl<'a> FrameBuilder<'a> {
             1.0 * s,
             self.colors.control_border,
         );
-        self.register(Rect::new(x, y, w, h), HitAction::SearchBar, None);
-        let flags = format!(
-            "{}{}",
-            if case_sensitive { "Aa " } else { "" },
-            if regex { ".*" } else { "" }
-        );
+        self.register(bar, HitAction::SearchBar, None);
         let counter = if query.is_empty() {
             String::new()
         } else if count == 0 {
@@ -1795,6 +1817,7 @@ impl<'a> FrameBuilder<'a> {
         };
         let pad = 12.0 * s;
         let font = 13.0 * s;
+        let small = font * 0.88;
         let text_color = col(self.colors.fg, 0.96);
         let msg = self.msg();
         let shown = if query.is_empty() {
@@ -1807,8 +1830,37 @@ impl<'a> FrameBuilder<'a> {
         } else {
             text_color
         };
-        let counter_w = self.measure_w(&counter, FontFamily::Ui, font);
-        let clip = Some((x + pad, y, x + w - pad, y + h));
+
+        // Reserve the right side for the case/regex toggles and match counter
+        // so the query text never draws underneath them.
+        let counter_w = if counter.is_empty() {
+            0.0
+        } else {
+            self.measure_w(&counter, FontFamily::Ui, small)
+        };
+        let btn_h = (h - 8.0 * s).max(12.0 * s);
+        let btn_pad = 5.0 * s;
+        let case_w = self.measure_w("Aa", FontFamily::Ui, small) + btn_pad * 2.0;
+        let regex_w = self.measure_w(".*", FontFamily::Ui, small) + btn_pad * 2.0;
+        let mut right = x + w - pad;
+        if counter_w > 0.0 {
+            right -= counter_w;
+            self.text(
+                right,
+                y + (h - small * 1.35) * 0.5,
+                small,
+                self.colors.muted,
+                FontFamily::Ui,
+                &counter,
+                false,
+                Some(bar.tuple()),
+            );
+            right -= 6.0 * s;
+        }
+        let regex_rect = Rect::new(right - regex_w, y + 4.0 * s, regex_w, btn_h);
+        let case_rect = Rect::new(regex_rect.x - 3.0 * s - case_w, y + 4.0 * s, case_w, btn_h);
+        let input_right = (case_rect.x - 6.0 * s).max(x + pad);
+        let input_clip = Some((x + pad, y, input_right, y + h));
         self.text(
             x + pad,
             y + (h - font * 1.35) * 0.5,
@@ -1817,28 +1869,41 @@ impl<'a> FrameBuilder<'a> {
             FontFamily::Ui,
             &shown,
             false,
-            clip,
+            input_clip,
         );
-        if !flags.trim().is_empty() || !counter.is_empty() {
-            let label = if counter.is_empty() {
-                flags.clone()
-            } else if flags.trim().is_empty() {
-                counter.clone()
-            } else {
-                format!("{flags} {counter}")
-            };
-            let label_w = self.measure_w(&label, FontFamily::Ui, font * 0.88);
+        for (rect, label, active, action) in [
+            (case_rect, "Aa", case_sensitive, HitAction::SearchCase),
+            (regex_rect, ".*", regex, HitAction::SearchRegex),
+        ] {
+            if active || self.hovered(&rect) {
+                self.rounded(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    5.0 * s,
+                    if active {
+                        self.colors.accent_bg
+                    } else {
+                        self.colors.control_bg_hover
+                    },
+                );
+            }
             self.text(
-                x + w - pad - label_w,
-                y + (h - font * 0.88 * 1.35) * 0.5,
-                font * 0.88,
-                self.colors.muted,
+                rect.x + btn_pad,
+                y + (h - small * 1.35) * 0.5,
+                small,
+                if active {
+                    col(self.colors.accent, 1.0)
+                } else {
+                    self.colors.muted
+                },
                 FontFamily::Ui,
-                &label,
-                false,
-                clip,
+                label,
+                active,
+                Some(bar.tuple()),
             );
-            let _ = counter_w;
+            self.register(rect, action, Some(bar));
         }
     }
 
@@ -2072,14 +2137,14 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let c_bg = self.colors.panel_bg;
         let panel_alpha = if self.colors.light { 0.88 } else { 0.82 };
-        self.scene.quad(Quad::rect(
+        self.quad_clip = None;
+        self.quad(
             panel.x,
             panel.y,
             panel.w,
             panel.h,
             col(c_bg, panel_alpha),
-        ));
-        self.quad_clip = None;
+        );
         let border_x = if self.layout.rtl {
             panel.right() - 1.0 * s
         } else {
@@ -2440,8 +2505,17 @@ impl<'a> FrameBuilder<'a> {
         y += 24.0 * s + 12.0 * s;
 
         // Close on exit.
-        let exit_box = Rect::new(label_x, y + 4.0 * s, 16.0 * s, 16.0 * s);
-        let exit_hit = Rect::new(label_x - 4.0 * s, y + 4.0 * s, inner_w + 8.0 * s, 24.0 * s);
+        let exit_hit = Rect::new(inner_x, y, inner_w, 24.0 * s);
+        let exit_box = Rect::new(
+            if rtl {
+                inner_x + inner_w - 16.0 * s
+            } else {
+                inner_x
+            },
+            y + 4.0 * s,
+            16.0 * s,
+            16.0 * s,
+        );
         let exit_checked = self.config.close_on_exit;
         if exit_checked {
             self.bordered(
@@ -3048,7 +3122,7 @@ impl<'a> FrameBuilder<'a> {
                 Some(clip.tuple()),
             );
             self.text(
-                inner_x + inner_w - val_w,
+                inner_x,
                 ly,
                 size,
                 self.colors.muted,
@@ -3118,5 +3192,36 @@ impl<'a> FrameBuilder<'a> {
         );
         self.register(full_track, HitAction::Slider(kind), Some(clip));
         *y += 42.0 * s;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_settings_panel_does_not_overlap_terminal() {
+        let (overlay, panel, term) = panel_and_term_rects(980.0, 620.0, 1.0, true, true);
+        assert!(!overlay);
+        let panel = panel.expect("panel");
+        assert_eq!(panel.x, 0.0);
+        assert_eq!(panel.w, 340.0);
+        assert_eq!(term.x, panel.right());
+        assert_eq!(term.right(), 980.0);
+        assert!(!term.intersects(&panel));
+
+        let (_, ltr_panel, ltr_term) = panel_and_term_rects(980.0, 620.0, 1.0, true, false);
+        let ltr_panel = ltr_panel.expect("panel");
+        assert_eq!(ltr_panel.x, 640.0);
+        assert_eq!(ltr_term.x, 0.0);
+        assert_eq!(ltr_term.right(), ltr_panel.x);
+        assert!(!ltr_term.intersects(&ltr_panel));
+
+        // Narrow windows keep the terminal full-width under the overlay panel.
+        let (overlay, panel, term) = panel_and_term_rects(640.0, 400.0, 1.0, true, true);
+        assert!(overlay);
+        assert_eq!(panel.expect("panel").x, 0.0);
+        assert_eq!(term.x, 0.0);
+        assert_eq!(term.w, 640.0);
     }
 }
