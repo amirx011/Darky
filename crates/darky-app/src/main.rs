@@ -442,7 +442,9 @@ impl App {
                 None
             }
         };
-        let exited = pty_id.is_none();
+        // A spawn failure is shown as an in-terminal error and keeps the tab
+        // open; only a real shell exit event marks the tab exited (close-on-exit).
+        let exited = false;
 
         let tab = Tab {
             id: tab_id,

@@ -428,7 +428,7 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
 .
 ├── Cargo.toml                  # workspace: resolver 2, release LTO profile
 ├── Cargo.lock                  # locked dependency graph
-├── VERSION                     # 0.2.0 (kept in sync by bump-version.sh)
+├── VERSION                     # 0.2.1 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes (16–512)
