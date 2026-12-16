@@ -121,7 +121,7 @@ while IFS=$'\t' read -r pm bin expected; do
 done <<'EOF'
 pacman	pacman	pacman -Rns --noconfirm starship
 dnf	dnf	dnf remove -y starship
-apt	apt	apt remove -y --autoremove starship
+apt	apt	apt remove -y starship
 zypper	zypper	zypper --non-interactive remove starship
 apk	apk	apk del starship
 xbps	xbps-remove	xbps-remove -y starship
