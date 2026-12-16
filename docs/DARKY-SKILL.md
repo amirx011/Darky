@@ -196,9 +196,9 @@ Darky/
   paste.
 - OSC 52 is opt-in (`Config.allow_osc52` / `allowOsc52`, default `false`);
   clipboard writes happen only when enabled.
-- DnD: `DragEntered` prefetches into `pending_drop`, paths are sent only on
+- DnD: `DropState` keeps `DragEntered` data pending, paths are sent only on
   `DragDropped` (or a late data-transfer event after a recorded drop), and
-  `DragLeft`/`DragEntered` clear stale data.
+  `DragLeft`/`DragEntered` clear stale data; unit-tested.
 - Panes: `Ctrl+Shift+D/E` to split, `Ctrl+Alt+Arrow` to focus, drag divider
   to resize, collapse tree on pane close.
 - Session: `save_session` on layout change/exit; `restore_session` only when
@@ -305,7 +305,7 @@ Rules:
 | # | Bug | Fix / current guard |
 | --- | --- | --- |
 | 31 | `Globals` uniform layout differed between quad/image/composite shaders | One `Globals { screen, radius, _pad }` layout in all three; `globals_uniform` writes `[w, h, radius, 0]`; shader/uniform tests |
-| 32 | DnD paths were sent on `DragEntered` / before a real drop | `pending_drop` prefetch, send only on `DragDropped` (or late transfer after `dnd_dropped`), clear on `DragLeft`/new enter |
+| 32 | DnD paths were sent on `DragEntered` / before a real drop | `DropState` prefetch, send only on `DragDropped` (or late transfer after a recorded drop), clear on `DragLeft`/new enter; `drop_paths_wait_for_real_drop` test |
 | 33 | CSI 3J restore-scroll undid new output | `restore_scroll_after_feed` guard checks `scrolled_lines`/`scroll_offset`; regression test |
 | 34 | RTL settings panel overlapped terminal, sliders/close used LTR x | `panel_and_term_rects` (term.x = settings_w in RTL), slider uses `inner_x`, close hitbox fixed; RTL test |
 | 35 | Image ids keyed by 32-bit id collided across tabs; missing image clip; settings backdrop in wrong pass | 64-bit key `((tab << 32) \| image.id)`, 64-bit renderer map, per-instance clip + `discard`; settings background drawn in UI pass; `exclude_tip` removed |
@@ -351,13 +351,13 @@ Rules:
 | Stage 2 | `ccad845`, `8bbea86` | persistent buffers, text cache, XTGETTCAP, DECSLRM, negative z, hot reload | 35 emulator tests |
 | Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
 | Docs | `ac31109` | engineering skill and references | - |
-| Stage 4 | this commit | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap | 75 workspace tests |
+| Stage 4 | `40a68c6` + follow-up | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap | 76 workspace tests |
 
 Final validation (Stage 4):
 
 ```text
-cargo test --workspace --offline                             OK  75 tests
-  darky-app 21 . darky-core 6 . darky-render 8 . darky-term 40
+cargo test --workspace --offline                             OK  76 tests
+  darky-app 22 . darky-core 6 . darky-render 8 . darky-term 40
 bash -n scripts/*.sh packaging/*.sh tests/run.sh              OK
 bash tests/run.sh (temporary HOME)                           OK
 headless / Wayland smoke with temporary XDG_CONFIG_HOME      OK
@@ -420,7 +420,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Every bug fix has a regression test in the nearest crate.
 - [ ] `cargo fmt --all --check` is green.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
-- [ ] `cargo test --workspace` is green (keep at least the current 75 tests).
+- [ ] `cargo test --workspace` is green (keep at least the current 76 tests).
 - [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.

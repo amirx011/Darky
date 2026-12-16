@@ -397,8 +397,42 @@ struct App {
     palette_filtered: Vec<PaletteCmd>,
     pending_paste: Option<String>,
     dnd_fetch: Option<AsyncRequestSerial>,
-    pending_drop: Option<Vec<String>>,
-    dnd_dropped: bool,
+    drop_state: DropState,
+}
+
+/// Pending drag-and-drop payload. Data prefetched on `DragEntered` stays
+/// pending until `DragDropped`; a data transfer that arrives after the drop
+/// is delivered immediately.
+#[derive(Default)]
+struct DropState {
+    pending: Option<Vec<String>>,
+    dropped: bool,
+}
+
+impl DropState {
+    fn enter(&mut self) {
+        self.pending = None;
+        self.dropped = false;
+    }
+
+    fn drop_pending(&mut self) -> Option<Vec<String>> {
+        self.dropped = true;
+        self.pending.take()
+    }
+
+    fn leave(&mut self) {
+        self.pending = None;
+        self.dropped = false;
+    }
+
+    fn data(&mut self, paths: Vec<String>) -> Option<Vec<String>> {
+        if self.dropped {
+            Some(paths)
+        } else {
+            self.pending = Some(paths);
+            None
+        }
+    }
 }
 
 fn new_tab_size(
@@ -600,8 +634,7 @@ impl App {
             palette_filtered: Vec::new(),
             pending_paste: None,
             dnd_fetch: None,
-            pending_drop: None,
-            dnd_dropped: false,
+            drop_state: DropState::default(),
         }
     }
 
@@ -3545,8 +3578,7 @@ impl ApplicationHandler for App {
                 self.handle_wheel(delta, x, y);
             }
             WindowEvent::DragEntered { id, .. } => {
-                self.pending_drop = None;
-                self.dnd_dropped = false;
+                self.drop_state.enter();
                 let Ok(transfer) = event_loop.data_transfer(id) else {
                     return;
                 };
@@ -3566,15 +3598,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::DragDropped { .. } => {
-                self.dnd_dropped = true;
-                if let Some(paths) = self.pending_drop.take() {
+                if let Some(paths) = self.drop_state.drop_pending() {
                     self.drop_paths(paths);
                 }
             }
             WindowEvent::DragLeft { .. } => {
                 self.dnd_fetch = None;
-                self.pending_drop = None;
-                self.dnd_dropped = false;
+                self.drop_state.leave();
             }
             WindowEvent::DataTransferReceived { serial, value, .. } => {
                 if self.dnd_fetch != Some(serial) {
@@ -3600,10 +3630,8 @@ impl ApplicationHandler for App {
                     },
                     _ => Vec::new(),
                 };
-                if self.dnd_dropped {
+                if let Some(paths) = self.drop_state.data(paths) {
                     self.drop_paths(paths);
-                } else {
-                    self.pending_drop = Some(paths);
                 }
             }
             _ => {}
@@ -4668,6 +4696,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_paths_wait_for_real_drop() {
+        let mut state = DropState::default();
+        state.enter();
+        // Data arriving during hover is only prefetched, never sent.
+        assert_eq!(state.data(vec!["/tmp/a".into()]), None);
+        assert_eq!(state.drop_pending(), Some(vec!["/tmp/a".into()]));
+        // Data that arrives late (after DragDropped) is delivered directly.
+        assert_eq!(
+            state.data(vec!["/tmp/b".into()]),
+            Some(vec!["/tmp/b".into()])
+        );
+        // Leaving or re-entering discards stale pending data and drop state.
+        state.enter();
+        assert_eq!(state.data(vec!["/tmp/stale".into()]), None);
+        state.leave();
+        assert_eq!(state.data(vec!["/tmp/c".into()]), None);
+        assert_eq!(state.drop_pending(), Some(vec!["/tmp/c".into()]));
+        state.enter();
+        // A fresh drag drops exactly once and never replays the payload.
+        assert_eq!(state.data(vec!["/tmp/d".into()]), None);
+        assert_eq!(state.drop_pending(), Some(vec!["/tmp/d".into()]));
+        assert_eq!(state.drop_pending(), None);
+    }
 
     #[test]
     fn paste_cannot_escape_bracketed_mode() {

@@ -121,11 +121,11 @@ resulting change is persisted with the debounced config writer.
   order, aliases and the `Ctrl+Shift+=` form of zoom-in.
 - **Drag and drop** accepts URI lists (`file://` URIs decoded and percent-
   unescaped) or plain-text paths that exist on disk, shell-quotes each path
-  with single quotes, and sends them to the active pane's PTY. `DragEntered`
-  only prefetches into `pending_drop`; paths are sent on `DragDropped` (or a
-  late `DataTransferReceived` after an already-recorded drop), and
-  `DragLeft`/`DragEntered` clear stale pending data. `winit` is pinned to
-  `=0.31.0-beta.5` for this DnD API.
+  with single quotes, and sends them to the active pane's PTY. A small
+  `DropState` machine keeps `DragEntered` data pending; paths are sent on
+  `DragDropped` (or a late `DataTransferReceived` after an already-recorded
+  drop), and `DragLeft`/`DragEntered` clear stale pending data. `winit` is
+  pinned to `=0.31.0-beta.5` for this DnD API.
 - **OSC 52 clipboard writes are opt-in** (`allowOsc52`, default `false`):
   the emulator records the requested text, and the app only writes it to the
   system clipboard when the setting is enabled.

@@ -602,7 +602,7 @@ one-time config backup.
 # Fast type check of every crate
 cargo check --workspace
 
-# All workspace tests: emulator (40), renderer (8), app (21), core (6), legacy
+# All workspace tests: emulator (40), renderer (8), app (22), core (6), legacy
 cargo test --workspace --locked
 
 # Run the app in development (debug profile)
