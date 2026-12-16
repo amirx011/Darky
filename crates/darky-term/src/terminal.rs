@@ -349,7 +349,9 @@ impl Terminal {
 
     /// Convert an absolute row back to a viewport row, if it is visible.
     pub fn viewport_row(&self, absolute: usize) -> Option<usize> {
-        let top = self.scrolled_lines.saturating_sub(self.scroll_offset as u64);
+        let top = self
+            .scrolled_lines
+            .saturating_sub(self.scroll_offset as u64);
         let absolute = absolute as u64;
         absolute
             .checked_sub(top)
@@ -807,15 +809,7 @@ impl Terminal {
                     let cols = self.cols;
                     self.primary.lines.insert(bottom, Line::new(cols, &pen));
                 } else {
-                    scroll_region_up(
-                        &mut self.primary.lines,
-                        top,
-                        bottom,
-                        1,
-                        &pen,
-                        left,
-                        right,
-                    );
+                    scroll_region_up(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
                 }
             }
         }
@@ -835,15 +829,7 @@ impl Terminal {
             scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen, left, right);
         } else {
             for _ in 0..count {
-                scroll_region_down(
-                    &mut self.primary.lines,
-                    top,
-                    bottom,
-                    1,
-                    &pen,
-                    left,
-                    right,
-                );
+                scroll_region_down(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
             }
         }
         self.dirty = true;
@@ -1408,15 +1394,7 @@ impl Terminal {
                 let pen = self.erase_pen();
                 let screen = self.active_screen_mut();
                 if y >= top && y <= bottom {
-                    scroll_region_down(
-                        &mut screen.lines,
-                        y,
-                        bottom,
-                        count,
-                        &pen,
-                        left,
-                        right,
-                    );
+                    scroll_region_down(&mut screen.lines, y, bottom, count, &pen, left, right);
                 }
                 self.active_screen_mut().cursor_x = left;
                 self.active_screen_mut().wrap_next = false;
@@ -2394,8 +2372,41 @@ fn normalize_wide(line: &mut Line, pen: &Pen) {
     }
 }
 
+fn copy_line_segment(
+    dst: &mut Line,
+    src_cells: &[Cell],
+    src_wrapped: bool,
+    left: usize,
+    right: usize,
+    pen: &Pen,
+) {
+    let width = dst.cells.len().min(src_cells.len());
+    let full_width = left == 0 && right >= width;
+    let left = left.min(width);
+    let right = right.min(width);
+    dst.cells[left..right].clone_from_slice(&src_cells[left..right]);
+    if full_width {
+        dst.wrapped = src_wrapped;
+    }
+    normalize_wide(dst, pen);
+}
+
+fn blank_line_segment(line: &mut Line, left: usize, right: usize, pen: &Pen) {
+    let width = line.cells.len();
+    let full_width = left == 0 && right >= width;
+    let left = left.min(width);
+    let right = right.min(width);
+    for cell in &mut line.cells[left..right] {
+        *cell = Cell::blank(pen);
+    }
+    if full_width {
+        line.wrapped = false;
+    }
+    normalize_wide(line, pen);
+}
+
 fn scroll_region_up(
-    lines: &mut Vec<Line>,
+    lines: &mut [Line],
     top: usize,
     bottom: usize,
     count: usize,
@@ -2411,40 +2422,23 @@ fn scroll_region_up(
     if count == 0 {
         return;
     }
-    for y in top..=bottom.saturating_sub(count) {
-        let src = y + count;
-        if src >= rows {
-            continue;
-        }
-        let width = lines[y].cells.len().min(lines[src].cells.len());
-        let full_width = left == 0 && right >= width;
-        let left = left.min(width);
-        let right = right.min(width);
-        let slice: Vec<Cell> = lines[src].cells[left..right].to_vec();
-        lines[y].cells[left..right].clone_from_slice(&slice);
-        if full_width {
-            lines[y].wrapped = lines[src].wrapped;
-        }
-        normalize_wide(&mut lines[y], pen);
+    // Snapshot the source rows so overlapping shifts cannot clobber them.
+    let sources: Vec<(Vec<Cell>, bool)> = lines[top + count..=bottom]
+        .iter()
+        .map(|line| (line.cells.clone(), line.wrapped))
+        .collect();
+    for (dst, (src_cells, src_wrapped)) in
+        lines[top..=bottom - count].iter_mut().zip(sources.iter())
+    {
+        copy_line_segment(dst, src_cells, *src_wrapped, left, right, pen);
     }
-    let start_blank = bottom + 1 - count;
-    for y in start_blank..=bottom {
-        let width = lines[y].cells.len();
-        let full_width = left == 0 && right >= width;
-        let left = left.min(width);
-        let right = right.min(width);
-        for cell in &mut lines[y].cells[left..right] {
-            *cell = Cell::blank(pen);
-        }
-        if full_width {
-            lines[y].wrapped = false;
-        }
-        normalize_wide(&mut lines[y], pen);
+    for line in &mut lines[bottom + 1 - count..=bottom] {
+        blank_line_segment(line, left, right, pen);
     }
 }
 
 fn scroll_region_down(
-    lines: &mut Vec<Line>,
+    lines: &mut [Line],
     top: usize,
     bottom: usize,
     count: usize,
@@ -2460,31 +2454,17 @@ fn scroll_region_down(
     if count == 0 {
         return;
     }
-    for y in (top + count..=bottom).rev() {
-        let src = y - count;
-        let width = lines[y].cells.len().min(lines[src].cells.len());
-        let full_width = left == 0 && right >= width;
-        let left = left.min(width);
-        let right = right.min(width);
-        let slice: Vec<Cell> = lines[src].cells[left..right].to_vec();
-        lines[y].cells[left..right].clone_from_slice(&slice);
-        if full_width {
-            lines[y].wrapped = lines[src].wrapped;
-        }
-        normalize_wide(&mut lines[y], pen);
+    let sources: Vec<(Vec<Cell>, bool)> = lines[top..=bottom - count]
+        .iter()
+        .map(|line| (line.cells.clone(), line.wrapped))
+        .collect();
+    for (dst, (src_cells, src_wrapped)) in
+        lines[top + count..=bottom].iter_mut().zip(sources.iter())
+    {
+        copy_line_segment(dst, src_cells, *src_wrapped, left, right, pen);
     }
-    for y in top..top + count {
-        let width = lines[y].cells.len();
-        let full_width = left == 0 && right >= width;
-        let left = left.min(width);
-        let right = right.min(width);
-        for cell in &mut lines[y].cells[left..right] {
-            *cell = Cell::blank(pen);
-        }
-        if full_width {
-            lines[y].wrapped = false;
-        }
-        normalize_wide(&mut lines[y], pen);
+    for line in &mut lines[top..top + count] {
+        blank_line_segment(line, left, right, pen);
     }
 }
 

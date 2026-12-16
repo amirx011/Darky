@@ -351,23 +351,26 @@ Rules:
 | Stage 2 | `ccad845`, `8bbea86` | persistent buffers, text cache, XTGETTCAP, DECSLRM, negative z, hot reload | 35 emulator tests |
 | Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
 | Docs | `ac31109` | engineering skill and references | - |
-| Stage 4 | `40a68c6` + follow-up | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap | 76 workspace tests |
+| Stage 4 | `40a68c6`, `0cc446a` + formatting/lint follow-up | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap | 76 workspace tests |
 
 Final validation (Stage 4):
 
 ```text
-cargo test --workspace --offline                             OK  76 tests
+cargo fmt --all --check                                        OK
+cargo clippy --workspace --all-targets --offline -- -D warnings OK
+cargo test --workspace --offline                              OK  76 tests
   darky-app 22 . darky-core 6 . darky-render 8 . darky-term 40
-bash -n scripts/*.sh packaging/*.sh tests/run.sh              OK
-bash tests/run.sh (temporary HOME)                           OK
-headless / Wayland smoke with temporary XDG_CONFIG_HOME      OK
+shellcheck -S warning -x -f gcc <scripts/packaging>           OK
+shellcheck -S error -x -f gcc <debian/arch/tests>             OK
+bash -n scripts/*.sh packaging/*.sh tests/run.sh               OK
+bash tests/run.sh (temporary HOME)                            OK
+headless / Wayland smoke with temporary XDG_CONFIG_HOME       OK
 ```
 
-On this machine `cargo fmt`, `cargo clippy`, `rustup` and `shellcheck` were
-not installed, so formatting/lint/shell-check could not be run locally; the
-gates above (workspace tests, `bash -n`, shell/installer tests, smoke) were
-executed instead. Re-run fmt/clippy/shellcheck in CI or on a machine that has
-them before release.
+The formatting, lint and shell-check tools were installed under
+`~/.local/bin` from the matching Fedora 45 packages (`rustfmt`, `clippy`,
+`ShellCheck`) the first time these gates were run; `shellcheck` checks the
+same two command sets as CI.
 
 Release note: these three stages are on `main` after 0.2.1 while `VERSION`
 is still `0.2.1`. Bump the version and create a new tag before the next

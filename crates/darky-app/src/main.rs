@@ -1776,7 +1776,8 @@ impl App {
         let active_id = active_tab.id;
         let group = active_tab.group;
         let cwd = active_tab.cwd.clone();
-        let (cols, rows) = split_pane_size(active_tab.terminal.cols, active_tab.terminal.rows, axis);
+        let (cols, rows) =
+            split_pane_size(active_tab.terminal.cols, active_tab.terminal.rows, axis);
         let cwd_opt = if std::path::Path::new(&cwd).is_dir() {
             Some(cwd)
         } else {
@@ -3317,11 +3318,8 @@ impl App {
             builder.build();
         }
 
-        let mut images: Vec<(u64, &Image)> = self
-            .logos
-            .iter()
-            .map(|img| (img.id as u64, img))
-            .collect();
+        let mut images: Vec<(u64, &Image)> =
+            self.logos.iter().map(|img| (img.id as u64, img)).collect();
         for &(tab_id, _) in &self.last_panes {
             if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
                 for (id, img) in &tab.terminal.graphics.images {
@@ -5069,7 +5067,6 @@ mod tests {
         assert_eq!(urls, vec!["https://example.com/x"]);
     }
 
-
     #[test]
     fn osc52_is_opt_in() {
         let requests = vec![b"clip".to_vec(), vec![0xff, 0xfe]];
@@ -5079,14 +5076,10 @@ mod tests {
 
     #[test]
     fn split_and_new_tab_use_active_pane_dimensions() {
-        assert_eq!(
-            split_pane_size(80, 24, SplitAxis::Columns),
-            (40, 24)
-        );
+        assert_eq!(split_pane_size(80, 24, SplitAxis::Columns), (40, 24));
         assert_eq!(split_pane_size(80, 24, SplitAxis::Rows), (80, 12));
         assert_eq!(new_tab_size(Some((30, 10)), 100, 50), (30, 10));
         assert_eq!(new_tab_size(None, 100, 50), (100, 50));
         assert_eq!(new_tab_size(Some((1, 0)), 100, 50), (2, 2));
     }
-
 }

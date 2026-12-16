@@ -1539,8 +1539,8 @@ impl<'a> FrameBuilder<'a> {
                     };
                     let matches = self.overlays.search_matches;
                     let row_start = matches.partition_point(|m| m.abs_row < abs_row);
-                    let row_end = row_start
-                        + matches[row_start..].partition_point(|m| m.abs_row <= abs_row);
+                    let row_end =
+                        row_start + matches[row_start..].partition_point(|m| m.abs_row <= abs_row);
                     for (offset, m) in matches[row_start..row_end].iter().enumerate() {
                         if col_i >= m.start && col_i < m.end {
                             let mi = row_start + offset;
@@ -2138,13 +2138,7 @@ impl<'a> FrameBuilder<'a> {
         let c_bg = self.colors.panel_bg;
         let panel_alpha = if self.colors.light { 0.88 } else { 0.82 };
         self.quad_clip = None;
-        self.quad(
-            panel.x,
-            panel.y,
-            panel.w,
-            panel.h,
-            col(c_bg, panel_alpha),
-        );
+        self.quad(panel.x, panel.y, panel.w, panel.h, col(c_bg, panel_alpha));
         let border_x = if self.layout.rtl {
             panel.right() - 1.0 * s
         } else {

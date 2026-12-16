@@ -378,13 +378,9 @@ mod tests {
         assert!(!parsed.confirm_paste);
         assert!(parsed.allow_osc52);
         assert!(!Config::defaults(&p).allow_osc52);
-        let unknown = Config::from_json(
-            r#"{"theme":"blue","futureKey":{"nested":true}}"#,
-            &p,
-        );
-        let merged = unknown.to_json_merged(Some(
-            r#"{"theme":"blue","futureKey":{"nested":true}}"#,
-        ));
+        let unknown = Config::from_json(r#"{"theme":"blue","futureKey":{"nested":true}}"#, &p);
+        let merged =
+            unknown.to_json_merged(Some(r#"{"theme":"blue","futureKey":{"nested":true}}"#));
         assert!(merged.contains("futureKey"), "{merged}");
         assert_eq!(parsed.keybindings.len(), cfg.keybindings.len());
         // Unknown actions and empty shortcuts are ignored.
