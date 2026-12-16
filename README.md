@@ -45,6 +45,9 @@ Darky 0.2 is a packaged native Linux app:
 ### Native GPU rendering
 
 - Custom WGSL renderer using `wgpu` 30 with a `glyphon` text pass
+- Crisp hinted text on a pixel-snapped grid with medium-weight (500) glyphs;
+  the UI font automatically prefers Inter, Adwaita Sans, Noto Sans, Cantarell
+  or Open Sans when installed
 - Offscreen sRGB render target composited to the window with opacity and
   rounded corners; glass, matte and solid surface looks
 - Selectable monospace families: `JetBrainsMono Nerd Font`, `JetBrains Mono`

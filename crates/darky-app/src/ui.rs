@@ -247,6 +247,14 @@ fn panel_and_term_rects(
     (settings_overlay, panel, term)
 }
 
+/// Snap the layout font size and cell height to physical pixels so glyphs
+/// and cell backgrounds share one crisp grid at every DPI scale.
+fn snapped_layout_metrics(font_size: f32, scale: f32, line_height: f32) -> (f32, f32) {
+    let font_px = (font_size * scale).round().max(6.0);
+    let cell_h = (font_px * line_height).round().max(font_px);
+    (font_px, cell_h)
+}
+
 pub fn compute_layout(
     renderer: &mut Renderer,
     width: f32,
@@ -257,14 +265,13 @@ pub fn compute_layout(
     rtl: bool,
 ) -> Layout {
     let topbar_h = 44.0 * scale;
-    let font_px = (config.font_size * scale).max(6.0);
+    let (font_px, cell_h) = snapped_layout_metrics(config.font_size, scale, config.line_height);
     let probe = renderer.measure_text("M", FontFamily::Mono, font_px);
     let cell_w = if probe.is_finite() && probe > 0.0 {
-        probe
+        probe.ceil()
     } else {
         font_px * 0.6
     };
-    let cell_h = font_px * config.line_height;
     let pad = config.padding * scale;
     let (settings_overlay, panel, term) =
         panel_and_term_rects(width, height, scale, settings_open, rtl);
@@ -3192,6 +3199,15 @@ impl<'a> FrameBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_layout_metrics_snap_to_physical_pixels() {
+        assert_eq!(snapped_layout_metrics(13.0, 1.0, 1.2), (13.0, 16.0));
+        assert_eq!(snapped_layout_metrics(13.0, 1.25, 1.2), (16.0, 19.0));
+        assert_eq!(snapped_layout_metrics(22.0, 1.0, 1.2), (22.0, 26.0));
+        // Tiny or invalid sizes still keep a readable minimum cell height.
+        assert_eq!(snapped_layout_metrics(2.0, 1.0, 1.2), (6.0, 7.0));
+    }
 
     #[test]
     fn rtl_settings_panel_does_not_overlap_terminal() {

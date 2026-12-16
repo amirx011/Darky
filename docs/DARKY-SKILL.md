@@ -315,6 +315,7 @@ Rules:
 | 39 | Measure cache ignored font family and grew unbounded; shaping cache and image placements unbounded; split/new tab used wrong pane size; URL paren trim and unsafe paste bypasses | Font-keyed 4096 measure cache, 2048 shaped hard cap, 1024 Kitty placements (oldest evicted), `split_pane_size`/`new_tab_size`, balanced URL trimming, `is_unsafe_paste` separator/pipe checks, reap drops fds first and validates PID; tests |
 | 40 | OSC 52 wrote the system clipboard unconditionally | Opt-in `allowOsc52` (default `false`), unknown config keys still preserved; roundtrip test |
 | 41 | Kitty placements grew without limit | `MAX_PLACEMENTS = 1024`, oldest evicted first; test |
+| 42 | Text looked thin/blurry at 13 px and UI used dated DejaVu Sans | Horizontal hinting + pixel-snapped font/line/text coordinates, medium 500 weight, modern UI font fallback chain; layout/renderer tests |
 
 ### Small but important guards
 
@@ -351,15 +352,15 @@ Rules:
 | Stage 2 | `ccad845`, `8bbea86` | persistent buffers, text cache, XTGETTCAP, DECSLRM, negative z, hot reload | 35 emulator tests |
 | Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
 | Docs | `ac31109` | engineering skill and references | - |
-| Stage 4 | `40a68c6`, `0cc446a` + formatting/lint follow-up | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap | 76 workspace tests |
+| Stage 4 | `40a68c6`, `0cc446a` + follow-ups | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap, text quality | 79 workspace tests |
 
 Final validation (Stage 4):
 
 ```text
 cargo fmt --all --check                                        OK
 cargo clippy --workspace --all-targets --offline -- -D warnings OK
-cargo test --workspace --offline                              OK  76 tests
-  darky-app 22 . darky-core 6 . darky-render 8 . darky-term 40
+cargo test --workspace --offline                              OK  79 tests
+  darky-app 23 . darky-core 6 . darky-render 10 . darky-term 40
 shellcheck -S warning -x -f gcc <scripts/packaging>           OK
 shellcheck -S error -x -f gcc <debian/arch/tests>             OK
 bash -n scripts/*.sh packaging/*.sh tests/run.sh               OK
@@ -423,7 +424,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Every bug fix has a regression test in the nearest crate.
 - [ ] `cargo fmt --all --check` is green.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
-- [ ] `cargo test --workspace` is green (keep at least the current 76 tests).
+- [ ] `cargo test --workspace` is green (keep at least the current 79 tests).
 - [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.

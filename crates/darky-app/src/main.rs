@@ -3460,7 +3460,6 @@ impl ApplicationHandler for App {
         );
         let mut renderer = Renderer::new(&device, &queue, config.format);
         renderer.mono_family = effective_mono(&self.config);
-        renderer.ui_family = "DejaVu Sans".to_string();
 
         self.window_id = Some(window_id);
         self.window = Some(window);

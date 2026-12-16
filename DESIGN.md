@@ -41,7 +41,12 @@ colour, weight, italic, script class, font), stale entries are swept
 periodically and the cache is hard-capped at 2048 entries, so scrolling,
 blinking and output bursts do not re-shape unchanged text or grow without
 bound. Glyph measurement is cached per font family (mono/UI) up to 4096
-entries.
+entries. Text shaping enables horizontal hinting (`Hinting::Enabled`), shapes
+at medium weight (500, bold 700), and snaps physical font sizes, line heights
+and text origins to whole pixels; the cell grid uses the same snapped font
+size and rounded cell height. The UI font is chosen at startup from the first
+installed family in Inter, Adwaita Sans, Noto Sans, Cantarell, Open Sans,
+DejaVu Sans.
 
 All fullscreen passes share one `Globals` uniform layout
 `[screen_w, screen_h, radius, 0.0]`; image instances carry `image_id` as a

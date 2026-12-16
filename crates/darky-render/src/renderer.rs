@@ -6,8 +6,9 @@ use crate::scene::{FontFamily, Quad, Scene, TextItem};
 use crate::shaders::{COMPOSITE_WGSL, IMAGE_WGSL, QUAD_WGSL};
 use darky_term::Image;
 use glyphon::{
-    Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, Style,
-    SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
+    cosmic_text::Hinting, Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution,
+    Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
+    Wrap,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -219,6 +220,46 @@ fn quad_instance(quad: Quad) -> QuadInstance {
     }
 }
 
+/// Snap a physical-pixel text metric so hinting and glyph positions stay on
+/// the pixel grid instead of blurring across fractional coordinates.
+fn snap_px(value: f32) -> f32 {
+    if value.is_finite() {
+        value.round().max(1.0)
+    } else {
+        1.0
+    }
+}
+
+fn snap_coord(value: f32) -> f32 {
+    if value.is_finite() {
+        value.round()
+    } else {
+        0.0
+    }
+}
+
+const UI_FONT_CANDIDATES: &[&str] = &[
+    "Inter",
+    "Adwaita Sans",
+    "Noto Sans",
+    "Cantarell",
+    "Open Sans",
+    "DejaVu Sans",
+];
+
+fn pick_installed_ui_font(font_system: &FontSystem) -> String {
+    UI_FONT_CANDIDATES
+        .iter()
+        .find(|name| {
+            font_system
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(family, _)| family == *name))
+        })
+        .map(|name| (*name).to_string())
+        .unwrap_or_else(|| "DejaVu Sans".to_string())
+}
+
 fn glyphon_color(color: [f32; 4]) -> Color {
     // glyphon (ColorMode::Accurate) expects sRGB input and converts itself.
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -247,10 +288,12 @@ fn shape_items(
             FontFamily::Mono => (mono_name, mono_installed),
             FontFamily::Ui => (ui_name, ui_installed),
         };
+        let font_size = snap_px(item.font_size);
+        let line_height = snap_px(item.line_height.max(font_size));
         let key = ShapedKey {
             family: family_name.to_string(),
-            font_size_bits: item.font_size.to_bits(),
-            line_height_bits: item.line_height.to_bits(),
+            font_size_bits: font_size.to_bits(),
+            line_height_bits: line_height.to_bits(),
             width_bits: item.width.map(f32::to_bits),
             spans: item
                 .spans
@@ -267,20 +310,24 @@ fn shape_items(
             entry.last_used = frame;
         } else {
             let family = pick_family(family_name, installed, item.family == FontFamily::Mono);
-            let metrics = Metrics::new(item.font_size, item.line_height);
+            let metrics = Metrics::new(font_size, line_height);
             let mut buffer = Buffer::new(font_system, metrics);
+            buffer.set_hinting(Hinting::Enabled);
             buffer.set_wrap(Wrap::None);
             if let Some(w) = item.width {
                 buffer.set_size(Some(w), None);
             } else {
                 buffer.set_size(None, None);
             }
-            let default_attrs = Attrs::new().family(family);
+            let default_attrs = Attrs::new().family(family).weight(Weight(500));
             let spans: Vec<(&str, Attrs)> = item
                 .spans
                 .iter()
                 .map(|span| {
-                    let mut attrs = Attrs::new().family(family).color(glyphon_color(span.color));
+                    let mut attrs = Attrs::new()
+                        .family(family)
+                        .weight(Weight(500))
+                        .color(glyphon_color(span.color));
                     if span.bold {
                         attrs = attrs.weight(Weight(700));
                     }
@@ -320,8 +367,8 @@ fn build_text_areas<'a>(
             let clip = item.clip.unwrap_or((0.0, 0.0, width as f32, height as f32));
             Some(TextArea {
                 buffer: &entry.buffer,
-                left: item.x,
-                top: item.y,
+                left: snap_coord(item.x),
+                top: snap_coord(item.y),
                 scale: 1.0,
                 bounds: TextBounds {
                     left: clip.0.max(0.0) as i32,
@@ -596,6 +643,7 @@ impl Renderer {
         });
 
         let font_system = FontSystem::new();
+        let ui_family = pick_installed_ui_font(&font_system);
         let swash_cache = SwashCache::new();
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
@@ -624,8 +672,8 @@ impl Renderer {
             ui_text_renderer,
             offscreen: None,
             images: HashMap::new(),
-            mono_family: "JetBrainsMono Nerd Font".to_string(),
-            ui_family: "DejaVu Sans".to_string(),
+            mono_family: "JetBrains Mono".to_string(),
+            ui_family,
             installed_cache: HashMap::new(),
             quad_buffer: GrowBuffer::new(device, "darky quad instances", BufferUsages::VERTEX),
             ui_quad_buffer: GrowBuffer::new(
@@ -788,13 +836,17 @@ impl Renderer {
             FontFamily::Ui => &ui,
         };
         let installed = self.is_installed(family_name);
-        let attrs = Attrs::new().family(pick_family(
-            family_name,
-            installed,
-            family == FontFamily::Mono,
-        ));
-        let metrics = Metrics::new(font_size, font_size * 1.35);
+        let attrs = Attrs::new()
+            .family(pick_family(
+                family_name,
+                installed,
+                family == FontFamily::Mono,
+            ))
+            .weight(Weight(500));
+        let font_size = snap_px(font_size);
+        let metrics = Metrics::new(font_size, snap_px(font_size * 1.35));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_hinting(Hinting::Enabled);
         buffer.set_wrap(Wrap::None);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -807,9 +859,13 @@ impl Renderer {
     /// Measure the advance width of a single glyph (used for the terminal cell).
     pub fn measure_cell(&mut self, mono_family: &str, font_size: f32) -> (f32, f32) {
         let installed = self.is_installed(mono_family);
-        let attrs = Attrs::new().family(pick_family(mono_family, installed, true));
-        let metrics = Metrics::new(font_size, font_size * 1.2);
+        let attrs = Attrs::new()
+            .family(pick_family(mono_family, installed, true))
+            .weight(Weight(500));
+        let font_size = snap_px(font_size);
+        let metrics = Metrics::new(font_size, snap_px(font_size * 1.2));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_hinting(Hinting::Enabled);
         buffer.set_wrap(Wrap::None);
         buffer.set_text("M", &attrs, Shaping::Basic, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
@@ -1230,6 +1286,24 @@ fn globals_uniform(width: u32, height: u32, radius: f32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_metrics_snap_to_physical_pixels() {
+        assert_eq!(snap_px(13.2), 13.0);
+        assert_eq!(snap_px(13.6), 14.0);
+        assert_eq!(snap_px(0.1), 1.0);
+        assert_eq!(snap_px(f32::NAN), 1.0);
+        assert_eq!(snap_coord(14.4), 14.0);
+        assert_eq!(snap_coord(14.6), 15.0);
+        assert_eq!(snap_coord(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn ui_font_candidates_are_ordered_by_preference() {
+        assert_eq!(UI_FONT_CANDIDATES[0], "Inter");
+        assert!(UI_FONT_CANDIDATES.contains(&"Adwaita Sans"));
+        assert!(UI_FONT_CANDIDATES.contains(&"Noto Sans"));
+    }
 
     #[test]
     fn globals_uniform_matches_shader_layout() {
