@@ -1,0 +1,38 @@
+# shellcheck shell=bash
+# Template file for 'darky'
+pkgname=darky
+version=0.2.1
+revision=1
+build_style=cargo
+make_build_args="--package darky"
+make_install_args="--path crates/darky-app"
+hostmakedepends="pkg-config"
+makedepends="MesaLib-devel Vulkan-Headers vulkan-loader-devel fontconfig-devel freetype-devel
+ libX11-devel libXcursor-devel libXi-devel libXrandr-devel libxcb-devel libxkbcommon-devel
+ wayland-devel wayland-protocols"
+depends="libwayland-client libwayland-egl libxkbcommon libxkbcommon-x11 libxcb libX11
+ libXcursor libXi libXrandr vulkan-loader mesa fontconfig freetype hicolor-icon-theme"
+short_desc="Native GPU terminal with themes, tabs and matte glass"
+maintainer="amirx011 <amirx011@users.noreply.github.com>"
+license="MIT"
+homepage="https://github.com/amirx011/Darky"
+changelog="https://github.com/amirx011/Darky/commits/main"
+distfiles="https://github.com/amirx011/Darky/archive/refs/tags/v${version}.tar.gz"
+# Refresh with `xbps-src update-check` (or sha256sum of the tag archive) when
+# bumping the version.
+checksum=e5047ff676c58a1fd7de5c6eef7cf79295c4e2e47507d6b6838dcff33b8719a7
+
+post_install() {
+	vlicense LICENSE
+	vdoc README.md
+	vinstall packaging/common/dev.darky.Darky.metainfo.xml 644 usr/share/metainfo
+	mkdir -p "${DESTDIR}/usr/share/applications"
+	sed 's|@EXEC@|/usr/bin/darky|g' packaging/common/darky.desktop.in \
+		> "${DESTDIR}/usr/share/applications/darky.desktop"
+	chmod 644 "${DESTDIR}/usr/share/applications/darky.desktop"
+	local size
+	for size in 32 48 128 256 512; do
+		vinstall "assets/icons/${size}x${size}.png" 644 \
+			"usr/share/icons/hicolor/${size}x${size}/apps" darky.png
+	done
+}

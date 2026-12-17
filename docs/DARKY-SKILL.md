@@ -7,7 +7,7 @@ description: >
 metadata:
   project: Darky
   version: 0.2.1
-  head_commit: 37827f6
+  head_commit: a69d98b
   updated: 2026-12-17
 ---
 
@@ -66,6 +66,11 @@ This document keeps three things together:
 - **VERSION and tags:** version changes only through
   `scripts/bump-version.sh`. Tag/release only when `VERSION` matches every
   manifest. Never overwrite an existing GitHub Release.
+- **Packaging and release workflow:** only `x86_64`, `aarch64` and `armv7l`
+  are supported targets; all ten package formats, the new distro definitions
+  and version checksums go through `packaging/build-packages.sh`. Release
+  publishing runs only on `v*` tag pushes and `workflow_dispatch` — never add
+  a `main` push trigger, and keep the refuse-existing-release guard.
 - **Commits:** author `amirx011 <amirx011@users.noreply.github.com>`, target
   `origin main` at `https://github.com/amirx011/Darky.git`.
 
@@ -140,9 +145,9 @@ Darky/
 │   │   └── src/{pty.rs,config.rs}
 │   └── darky-legacy/           original theme installer (outside the main UI path)
 ├── legacy/                     legacy theme/profile/shell files
-├── packaging/                  deb/rpm/arch/appimage/portable + build output
+├── packaging/                  multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/portable + writers + build output
 ├── scripts/                    bump-version / install / uninstall / gen-icons.py
-├── tests/                      distro fixtures and fake binaries
+├── tests/                      distro fixtures, fake binaries, packaging validator and headless tests
 └── target/                     build output (never committed)
 ```
 
@@ -387,6 +392,17 @@ Rules:
 | 52 | Logo still used traffic-light dots and separate old bat mark | Unified `assets/icon.svg`/`mark.svg` (minimal terminal frame, no dots, redesigned bat + prompt) and `scripts/gen-icons.py` regenerates dock/title bar/splash PNGs |
 | 53 | Pre-rewrite desktop edition was not published or linked | Standalone `amirx011/Darky-legacy` repo with rewritten README; linked from Darky README and in-app settings button (`HitAction::OpenLink`) |
 
+### Stage 7 — multi-architecture packaging and refreshed release workflow
+
+| # | Bug | Fix / current guard |
+| --- | --- | --- |
+| 54 | Packaging only produced x86_64 deb/rpm/arch/AppImage/tarball and source definitions existed for only a few distros | Three-architecture (`x86_64`, `aarch64`, `armv7l`) builder covers `deb`, `rpm`, `arch`, `apk`, `xbps`, `ebuild`/`gpkg`, `eopkg`, `nix`/`nar`, `appimage` and `tarball`; Alpine `APKBUILD`, Void template, Gentoo ebuild, Solus `package.yml` and Nix flake/package added with real source checksums |
+| 55 | AppImage download followed the moving continuous x86_64 tool without verification and could not cross-build | Pinned `appimagetool` 1.9.1 per architecture with SHA256 verification, `qemu-user-static` runner for cross-arch AppImages, explicit `APPIMAGETOOL` wrapper bypass, clear missing-qemu error |
+| 56 | Release workflow triggered on pushes to `main` and refreshed an existing release; only one architecture was built | `release.yml` now runs only on `v*` tags and `workflow_dispatch`, builds all three arches with cross Rust targets/GCC linkers, writes a unified `SHA256SUMS`, disambiguates the three GPKG assets and refuses to overwrite an existing release |
+| 57 | Fastfetch installer downloaded the `amd64` Debian asset unconditionally | `fastfetch_arch`/`fastfetch_deb_url` map `x86_64`/`aarch64`/`armv7l` (and aliases) with unit tests in `extras.rs` |
+| 58 | `bump-version.sh` left the new distro definitions, ebuild filename and checksum reminder stale | Bump updates APKBUILD, Void template, Solus `package.yml` (and tag URL), Nix `package.nix`, renames `packaging/gentoo/darky-<version>.ebuild`, and reminds to refresh source checksums after the tag archive exists |
+| 59 | README screenshots showed the pre-appearance-mode UI and the packaging docs listed only x86_64 | Refreshed all four 980x620 screenshots (dark shell, settings, Persian light RTL, splash), documented every format/arch, options, tool hashes and the tag/dispatch-only release flow |
+
 ### Small but important guards
 
 - `normalize_paste`: `\r\n`/`\n` -> `\r`, strips `ESC` and control
@@ -425,19 +441,22 @@ Rules:
 | Stage 4 | `40a68c6`, `0cc446a` + follow-ups | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap, text quality | 79 workspace tests |
 | Stage 5 | this commit | two-row top bar, darker legacy defaults, theme/Starship dropdowns, shell selector + permission-gated install, overlay render layer, faster settings scroll | 91 workspace tests |
 | Follow-up | working tree | Starship shell init + user-local binary install; vector-drawn title-bar window controls | 97 workspace tests |
-| Stage 6 | this commit | appearance mode (light/dark/system) separated from six colour families, Teal/Rose tables + 12 Starship palettes, Breeze circular window buttons, unified bat-terminal logo + icon pipeline, Darky-legacy repo + links | 101 workspace tests |
+| Stage 6 | `a69d98b` | appearance mode (light/dark/system) separated from six colour families, Teal/Rose tables + 12 Starship palettes, Breeze circular window buttons, unified bat-terminal logo + icon pipeline, Darky-legacy repo + links | 101 workspace tests |
+| Stage 7 | this commit | three-architecture packaging for deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/AppImage/tarball, pure-Python writers, Alpine/Void/Gentoo/Solus/Nix definitions, pinned per-arch appimagetool + qemu cross builds, tag/dispatch-only release matrix, Fastfetch arch mapping, refreshed screenshots and docs | 103 workspace tests |
 
-Final validation (Stage 6):
+Final validation (Stage 7):
 
 ```text
 cargo fmt --all --check                                        OK
 cargo clippy --workspace --all-targets --offline -- -D warnings OK
-cargo test --workspace --offline                              OK  101 tests
-  darky-app 41 . darky-core 6 . darky-render 14 . darky-term 40
+cargo test --workspace --offline                              OK  103 tests
+  darky-app 41 . darky-core 6 . darky-render 14 . darky-term 40 . darky-legacy 2
 shellcheck -S warning -x -f gcc <scripts/packaging>           OK
-shellcheck -S error -x -f gcc <debian/arch/tests>             OK
+shellcheck -S error -x -f gcc <debian/arch/alpine/void/gentoo/tests> OK
 bash -n scripts/*.sh packaging/*.sh tests/run.sh               OK
+python3 -m py_compile packaging/package-writers.py tests/validate_packages.py OK
 bash tests/run.sh (temporary HOME)                            OK
+builder matrix (x86_64/aarch64/armv7l, structural validation) OK
 headless / Wayland smoke with temporary XDG_CONFIG_HOME       OK
 ```
 
@@ -446,9 +465,10 @@ The formatting, lint and shell-check tools were installed under
 `ShellCheck`) the first time these gates were run; `shellcheck` checks the
 same two command sets as CI.
 
-Release note: these three stages are on `main` after 0.2.1 while `VERSION`
-is still `0.2.1`. Bump the version and create a new tag before the next
-release; leave the existing release untouched.
+Release note: these stages are on `main` after 0.2.1 while `VERSION` is still
+`0.2.1`. Bump the version and create a new tag before the next release; leave
+the existing release untouched. The new Alpine/Void/Solus source checksums must
+be refreshed after the new tag archive exists.
 
 ---
 
@@ -497,7 +517,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Every bug fix has a regression test in the nearest crate.
 - [ ] `cargo fmt --all --check` is green.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
-- [ ] `cargo test --workspace` is green (keep at least the current 101 tests).
+- [ ] `cargo test --workspace` is green (keep at least the current 103 tests).
 - [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.
@@ -522,7 +542,8 @@ To test split layout/session restore, place a `session.json` under
 | Input, panes, search, palette, session | `crates/darky-app/src/main.rs` |
 | EN/FA strings | `crates/darky-app/src/i18n.rs` |
 | PTY, config, session | `crates/darky-core/src/{pty.rs,config.rs}` |
-| Packaging/versioning | `packaging/`, `scripts/bump-version.sh`, `VERSION` |
+| Packaging/versioning | `packaging/build-packages.sh`, `packaging/package-writers.py`, per-distro dirs, `scripts/bump-version.sh`, `VERSION` |
+| Packaging tests / release workflow | `tests/test-packaging.sh`, `tests/validate_packages.py`, `.github/workflows/{tests,release}.yml` |
 
 ---
 

@@ -1,0 +1,68 @@
+{ lib
+, rustPlatform
+, pkg-config
+, wayland
+, libxkbcommon
+, xorg
+, vulkan-loader
+, libGL
+, libEGL
+, fontconfig
+, freetype
+, hicolor-icon-theme
+}:
+
+rustPlatform.buildRustPackage rec {
+  pname = "darky";
+  version = "0.2.1";
+
+  src = ../..;
+
+  cargoLock = {
+    lockFile = ../../Cargo.lock;
+  };
+
+  nativeBuildInputs = [ pkg-config ];
+
+  buildInputs = [
+    wayland
+    libxkbcommon
+    xorg.libX11
+    xorg.libXcursor
+    xorg.libXi
+    xorg.libXrandr
+    xorg.libxcb
+    vulkan-loader
+    libGL
+    libEGL
+    fontconfig
+    freetype
+    hicolor-icon-theme
+  ];
+
+  cargoBuildFlags = [ "-p" "darky" ];
+  cargoTestFlags = [ "-p" "darky" ];
+
+  postInstall = ''
+    install -Dm644 packaging/common/dev.darky.Darky.metainfo.xml \
+      "$out/share/metainfo/dev.darky.Darky.metainfo.xml"
+    install -Dm644 README.md "$out/share/doc/darky/README.md"
+    install -Dm644 LICENSE "$out/share/licenses/darky/LICENSE"
+    install -Dm644 packaging/common/darky.desktop.in \
+      "$out/share/applications/darky.desktop"
+    substituteInPlace "$out/share/applications/darky.desktop" \
+      --replace-fail "@EXEC@" "darky"
+    for size in 32 48 128 256 512; do
+      install -Dm644 "assets/icons/''${size}x''${size}.png" \
+        "$out/share/icons/hicolor/''${size}x''${size}/apps/darky.png"
+    done
+  '';
+
+  meta = {
+    description = "Native GPU terminal with themes, tabs and matte glass";
+    homepage = "https://github.com/amirx011/Darky";
+    license = lib.licenses.mit;
+    platforms = lib.platforms.linux;
+    mainProgram = "darky";
+  };
+}

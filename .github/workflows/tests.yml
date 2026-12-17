@@ -21,7 +21,11 @@ jobs:
             packaging/build-packages.sh packaging/portable/install.sh \
             packaging/debian/postinst packaging/debian/postrm \
             packaging/arch/PKGBUILD \
+            packaging/alpine/APKBUILD packaging/void/template \
+            packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
+      - name: Python packaging writer syntax check
+        run: python3 -m py_compile packaging/package-writers.py
       - name: ShellCheck
         run: |
           sudo apt-get update
@@ -32,6 +36,8 @@ jobs:
           shellcheck -S error -x -f gcc \
             packaging/debian/postinst packaging/debian/postrm \
             packaging/arch/PKGBUILD \
+            packaging/alpine/APKBUILD packaging/void/template \
+            packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
 
   unit:
@@ -40,10 +46,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install shells used by tests
+      - name: Install shells and packaging tools used by tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y fish zsh desktop-file-utils
+          sudo apt-get install -y \
+            fish zsh desktop-file-utils \
+            dpkg-dev rpm libarchive-tools zstd file
       - name: Build legacy Rust binary
         run: cargo build --release --locked -p darky-legacy
       - name: Run tests
@@ -136,6 +144,24 @@ jobs:
             image: ghcr.io/void-linux/void-glibc-full:latest
             prep: xbps-install -Sy bash coreutils gawk sed grep
             expect_pm: xbps
+          - name: Gentoo Linux
+            image: gentoo/stage3:latest
+            prep: "true"
+            expect_pm: emerge
+          - name: Solus
+            image: solusio/solus:latest
+            prep: eopkg install -y bash coreutils gawk grep sed || true
+            expect_pm: eopkg
+          - name: NixOS
+            image: nixos/nix:latest
+            prep: >-
+              mkdir -p /usr/bin /usr/local/bin &&
+              ln -sf "$(command -v env)" /usr/bin/env || true;
+              for b in bash sh env basename cat chmod cp mkdir mktemp rm sed grep tail sort tr cut dirname; do
+              p="$(command -v "$b" 2>/dev/null || true)";
+              [ -n "$p" ] && ln -sf "$p" "/usr/local/bin/$b";
+              done
+            expect_pm: nix
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

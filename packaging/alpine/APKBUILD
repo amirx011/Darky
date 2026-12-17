@@ -1,0 +1,83 @@
+# shellcheck shell=bash
+# Maintainer: amirx011 <amirx011@users.noreply.github.com>
+pkgname=darky
+pkgver=0.2.1
+pkgrel=0
+pkgdesc="Native GPU terminal with themes, tabs and matte glass"
+url="https://github.com/amirx011/Darky"
+arch="x86_64 aarch64 armv7"
+license="MIT"
+depends="
+	wayland-libs-client
+	wayland-libs-egl
+	libxkbcommon
+	libxkbcommon-x11
+	libxcb
+	libx11
+	libxcursor
+	libxi
+	libxrandr
+	vulkan-loader
+	mesa-egl
+	mesa-gl
+	fontconfig
+	freetype
+	hicolor-icon-theme
+	"
+makedepends="
+	cargo
+	fontconfig-dev
+	freetype-dev
+	libx11-dev
+	libxcb-dev
+	libxcursor-dev
+	libxi-dev
+	libxkbcommon-dev
+	libxrandr-dev
+	mesa-dev
+	pkgconf
+	rust
+	vulkan-loader-dev
+	wayland-dev
+	wayland-protocols
+	"
+options="net"
+source="$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v$pkgver.tar.gz"
+builddir="$srcdir/Darky-$pkgver"
+
+# Regenerate with `abuild checksum` after bumping pkgver.
+sha512sums="5a7683424464013df75d68d9a812d3da303ca14bab9581030fd15e75187ef6898eabc1614c57a3a6c32ba55fc21df1a9189e990411d5d3697c4f2d78b0621c7e  darky-$pkgver.tar.gz"
+
+prepare() {
+	default_prepare
+	cd "$builddir"
+	cargo fetch --locked
+}
+
+build() {
+	cd "$builddir"
+	cargo build --release --locked -p darky
+}
+
+check() {
+	cd "$builddir"
+	cargo test --workspace --locked
+}
+
+package() {
+	cd "$builddir"
+	install -Dm755 target/release/darky "$pkgdir/usr/bin/darky"
+	install -Dm644 README.md "$pkgdir/usr/share/doc/darky/README.md"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/darky/LICENSE"
+	install -Dm644 packaging/common/dev.darky.Darky.metainfo.xml \
+		"$pkgdir/usr/share/metainfo/dev.darky.Darky.metainfo.xml"
+	install -d "$pkgdir/usr/share/applications"
+	sed 's|@EXEC@|/usr/bin/darky|g' packaging/common/darky.desktop.in \
+		> "$pkgdir/usr/share/applications/darky.desktop"
+	chmod 644 "$pkgdir/usr/share/applications/darky.desktop"
+	local size
+	for size in 32 48 128 256 512; do
+		install -Dm644 "assets/icons/${size}x${size}.png" \
+			"$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/darky.png"
+	done
+}

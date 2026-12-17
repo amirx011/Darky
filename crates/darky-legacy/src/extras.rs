@@ -48,6 +48,25 @@ fn executable(path: &Path) -> bool {
 
 // ─── Fastfetch ────────────────────────────────────────────────────
 
+/// Map a `uname -m` machine name to Fastfetch's published Debian asset arch.
+fn fastfetch_arch(machine: &str) -> Option<&'static str> {
+    match machine.trim() {
+        "x86_64" | "amd64" => Some("amd64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        "armv7l" | "armv7" => Some("armv7l"),
+        _ => None,
+    }
+}
+
+/// Direct download URL for the Fastfetch `.deb` matching the host CPU.
+fn fastfetch_deb_url(machine: &str) -> Option<String> {
+    fastfetch_arch(machine).map(|arch| {
+        format!(
+            "https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-{arch}.deb"
+        )
+    })
+}
+
 /// Step 4: install fastfetch if needed, copy the shipped configs, recolour
 /// them for `pal` and wire the startup line into the chosen shell.
 pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bool {
@@ -57,34 +76,44 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
     if !app::cmd_exists("fastfetch") {
         match manager {
             "apt" => {
-                let arch = app::capture_trim("uname", &["-m"]);
-                if arch != "x86_64" {
-                    app::warn("This installer only supports x86_64. Skipping fastfetch.");
-                } else if app::ask("  Install fastfetch?") {
-                    app::info("Installing fastfetch via direct download...");
-                    let downloaded = app::run_quiet(
-                        "curl",
-                        &[
-                            "-fsSL",
-                            "--connect-timeout",
-                            "20",
-                            "https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-amd64.deb",
-                            "-o",
-                            "/tmp/fastfetch.deb",
-                        ],
-                    );
-                    let installed = downloaded
-                        && app::run_status("sudo", &["apt", "install", "-y", "/tmp/fastfetch.deb"]);
-                    if installed {
-                        app::success("fastfetch installed.");
-                    } else {
-                        app::warn(
-                            "fastfetch could not be installed (download or apt failed). Continuing.",
-                        );
+                let machine = app::capture_trim("uname", &["-m"]);
+                match fastfetch_deb_url(&machine) {
+                    None => {
+                        app::warn(&format!(
+                            "Unsupported architecture '{machine}' for the Fastfetch .deb. Skipping fastfetch."
+                        ));
                     }
-                    let _ = fs::remove_file("/tmp/fastfetch.deb");
-                } else {
-                    app::warn("Skipped fastfetch.");
+                    Some(url) => {
+                        if app::ask("  Install fastfetch?") {
+                            app::info("Installing fastfetch via direct download...");
+                            let downloaded = app::run_quiet(
+                                "curl",
+                                &[
+                                    "-fsSL",
+                                    "--connect-timeout",
+                                    "20",
+                                    &url,
+                                    "-o",
+                                    "/tmp/fastfetch.deb",
+                                ],
+                            );
+                            let installed = downloaded
+                                && app::run_status(
+                                    "sudo",
+                                    &["apt", "install", "-y", "/tmp/fastfetch.deb"],
+                                );
+                            if installed {
+                                app::success("fastfetch installed.");
+                            } else {
+                                app::warn(
+                                    "fastfetch could not be installed (download or apt failed). Continuing.",
+                                );
+                            }
+                            let _ = fs::remove_file("/tmp/fastfetch.deb");
+                        } else {
+                            app::warn("Skipped fastfetch.");
+                        }
+                    }
                 }
             }
             "pacman" => {
@@ -1433,5 +1462,44 @@ pub fn theme_cli(args: &[String]) -> i32 {
             eprint!("{USAGE}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastfetch_arch_maps_known_machine_names() {
+        assert_eq!(fastfetch_arch("x86_64"), Some("amd64"));
+        assert_eq!(fastfetch_arch("amd64"), Some("amd64"));
+        assert_eq!(fastfetch_arch("aarch64"), Some("aarch64"));
+        assert_eq!(fastfetch_arch("arm64"), Some("aarch64"));
+        assert_eq!(fastfetch_arch("armv7l"), Some("armv7l"));
+        assert_eq!(fastfetch_arch("armv7"), Some("armv7l"));
+        assert_eq!(fastfetch_arch(" aarch64\n"), Some("aarch64"));
+        assert_eq!(fastfetch_arch("riscv64"), None);
+        assert_eq!(fastfetch_arch(""), None);
+    }
+
+    #[test]
+    fn fastfetch_deb_url_uses_mapped_asset_name() {
+        for (machine, asset) in [
+            ("x86_64", "amd64"),
+            ("amd64", "amd64"),
+            ("aarch64", "aarch64"),
+            ("arm64", "aarch64"),
+            ("armv7l", "armv7l"),
+            ("armv7", "armv7l"),
+        ] {
+            assert_eq!(
+                fastfetch_deb_url(machine),
+                Some(format!(
+                    "https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-{asset}.deb"
+                )),
+                "{machine}"
+            );
+        }
+        assert_eq!(fastfetch_deb_url("ppc64le"), None);
     }
 }

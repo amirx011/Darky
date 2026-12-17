@@ -22,3 +22,10 @@ packaging/out/
 *.pkg.tar.zst
 *.tar.gz
 *.src.tar.gz
+*.apk
+*.xbps
+*.eopkg
+*.gpkg.tar
+*.nar
+__pycache__/
+*.pyc

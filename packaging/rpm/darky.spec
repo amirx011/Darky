@@ -8,8 +8,6 @@ License:        MIT
 URL:            https://github.com/amirx011/Darky
 Source0:        %{name}-%{version}.tar.gz
 
-BuildArch:      x86_64
-
 %if 0%{?suse_version}
 Requires:       libwayland-client0
 Requires:       libwayland-egl1
@@ -51,8 +49,9 @@ Recommends:     wl-clipboard
 %description
 Darky is a native Linux terminal emulator written in Rust with a custom
 wgpu/winit GPU text renderer, a Kitty-parity VT emulator and no WebKit or
-browser dependency. It ships eight hand-tuned colour themes, three surface
-presets, tabs that follow the shell's working directory, configurable
+browser dependency. It ships twelve hand-tuned colour palettes across six
+colour families with Light, Dark and Follow system appearance modes, three
+surface presets, tabs that follow the shell's working directory, configurable
 typography and a clean interface that is English by default and becomes
 right-to-left Persian when the system locale is Persian.
 

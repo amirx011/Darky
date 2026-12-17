@@ -50,11 +50,44 @@ sub("packaging/arch/PKGBUILD", r'/refs/tags/v[^/]+\.tar\.gz', f'/refs/tags/v{new
 sub("packaging/arch/.SRCINFO", r'^(\tpkgver = ).*$', rf'\g<1>{new}', count=1)
 sub("packaging/arch/.SRCINFO", r'darky-[^/\s]+\.tar\.gz::', f'darky-{new}.tar.gz::')
 sub("packaging/arch/.SRCINFO", r'/refs/tags/v[^/]+\.tar\.gz', f'/refs/tags/v{new}.tar.gz')
+sub("packaging/alpine/APKBUILD", r'^pkgver=.*$', f'pkgver={new}', count=1)
+sub("packaging/void/template", r'^version=.*$', f'version={new}', count=1)
+sub("packaging/solus/package.yml", r'^version\s*:.*$', f'version    : {new}', count=1)
+sub(
+    "packaging/solus/package.yml",
+    r'/refs/tags/v[^/]+\.tar\.gz',
+    f'/refs/tags/v{new}.tar.gz',
+)
+sub(
+    "packaging/nix/package.nix",
+    r'^(\s*version\s*=\s*)"[^"]+"',
+    rf'\g<1>"{new}"',
+    count=1,
+)
 sub(
     "packaging/common/dev.darky.Darky.metainfo.xml",
     r'<release version="[^"]+"',
     f'<release version="{new}"',
     count=1,
 )
+
+gentoo_dir = root / "packaging/gentoo"
+ebuilds = sorted(gentoo_dir.glob("darky-*.ebuild"))
+if len(ebuilds) != 1:
+    raise SystemExit(
+        f"bump-version: expected one packaging/gentoo/darky-*.ebuild, found {len(ebuilds)}"
+    )
+old_ebuild = ebuilds[0]
+new_ebuild = gentoo_dir / f"darky-{new}.ebuild"
+if old_ebuild != new_ebuild:
+    if new_ebuild.exists():
+        raise SystemExit(f"bump-version: {new_ebuild} already exists")
+    old_ebuild.rename(new_ebuild)
+
 print(f"Updated Darky version metadata to {new}")
+print(
+    "Reminder: refresh source checksums in packaging/alpine/APKBUILD, "
+    "packaging/void/template and packaging/solus/package.yml once the new "
+    "tag archive exists."
+)
 PY

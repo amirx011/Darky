@@ -39,8 +39,10 @@ Darky 0.2 is a packaged native Linux app:
 - tabs titled with the shell's current directory and full-path tooltips
 - Kitty keyboard protocol, Kitty graphics protocol, full SGR, hyperlinks,
   clipboard, mouse reporting, shell integration markers and scrollback
-- Debian/Ubuntu `.deb`, Fedora/RHEL/openSUSE `.rpm`, Arch `.pkg.tar.zst`,
-  AppImage and portable tarball, published automatically to GitHub Releases
+- multi-architecture Linux packages for `x86_64`, `aarch64` and `armv7l`:
+  Debian `.deb`, Fedora/RHEL/openSUSE `.rpm`, Arch `.pkg.tar.zst`, Alpine
+  APK, Void XBPS, Gentoo GPKG, Solus eopkg, Nix NAR, AppImage and portable
+  tarball, published from tags or manual dispatch to GitHub Releases
 
 ## Features
 
@@ -152,19 +154,31 @@ Darky 0.2 is a packaged native Linux app:
 
 ### Prebuilt packages
 
-Download from [GitHub Releases](https://github.com/amirx011/Darky/releases):
+Download from [GitHub Releases](https://github.com/amirx011/Darky/releases).
+Every architecture (`x86_64`, `aarch64`, `armv7l`) is published for every
+format, with a unified `SHA256SUMS` asset:
 
-| Distro | Artifact |
-| --- | --- |
-| Debian / Ubuntu | `darky_<version>_amd64.deb` |
-| Fedora / RHEL / openSUSE | `darky-<version>-1.x86_64.rpm` |
-| Arch Linux | `darky-<version>-1-x86_64.pkg.tar.zst` |
-| Any distro | `Darky-<version>-x86_64.AppImage` |
-| Any distro (portable) | `darky-<version>-linux-x86_64.tar.gz` |
+| Distro / format | Architectures | Release artifact |
+| --- | --- | --- |
+| Debian / Ubuntu | `amd64`, `arm64`, `armhf` | `darky_<version>_<arch>.deb` |
+| Fedora / RHEL / openSUSE | `x86_64`, `aarch64`, `armv7hl` | `darky-<version>-1.<arch>.rpm` |
+| Arch Linux | `x86_64`, `aarch64`, `armv7h` | `darky-<version>-1-<arch>.pkg.tar.zst` |
+| Alpine Linux | `x86_64`, `aarch64`, `armv7` | `darky-<version>-r0.<arch>.apk` |
+| Void Linux | `x86_64`, `aarch64`, `armv7l` | `darky_<version>_1.<arch>.xbps` |
+| Gentoo | `amd64`, `arm64`, `arm` | `darky-<version>-1-<arch>.gpkg.tar` |
+| Solus | `x86_64`, `aarch64`, `armv7l` | `darky-<version>-1-1-<arch>.eopkg` |
+| Nix / NixOS | `x86_64-linux`, `aarch64-linux`, `armv7l-linux` | `darky-<version>-<system>.nar` |
+| Any distro | `x86_64`, `aarch64`, `armhf` | `Darky-<version>-<arch>.AppImage` |
+| Any distro (portable) | `x86_64`, `aarch64`, `armv7l` | `darky-<version>-linux-<arch>.tar.gz` |
 
 The portable tarball contains `darky`, `install.sh`, icons, desktop entry and
-docs; run `./install.sh` to install into `~/.local/bin` without root. The
-Arch source build files are in `packaging/arch/PKGBUILD` and `.SRCINFO`.
+docs; run `./install.sh` to install into `~/.local/bin` without root. A local
+builder writes the Gentoo GPKG as `darky-<version>-1.gpkg.tar`; release assets
+add the architecture (`darky-<version>-1-<arch>.gpkg.tar`) so all three
+architectures can coexist. Source build files are in `packaging/arch/PKGBUILD`,
+`packaging/alpine/APKBUILD`, `packaging/void/template`,
+`packaging/gentoo/darky-<version>.ebuild`, `packaging/solus/package.yml` and
+`packaging/nix/{package.nix,flake.nix}`.
 
 ### Build from source
 
@@ -488,59 +502,101 @@ are restored.
 ### Build every package locally
 
 ```bash
-bash packaging/build-packages.sh
+bash packaging/build-packages.sh                       # host architecture
+bash packaging/build-packages.sh --arch aarch64        # x86_64, aarch64 or armv7l
 ```
 
-This builds the native release binary with Cargo and produces all artifacts in
-`packaging/out/`:
+`packaging/build-packages.sh` builds the native release binary with Cargo and
+produces the artifacts for the selected architecture in `packaging/out/`:
 
 | Format | Output | Tool |
 | --- | --- | --- |
-| Debian / Ubuntu | `darky_<version>_amd64.deb` | `dpkg-deb` |
-| Fedora / RHEL / openSUSE | `darky-<version>-1.x86_64.rpm` | `rpmbuild` |
-| Arch Linux | `darky-<version>-1-x86_64.pkg.tar.zst` | `bsdtar` + `.PKGINFO`/`.MTREE` |
-| AppImage | `Darky-<version>-x86_64.AppImage` | `appimagetool` (auto-downloaded once) |
-| Portable tarball | `darky-<version>-linux-x86_64.tar.gz` | `tar` |
+| Debian / Ubuntu | `darky_<version>_<amd64\|arm64\|armhf>.deb` | `dpkg-deb` |
+| Fedora / RHEL / openSUSE | `darky-<version>-1.<x86_64\|aarch64\|armv7hl>.rpm` | `rpmbuild` |
+| Arch Linux | `darky-<version>-1-<x86_64\|aarch64\|armv7h>.pkg.tar.zst` | `bsdtar` + `.PKGINFO`/`.MTREE` |
+| Alpine Linux | `darky-<version>-r0.<x86_64\|aarch64\|armv7>.apk` | `package-writers.py` |
+| Void Linux | `darky_<version>_1.<x86_64\|aarch64\|armv7l>.xbps` | `package-writers.py` |
+| Gentoo | `darky-<version>-1.gpkg.tar` | `package-writers.py` |
+| Solus | `darky-<version>-1-1-<x86_64\|aarch64\|armv7l>.eopkg` | `package-writers.py` |
+| Nix | `darky-<version>-<x86_64-linux\|aarch64-linux\|armv7l-linux>.nar` | `package-writers.py` |
+| AppImage | `Darky-<version>-<x86_64\|aarch64\|armhf>.AppImage` | `appimagetool` 1.9.1 (verified SHA256) |
+| Portable tarball | `darky-<version>-linux-<x86_64\|aarch64\|armv7l>.tar.gz` | `tar` |
 | Checksums | `SHA256SUMS` | `sha256sum` |
 
-Options:
+Options and environment variables:
 
 ```bash
-bash packaging/build-packages.sh --skip-build       # reuse built binary
-bash packaging/build-packages.sh --only deb,rpm     # selected formats
-bash scripts/bump-version.sh 0.3.0                  # sync all version metadata
+bash packaging/build-packages.sh --arch aarch64     # default: host uname -m
+bash packaging/build-packages.sh --binary ./darky   # reuse a binary (DARKY_BIN)
+bash packaging/build-packages.sh --skip-build       # reuse target/release/darky
+bash packaging/build-packages.sh --out dist/         # output directory (DARKY_OUT)
+bash packaging/build-packages.sh --only deb,rpm      # selected formats
+bash packaging/build-packages.sh --only gpkg,nar     # aliases: gpkg=ebuild, nar=nix
+bash scripts/bump-version.sh 0.3.0                   # sync all version metadata
 ```
+
+Architecture aliases are accepted (`x86_64`/`amd64`, `aarch64`/`arm64`,
+`armv7l`/`armv7`). The format names for `--only` are `deb`, `rpm`, `arch`,
+`appimage`, `tarball`, `apk`, `xbps`, `ebuild` (alias `gpkg`), `eopkg` and
+`nix` (alias `nar`). The GPKG filename has no architecture component; use a
+separate `--out` per architecture when building locally.
+
+The AppImage tool is `appimagetool` 1.9.1, downloaded once per architecture
+into `<out>/.tools` and verified against a pinned SHA256 when `APPIMAGETOOL`
+is not set. When the target architecture differs from the host, the downloaded
+tool runs through `qemu-user-static` (`qemu-aarch64-static`,
+`qemu-arm-static` or `qemu-x86_64-static`), or the script exits with a clear
+missing-qemu error. Passing an explicit `APPIMAGETOOL` runs that executable
+unwrapped. Pin details and hashes are in
+[`packaging/appimage/README.md`](packaging/appimage/README.md).
 
 The script refuses to build if version metadata disagrees across the five
 crate manifests (`darky-app`, `darky-core`, `darky-term`, `darky-render`,
-`darky-legacy`), `Cargo.lock`, `VERSION`, the PKGBUILD and `.SRCINFO`, and the
-AppStream metainfo.
+`darky-legacy`), `Cargo.lock`, `VERSION`, the PKGBUILD and `.SRCINFO`, the
+APKBUILD, Void template, Solus `package.yml`, Nix `package.nix`, AppStream
+metainfo and the single `packaging/gentoo/darky-<version>.ebuild`.
+`scripts/bump-version.sh` updates all of those (renaming the ebuild) and prints
+a reminder to refresh the source-archive checksums after the new tag exists.
 
 ### Packaging layout
 
 ```text
 packaging/
-├── build-packages.sh             # one-command release builder
+├── build-packages.sh             # multi-arch release builder
+├── package-writers.py            # pure-Python apk/xbps/eopkg/gpkg/nar writers
 ├── common/
 │   ├── darky.desktop.in          # shared launcher template
 │   └── dev.darky.Darky.metainfo.xml
 ├── debian/                       # copyright + postinst/postrm
 ├── rpm/darky.spec                # Fedora/openSUSE spec (conditional deps)
 ├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build
+├── alpine/APKBUILD               # Alpine source build
+├── void/template                 # Void xbps-src template
+├── gentoo/darky-0.2.1.ebuild     # Gentoo ebuild
+├── solus/package.yml             # Solus ypkg definition
+├── nix/{package.nix,flake.nix}   # Nix package and flake
 ├── portable/install.sh           # standalone tarball installer
-├── appimage/                     # AppImage packaging notes
+├── appimage/README.md            # AppImage tool hashes and notes
 └── out/                          # ignored build output
 ```
 
 ### GitHub Actions
 
-- `.github/workflows/tests.yml` — bash syntax and ShellCheck, headless
-  shell/theme test suite, workspace Rust tests including emulator and renderer
-  crates, native release build, desktop terminal matrix and distro containers.
-- `.github/workflows/release.yml` — runs on pushes to `main`, `v*` tags and
-  manual dispatch. It tests the workspace on Ubuntu 24.04 (the glibc baseline),
-  builds every package, generates `SHA256SUMS` and creates or updates the
-  GitHub Release `v<version>` with all artifacts using the GitHub CLI.
+- `.github/workflows/tests.yml` — bash syntax and ShellCheck (including the
+  Alpine, Void and Gentoo definitions), `py_compile` for the Python writers,
+  headless shell/theme suite with `dpkg-dev`/`rpm`/`libarchive-tools`/`zstd`/
+  `file` and the cross-architecture builder matrix, workspace Rust tests
+  including emulator and renderer crates, native release build, desktop
+  terminal matrix and distro containers for Ubuntu, Debian, Fedora, Arch,
+  openSUSE, Alpine, Void, Gentoo, Solus and NixOS.
+- `.github/workflows/release.yml` — runs only on `v*` tag pushes and manual
+  `workflow_dispatch`, never on `main` pushes. It builds `x86_64`, `aarch64`
+  and `armv7l` in parallel on Ubuntu 24.04 (the glibc baseline) with cross
+  Rust targets, GCC cross-linkers and `qemu-user-static` for cross AppImages,
+  runs workspace tests on `x86_64`, then a publish job collects all three
+  architecture artifacts, disambiguates the three Gentoo GPKG assets, writes a
+  unified `SHA256SUMS` and creates the GitHub Release `v<version>` with the
+  GitHub CLI. It refuses to overwrite an existing release.
 
 To publish a new version:
 
@@ -548,10 +604,13 @@ To publish a new version:
 bash scripts/bump-version.sh 0.3.0
 git add -A && git commit -m "Release Darky 0.3.0"
 git push origin main
-git tag v0.3.0 && git push origin v0.3.0   # optional explicit tag
+git tag v0.3.0 && git push origin v0.3.0
+# or run the Release workflow manually for v0.3.0
 ```
 
-Pushing to `main` already publishes or refreshes the `v<version>` release.
+`release.yml` verifies that a pushed tag matches `VERSION`; if the release
+already exists it exits with an error instead of modifying it. Pushing to
+`main` does not publish a release.
 
 ### Platform requirements
 
@@ -571,6 +630,22 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
   `libxcb`, `libx11`, `libxcursor`, `libxi`, `libxrandr`,
   `vulkan-icd-loader`, `mesa`, `fontconfig`, `freetype2` and
   `hicolor-icon-theme`; source builds need `rust`, `cargo` and `pkgconf`.
+- **Alpine package**: depends on the `wayland-libs-client`,
+  `wayland-libs-egl`, `libxkbcommon`, `libxkbcommon-x11`, `libxcb`, `libx11`,
+  `libxcursor`, `libxi`, `libxrandr`, `vulkan-loader`, `mesa-egl`, `mesa-gl`,
+  `fontconfig`, `freetype` and `hicolor-icon-theme` packages.
+- **Void package**: depends on `libwayland-client`, `libwayland-egl`,
+  `libxkbcommon`, `libxkbcommon-x11`, `libxcb`, `libX11`, `libXcursor`,
+  `libXi`, `libXrandr`, `vulkan-loader`, `mesa`, `fontconfig`, `freetype` and
+  `hicolor-icon-theme`.
+- **Gentoo GPKG**: `KEYWORDS="amd64 arm64 arm"`, `EAPI=8` and the `cargo`
+  eclass; RDEPEND covers Wayland, X11/xkbcommon, Vulkan, Mesa, fontconfig,
+  freetype and hicolor icons.
+- **Solus eopkg**: component `system.utils`; build and runtime dependencies
+  mirror the Wayland/Vulkan/font stack above.
+- **Nix**: `packaging/nix/package.nix` builds the `darky` Rust workspace
+  package; the flake exposes `packages.<system>.darky` for `x86_64-linux`,
+  `aarch64-linux` and `armv7l-linux`.
 - **AppImage**: graphics, windowing and font libraries come from the system;
   the AppImage bundles Darky itself, icons, launcher entry, licence and docs.
   No WebKitGTK or GTK runtime is needed.
@@ -614,8 +689,8 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
 │   ├── uninstall.sh            # remove per-user install
 │   ├── gen-icons.py            # rasterize icon.svg into assets/icons/*.png
 │   └── bump-version.sh         # sync version metadata
-├── packaging/                  # deb / rpm / arch / appimage / tarball
-├── tests/                      # headless Rust + shell packaging tests
+├── packaging/                  # multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/tarball
+├── tests/                      # headless Rust + shell packaging tests + validators
 ├── docs/DARKY-SKILL.md         # architecture, bug catalog, work report
 ├── docs/screenshots/           # README images
 ├── .github/workflows/          # tests.yml + release.yml
@@ -679,7 +754,7 @@ one-time config backup.
 # Fast type check of every crate
 cargo check --workspace
 
-# All workspace tests: emulator (40), renderer (14), app (41), core (6), legacy
+# All workspace tests: emulator (40), renderer (14), app (41), core (6), legacy (2)
 cargo test --workspace --locked
 
 # Run the app in development (debug profile)
@@ -691,12 +766,16 @@ cargo build --release --locked -p darky
 # All headless shell/installer/packaging tests (fake $HOME)
 bash tests/run.sh
 
+# Python packaging writers / test validator syntax
+python3 -m py_compile packaging/package-writers.py tests/validate_packages.py
+
 # ShellCheck (matches CI)
 shellcheck -S warning -x -f gcc \
   scripts/install.sh scripts/uninstall.sh scripts/bump-version.sh \
   packaging/build-packages.sh packaging/portable/install.sh
 shellcheck -S error -x -f gcc \
   packaging/debian/postinst packaging/debian/postrm packaging/arch/PKGBUILD \
+  packaging/alpine/APKBUILD packaging/void/template packaging/gentoo/*.ebuild \
   tests/*.sh tests/fakebin/*
 ```
 

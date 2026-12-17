@@ -115,20 +115,206 @@ ck "bump-version script is valid shell" 'bash -n "$ROOT/scripts/bump-version.sh"
 ck "workflow files test native Rust app and publish releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/tests.yml" && grep -q "target/release/darky" "$ROOT/.github/workflows/tests.yml" && ! grep -q "npm\|tauri\|webkit2gtk" "$ROOT/.github/workflows/tests.yml" "$ROOT/.github/workflows/release.yml"'
 
 
+# ── new distro packaging definitions ──────────
+check_new_versions() {
+    python3 - "$ROOT" "$VERSION" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1]); version = sys.argv[2]
+checks = {}
+checks["alpine APKBUILD"] = re.search(r"(?m)^pkgver=(\S+)$", (root / "packaging/alpine/APKBUILD").read_text()).group(1)
+checks["void template"] = re.search(r"(?m)^version=(\S+)$", (root / "packaging/void/template").read_text()).group(1)
+checks["solus package.yml"] = re.search(r"(?m)^version\s*:\s*(\S+)", (root / "packaging/solus/package.yml").read_text()).group(1)
+checks["nix package.nix"] = re.search(r'(?m)^\s*version = "([^"]+)";', (root / "packaging/nix/package.nix").read_text()).group(1)
+ebuilds = sorted(p.name for p in (root / "packaging/gentoo").glob("darky-*.ebuild"))
+assert ebuilds == [f"darky-{version}.ebuild"], ebuilds
+bad = {k: v for k, v in checks.items() if v != version}
+if bad:
+    print("new packaging version mismatch:", bad)
+    sys.exit(1)
+PY
+}
+ck "version consistent across new distro definitions" check_new_versions
+
+check_new_definitions() {
+    python3 - "$ROOT" "$VERSION" <<'PY'
+import pathlib, re, struct, sys
+root = pathlib.Path(sys.argv[1]); version = sys.argv[2]
+
+apk = (root / "packaging/alpine/APKBUILD").read_text()
+assert 'arch="x86_64 aarch64 armv7"' in apk
+assert "pkgrel=0" in apk
+assert 'source="$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v$pkgver.tar.gz"' in apk
+assert 'builddir="$srcdir/Darky-$pkgver"' in apk
+assert re.search(r'(?m)^sha512sums="[0-9a-f]{128}  darky-\$pkgver\.tar\.gz"$', apk), "APKBUILD sha512sums"
+assert "SKIP" not in apk
+for needle in [
+    "wayland-libs-client", "wayland-libs-egl", "vulkan-loader",
+    "hicolor-icon-theme", "fontconfig", "freetype", "cargo", "rust",
+    "wayland-dev", "wayland-protocols", "vulkan-loader-dev",
+]:
+    assert needle in apk, needle
+for fn in ["prepare()", "build()", "check()", "package()"]:
+    assert fn in apk, fn
+assert "cargo build --release --locked -p darky" in apk
+assert "cargo test --workspace --locked" in apk
+assert 'install -Dm755 target/release/darky "$pkgdir/usr/bin/darky"' in apk
+assert "packaging/common/dev.darky.Darky.metainfo.xml" in apk
+assert "packaging/common/darky.desktop.in" in apk
+for size in ["32", "48", "128", "256", "512"]:
+    assert "assets/icons/${size}x${size}.png" in apk, size
+assert "webkit" not in apk.lower() and "tauri" not in apk.lower()
+
+void = (root / "packaging/void/template").read_text()
+assert re.search(r"(?m)^version=" + re.escape(version) + r"$", void)
+assert "revision=1" in void and "build_style=cargo" in void
+assert 'make_build_args="--package darky"' in void
+assert 'make_install_args="--path crates/darky-app"' in void
+assert 'distfiles="https://github.com/amirx011/Darky/archive/refs/tags/v${version}.tar.gz"' in void
+assert re.search(r"(?m)^checksum=[0-9a-f]{64}$", void), "Void checksum"
+assert "SKIP" not in void
+assert "vlicense LICENSE" in void and "vdoc README.md" in void
+assert "dev.darky.Darky.metainfo.xml" in void and "darky.desktop.in" in void
+for dep in ["libwayland-client", "libxkbcommon", "vulkan-loader", "hicolor-icon-theme", "mesa", "freetype"]:
+    assert dep in void, dep
+assert "webkit" not in void.lower() and "tauri" not in void.lower()
+
+solus = (root / "packaging/solus/package.yml").read_text()
+assert re.search(r"(?m)^version\s*:\s*" + re.escape(version) + r"\s*$", solus)
+assert re.search(
+    r"https://github\.com/amirx011/Darky/archive/refs/tags/v" + re.escape(version) + r"\.tar\.gz : [0-9a-f]{64}",
+    solus,
+), "Solus source sha256"
+assert "SKIP" not in solus
+assert re.search(r"(?m)^component\s*:\s*system\.utils\s*$", solus)
+assert "networking : true" in solus
+for needle in [
+    "setup      : |", "build      : |", "install    : |",
+    "cargo fetch --locked", "cargo build --release --locked -p darky",
+    "pkgconfig(wayland-client)", "vulkan-loader", "hicolor-icon-theme",
+    "rust", "dev.darky.Darky.metainfo.xml", "darky.desktop.in",
+]:
+    assert needle in solus, needle
+assert "webkit2gtk" not in solus.lower() and "webkitgtk" not in solus.lower()
+assert "tauri" not in solus.lower()
+
+ebuild = (root / f"packaging/gentoo/darky-{version}.ebuild").read_text()
+assert "EAPI=8" in ebuild and "inherit cargo" in ebuild
+assert 'KEYWORDS="amd64 arm64 arm"' in ebuild
+assert 'SRC_URI="https://github.com/amirx011/Darky/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz"' in ebuild
+assert 'S="${WORKDIR}/Darky-${PV}"' in ebuild
+for atom in [
+    "gui-libs/wayland", "media-libs/vulkan-loader", "media-libs/mesa",
+    "x11-themes/hicolor-icon-theme", "x11-libs/libxkbcommon",
+]:
+    assert atom in ebuild, atom
+assert "cargo_src_compile -p darky" in ebuild
+assert "dobin target/release/darky" in ebuild
+assert "dev.darky.Darky.metainfo.xml" in ebuild
+assert "darky.desktop.in" in ebuild
+assert "webkit" not in ebuild.lower() and "tauri" not in ebuild.lower()
+
+nix = (root / "packaging/nix/package.nix").read_text()
+assert re.search(r'(?m)^\s*version = "' + re.escape(version) + r'";', nix)
+assert "rustPlatform.buildRustPackage" in nix
+assert "cargoLock" in nix and "lockFile = ../../Cargo.lock;" in nix
+assert "src = ../..;" in nix
+assert 'cargoBuildFlags = [ "-p" "darky" ];' in nix
+assert 'mainProgram = "darky";' in nix and "license = lib.licenses.mit;" in nix
+for dep in ["wayland", "libxkbcommon", "vulkan-loader", "libGL", "libEGL", "hicolor-icon-theme"]:
+    assert dep in nix, dep
+assert "dev.darky.Darky.metainfo.xml" in nix and "darky.desktop.in" in nix
+
+flake = (root / "packaging/nix/flake.nix").read_text()
+for system in ["x86_64-linux", "aarch64-linux", "armv7l-linux"]:
+    assert f'"{system}"' in flake, system
+assert "callPackage ./package.nix" in flake and "default = darky;" in flake
+
+pkgbuild = (root / "packaging/arch/PKGBUILD").read_text()
+assert "arch=('x86_64' 'aarch64' 'armv7h')" in pkgbuild
+srcinfo = (root / "packaging/arch/.SRCINFO").read_text()
+arches = re.findall(r"(?m)^\tarch = (\S+)$", srcinfo)
+assert arches == ["x86_64", "aarch64", "armv7h"], arches
+
+spec = (root / "packaging/rpm/darky.spec").read_text()
+assert "BuildArch" not in spec and "ExclusiveArch" not in spec
+assert "%if 0%{?suse_version}" in spec
+for needle in [
+    "libwayland-client0", "(wayland or libwayland-client)", "vulkan-loader",
+    "twelve", "colour", "Light, Dark and Follow system",
+]:
+    assert needle in spec, needle
+
+meta = (root / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()
+for needle in ["twelve colour palettes", "six colour families", "Light, Dark and Follow system", "Breeze"]:
+    assert needle in meta, needle
+
+builder = (root / "packaging/build-packages.sh").read_text()
+for needle in [
+    'ALL_FORMATS="deb,rpm,arch,appimage,tarball,apk,xbps,ebuild,eopkg,nix"',
+    "--arch", "--binary", "--skip-build", "--out", "--only",
+    'gpkg) canon="ebuild"', 'nix|nar) canon="nix"',
+    "DEB_ARCH=armhf", "RPM_ARCH=armv7hl", "ARCH_PKG_ARCH=armv7h",
+    "APPIMAGE_ARCH=armhf", "APK_ARCH=armv7", "NIX_SYSTEM=armv7l-linux",
+    "qemu-aarch64-static", "qemu-arm-static", "qemu-x86_64-static",
+    "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
+    "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158",
+    "42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d",
+    "run_writer apk", "run_writer xbps", "run_writer gpkg",
+    "run_writer eopkg", "run_writer nar",
+    "packaging/alpine/APKBUILD", "packaging/void/template",
+    "packaging/solus/package.yml", "packaging/nix/package.nix",
+    "packaging/gentoo",
+]:
+    assert needle in builder, needle
+assert "write_apk" not in builder
+assert "CKSUM" not in builder
+
+writers = (root / "packaging/package-writers.py").read_text()
+for needle in [
+    "write_apk", "write_xbps", "write_eopkg", "write_gpkg", "write_nar",
+    "LONG_DESCRIPTION", "pkgver = {version}-r0", "datahash",
+    "props.plist", "files.plist", "metadata.xml", "install.tar.xz",
+    "gpkg-1", "Manifest", "nix-archive-1",
+]:
+    assert needle in writers, needle
+
+extras = (root / "crates/darky-legacy/src/extras.rs").read_text()
+assert "fastfetch_arch" in extras and "fastfetch_deb_url" in extras
+assert "fastfetch-linux-{arch}.deb" in extras
+assert "fastfetch-linux-amd64.deb" not in extras
+
+for name in ["main.png", "settings.png", "light-fa.png", "splash.png"]:
+    data = (root / "docs/screenshots" / name).read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", name
+    width, height = struct.unpack(">II", data[16:24])
+    assert (width, height) == (980, 620), (name, width, height)
+PY
+}
+ck "Alpine, Void, Gentoo, Solus and Nix definitions are complete" check_new_definitions
+
+ck "new packaging shell files parse and writers compile" 'bash -n "$ROOT/packaging/alpine/APKBUILD" "$ROOT/packaging/void/template" "$ROOT/packaging/gentoo/darky-$VERSION.ebuild" && PYTHONPYCACHEPREFIX="$TEST_TMP/pycache" python3 -m py_compile "$ROOT/packaging/package-writers.py"'
+
 # ── bump-version works on a throwaway copy of the metadata ──
 BV="$TEST_TMP/bump-root"
-mkdir -p "$BV/scripts" "$BV/packaging/arch" "$BV/packaging/common"
+mkdir -p "$BV/scripts" "$BV/packaging/arch" "$BV/packaging/common" \
+    "$BV/packaging/alpine" "$BV/packaging/void" "$BV/packaging/solus" \
+    "$BV/packaging/nix" "$BV/packaging/gentoo"
 for crate in darky-app darky-core darky-term darky-render darky-legacy; do
     mkdir -p "$BV/crates/$crate"
     cp "$ROOT/crates/$crate/Cargo.toml" "$BV/crates/$crate/"
 done
 cp "$ROOT/scripts/bump-version.sh" "$BV/scripts/"
 cp "$ROOT/VERSION" "$BV/VERSION"
-for f in Cargo.lock packaging/arch/PKGBUILD packaging/arch/.SRCINFO packaging/common/dev.darky.Darky.metainfo.xml; do
+for f in Cargo.lock packaging/arch/PKGBUILD packaging/arch/.SRCINFO \
+    packaging/common/dev.darky.Darky.metainfo.xml \
+    packaging/alpine/APKBUILD packaging/void/template \
+    packaging/solus/package.yml packaging/nix/package.nix; do
     cp "$ROOT/$f" "$BV/$f"
 done
+cp "$ROOT"/packaging/gentoo/darky-*.ebuild "$BV/packaging/gentoo/"
 out="$(bash "$BV/scripts/bump-version.sh" 9.8.7 2>&1)"; rc=$?
-ck "bump-version updates a throwaway metadata tree" '[[ $rc -eq 0 && "$out" == *"9.8.7"* ]] && python3 - "$BV" <<'"'"'PY'"'"'
+check_bump_tree() {
+    python3 - "$BV" <<'PY'
 import pathlib, re, sys
 r = pathlib.Path(sys.argv[1]); v = "9.8.7"
 assert (r / "VERSION").read_text().strip() == v
@@ -142,11 +328,131 @@ assert "v9.8.7.tar.gz" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "pkgver = 9.8.7" in (r / "packaging/arch/.SRCINFO").read_text()
 assert "darky-9.8.7.tar.gz::" in (r / "packaging/arch/.SRCINFO").read_text()
 assert "<release version=\"9.8.7\"" in (r / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()
-PY'
+apk = (r / "packaging/alpine/APKBUILD").read_text()
+assert "pkgver=9.8.7" in apk
+assert re.search(r"(?m)^sha512sums=\"[0-9a-f]{128}  darky-\$pkgver\.tar\.gz\"$", apk)
+void = (r / "packaging/void/template").read_text()
+assert "version=9.8.7" in void
+assert re.search(r"(?m)^checksum=[0-9a-f]{64}$", void)
+solus = (r / "packaging/solus/package.yml").read_text()
+assert re.search(r"(?m)^version\s*:\s*9[.]8[.]7\s*$", solus)
+assert "refs/tags/v9.8.7.tar.gz : 9" not in solus
+assert re.search(r"refs/tags/v9[.]8[.]7[.]tar[.]gz : [0-9a-f]{64}", solus)
+assert 'version = "9.8.7";' in (r / "packaging/nix/package.nix").read_text()
+assert sorted(p.name for p in (r / "packaging/gentoo").glob("darky-*.ebuild")) == ["darky-9.8.7.ebuild"]
+PY
+}
+ck "bump-version updates a throwaway metadata tree" '[[ $rc -eq 0 && "$out" == *"9.8.7"* ]] && check_bump_tree'
+ck "bump-version renames the ebuild and reminds about checksums" '[[ "$out" == *"darky-9.8.7"* || "$out" == *"9.8.7"* ]] && [[ "$out" == *"Reminder"* && "$out" == *"checksum"* ]] && [ -f "$BV/packaging/gentoo/darky-9.8.7.ebuild" ] && [ ! -e "$BV/packaging/gentoo/darky-0.2.1.ebuild" ]'
 if bash "$BV/scripts/bump-version.sh" not-a-version >/dev/null 2>&1; then
     ck "bump-version rejects invalid versions" 'false'
 else
     ck "bump-version rejects invalid versions" 'true'
 fi
+
+# ── cross-arch package builder matrix (structural validation) ──
+pkg_tools=(python3 dpkg-deb rpmbuild rpm bsdtar tar zstd sha256sum)
+missing_tools=()
+for tool in "${pkg_tools[@]}"; do
+    command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+done
+if [ "${#missing_tools[@]}" -gt 0 ]; then
+    echo "skip: builder matrix (missing tools: ${missing_tools[*]})"
+else
+    BT="$TEST_TMP/buildtest"
+    mkdir -p "$BT"
+    printf '#!/bin/sh\nexit 0\n' > "$BT/fake-darky"
+    chmod +x "$BT/fake-darky"
+    cat > "$BT/fake-appimagetool" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'ARCH=%s ARGS=%s\n' "${ARCH:-}" "$*" >> "${APPIMAGE_FAKE_LOG:-/dev/null}"
+out="${*: -1}"
+printf 'FAKE-APPIMAGE %s\n' "${ARCH:-}" > "$out"
+EOF
+    chmod +x "$BT/fake-appimagetool"
+
+    for arch in x86_64 aarch64 armv7l; do
+        outdir="$BT/out-$arch"
+        log="$BT/appimage-$arch.log"
+        : > "$log"
+        APPIMAGETOOL="$BT/fake-appimagetool" APPIMAGE_FAKE_LOG="$log" \
+            bash "$ROOT/packaging/build-packages.sh" \
+                --arch "$arch" --binary "$BT/fake-darky" --out "$outdir" \
+                > "$BT/build-$arch.log" 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ]; then cat "$BT/build-$arch.log"; fi
+        ck "builder creates every format for $arch" '[[ $rc -eq 0 ]]'
+        ck "artifacts validate for $arch" 'python3 "$ROOT/tests/validate_packages.py" --version "$VERSION" --arch "$arch" --out "$outdir" --appimage-log "$log" --fake-binary "$BT/fake-darky"'
+    done
+
+    envout="$BT/out-env-alias"
+    DARKY_BIN="$BT/fake-darky" DARKY_OUT="$envout" \
+        bash "$ROOT/packaging/build-packages.sh" --arch armv7 --only "gpkg, nar" \
+        > "$BT/env-alias.log" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then cat "$BT/env-alias.log"; fi
+    ck "builder honors DARKY_BIN/DARKY_OUT and --only aliases" '[[ $rc -eq 0 ]] && grep -q "Gentoo GPKG package (armv7l keywords)" "$BT/env-alias.log" && grep -q "Nix NAR (armv7l-linux)" "$BT/env-alias.log"'
+    ck "alias build contains only gpkg and nar" 'python3 "$ROOT/tests/validate_packages.py" --version "$VERSION" --arch armv7l --out "$envout" --formats ebuild,nix --fake-binary "$BT/fake-darky"'
+
+    out="$(bash "$ROOT/packaging/build-packages.sh" --arch riscv64 --only tarball 2>&1)"; rc=$?
+    ck "builder rejects unsupported architectures" '[[ $rc -ne 0 && "$out" == *"unsupported architecture"* ]]'
+    out="$(bash "$ROOT/packaging/build-packages.sh" --arch x86_64 --only flatpak 2>&1)"; rc=$?
+    ck "builder rejects unknown formats" '[[ $rc -ne 0 && "$out" == *"unknown format"* ]]'
+    out="$(bash "$ROOT/packaging/build-packages.sh" --help 2>&1)"; rc=$?
+    ck "builder help documents every option" '[[ $rc -eq 0 && "$out" == *"--arch ARCH"* && "$out" == *"--only LIST"* && "$out" == *"qemu-user-static"* ]]'
+    if [ "$(uname -m)" = "x86_64" ] && ! command -v qemu-aarch64-static >/dev/null 2>&1; then
+        out="$(env -u APPIMAGETOOL bash "$ROOT/packaging/build-packages.sh" --arch aarch64 --binary "$BT/fake-darky" --out "$BT/out-qemu" --only appimage 2>&1)"; rc=$?
+        ck "cross AppImage without qemu reports the requirement" '[[ $rc -ne 0 && "$out" == *"qemu-aarch64-static"* && "$out" == *"qemu-user-static"* ]]'
+    fi
+fi
+
+# ── workflow guards ───────────────────────────
+check_workflows() {
+    python3 - "$ROOT" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+tests = (root / ".github/workflows/tests.yml").read_text()
+release = (root / ".github/workflows/release.yml").read_text()
+
+assert "python3 -m py_compile packaging/package-writers.py" in tests
+assert "packaging/alpine/APKBUILD" in tests and "packaging/void/template" in tests
+assert "packaging/gentoo/*.ebuild" in tests
+for tool in ["dpkg-dev", "rpm", "libarchive-tools", "zstd", "file"]:
+    assert tool in tests, f"tests.yml unit job missing {tool}"
+for distro, pm in [("gentoo/stage3", "emerge"), ("solusio/solus", "eopkg"), ("nixos/nix", "nix")]:
+    assert distro in tests and f"expect_pm: {pm}" in tests, distro
+assert "gh release" not in tests
+
+header, body = release.split("\njobs:", 1)
+assert re.search(r"^on:\s*$", header, re.M), header
+assert re.search(r"push:\s*\n\s*tags:\s*\[\"v\*\"\]", header), "release push trigger must be tag-only"
+assert "workflow_dispatch:" in header
+assert "branches" not in header
+assert "workflow_run" not in release
+assert "contents: write" in release
+assert "needs: build" in release
+assert "Check tag matches VERSION" in release
+assert "already exists" in release and "gh release create" in release
+assert "gh release upload" not in release and "gh release edit" not in release
+assert "--clobber" not in release
+for needle in [
+    "arch: x86_64", "arch: aarch64", "arch: armv7l",
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "gcc-aarch64-linux-gnu", "gcc-arm-linux-gnueabihf",
+    "qemu-user-static", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
+    "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER",
+    "pattern: packages-*", "darky-${version}-1.gpkg.tar",
+    "sha256sum", "Expected 30 release assets",
+]:
+    assert needle in release, f"release.yml missing {needle}"
+assert "cargo test --workspace" in release
+assert "packaging/build-packages.sh" in release
+for forbidden in ["webkit2gtk", "npm", "tauri"]:
+    assert forbidden not in tests and forbidden not in release
+PY
+}
+ck "workflows cover multi-arch packaging and safe publishing" check_workflows
 
 finish

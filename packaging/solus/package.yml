@@ -1,0 +1,69 @@
+# yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
+name       : darky
+version    : 0.2.1
+release    : 1
+# Refresh the source hash after pushing the tag for a new version; ypkg
+# verifies the SHA256 of the downloaded archive and rejects placeholders.
+source     :
+    - https://github.com/amirx011/Darky/archive/refs/tags/v0.2.1.tar.gz : e5047ff676c58a1fd7de5c6eef7cf79295c4e2e47507d6b6838dcff33b8719a7
+homepage   : https://github.com/amirx011/Darky
+license    : MIT
+component  : system.utils
+summary    : Native GPU terminal with themes, tabs and matte glass
+description: |
+    Darky is a native Linux terminal emulator written in Rust with a custom
+    wgpu/winit GPU renderer, a Kitty-parity VT emulator and no WebKit or
+    browser dependency. It ships twelve colour palettes across six colour
+    families with Light, Dark and Follow system appearance modes, three
+    surface presets, tabs that follow the shell's working directory and an
+    English-first interface that switches to right-to-left Persian on
+    Persian system locales.
+networking : true
+builddeps  :
+    - pkgconfig(egl)
+    - pkgconfig(fontconfig)
+    - pkgconfig(freetype2)
+    - pkgconfig(gl)
+    - pkgconfig(vulkan)
+    - pkgconfig(wayland-client)
+    - pkgconfig(wayland-egl)
+    - pkgconfig(x11)
+    - pkgconfig(xcb)
+    - pkgconfig(xcursor)
+    - pkgconfig(xi)
+    - pkgconfig(xkbcommon)
+    - pkgconfig(xkbcommon-x11)
+    - pkgconfig(xrandr)
+    - rust
+rundeps    :
+    - fontconfig
+    - freetype2
+    - hicolor-icon-theme
+    - libx11
+    - libxcb
+    - libxcursor
+    - libxi
+    - libxkbcommon
+    - libxkbcommon-x11
+    - libxrandr
+    - mesa
+    - vulkan-loader
+    - wayland
+setup      : |
+    cargo fetch --locked
+build      : |
+    cargo build --release --locked -p darky
+install    : |
+    install -Dm00755 target/release/darky $installdir/usr/bin/darky
+    install -Dm00644 README.md $installdir/usr/share/doc/darky/README.md
+    install -Dm00644 LICENSE $installdir/usr/share/licenses/darky/LICENSE
+    install -Dm00644 packaging/common/dev.darky.Darky.metainfo.xml \
+        $installdir/usr/share/metainfo/dev.darky.Darky.metainfo.xml
+    install -d $installdir/usr/share/applications
+    sed 's|@EXEC@|/usr/bin/darky|g' packaging/common/darky.desktop.in \
+        > $installdir/usr/share/applications/darky.desktop
+    chmod 00644 $installdir/usr/share/applications/darky.desktop
+    for size in 32 48 128 256 512; do
+        install -Dm00644 "assets/icons/${size}x${size}.png" \
+            $installdir/usr/share/icons/hicolor/${size}x${size}/apps/darky.png
+    done
