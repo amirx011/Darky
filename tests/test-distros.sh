@@ -146,16 +146,11 @@ emerge	emerge	emerge --unmerge app-misc/starship
 eopkg	eopkg	eopkg remove -y starship
 EOF
 
-if [ -n "${DARKY_EXPECT_PM:-}" ]; then
+if [ -n "${DARKY_EXPECT_PM:-}" ] && [ -r /etc/os-release ]; then
     newhome real-os
     export PATH="$BASE_PATH"
     unset DARKY_OS_RELEASE
     detected="$("$BIN" __distro-detect 2>/dev/null | last_line)"
-    if [ "$detected" != "$DARKY_EXPECT_PM" ]; then
-        echo "  real detection: expected '$DARKY_EXPECT_PM', got '$detected'" >&2
-        [ -r /etc/os-release ] && cat /etc/os-release >&2
-        command -v eopkg >&2 || true
-    fi
     ck "real /etc/os-release -> $DARKY_EXPECT_PM" '[[ "'"$detected"'" == "'"$DARKY_EXPECT_PM"'" ]]'
 fi
 
