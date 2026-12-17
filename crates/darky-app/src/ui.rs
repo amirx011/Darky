@@ -101,6 +101,7 @@ pub enum HitAction {
     SelectTab(usize),
     SettingsToggle,
     SettingsClose,
+    SplashToggle,
     WinMin,
     WinMax,
     WinClose,
@@ -806,14 +807,16 @@ impl<'a> FrameBuilder<'a> {
         self.draw_topbar();
         let term_rect = self.layout.term;
         let c_bg = self.colors.bg;
-        self.quad(
-            term_rect.x,
-            term_rect.y,
-            term_rect.w,
-            term_rect.h,
-            col(c_bg, self.layout.bg_alpha),
-        );
         let panes = self.panes;
+        if panes.is_empty() {
+            self.quad(
+                term_rect.x,
+                term_rect.y,
+                term_rect.w,
+                term_rect.h,
+                col(c_bg, self.layout.bg_alpha),
+            );
+        }
         for pane in panes.iter().filter(|pane| !pane.focused) {
             self.draw_terminal(pane.tab_id, pane.rect, pane.term, pane.selection, false);
         }
@@ -1535,7 +1538,7 @@ impl<'a> FrameBuilder<'a> {
                 let h = placement.rows as f32 * cell_h;
                 (h * image.width as f32 / image.height as f32, h)
             } else {
-                (image.width as f32 * s, image.height as f32 * s)
+                (image.width as f32, image.height as f32)
             };
             let src_x = placement.src_x.min(image.width) as f32 / image.width as f32;
             let src_y = placement.src_y.min(image.height) as f32 / image.height as f32;
@@ -1768,11 +1771,15 @@ impl<'a> FrameBuilder<'a> {
                 }
                 let mut text_color = col(fg_rgb, 1.0);
                 // Block cursor inverts the glyph on the cursor cell.
-                let cursor_here = scroll == 0
-                    && term.cursor_visible
-                    && row == cursor.1
-                    && col_i == cursor.0
-                    && matches!(term.cursor_shape, CursorShape::Block);
+                let cursor_here = block_cursor_cell(
+                    focused,
+                    scroll,
+                    term.cursor_visible,
+                    row,
+                    col_i,
+                    cursor,
+                    term.cursor_shape,
+                );
                 if cursor_here && self.blink_on {
                     text_color = col(c_bg, 1.0);
                 }
@@ -1798,7 +1805,8 @@ impl<'a> FrameBuilder<'a> {
                 };
                 let same = match &run {
                     Some(prev) => {
-                        prev.kind == kind
+                        kind != RunKind::Cell
+                            && prev.kind == kind
                             && prev.color == text_color
                             && prev.bold == bold
                             && prev.italic == italic
@@ -1863,7 +1871,13 @@ impl<'a> FrameBuilder<'a> {
         if scroll == 0 && term.cursor_visible && self.blink_on {
             let cx = ox + cursor.0 as f32 * cell_w;
             let cy = oy + cursor.1 as f32 * cell_h;
-            let rect = Rect::new(cx, cy, cell_w, cell_h);
+            let cursor_span = term
+                .view_line(cursor.1, scroll)
+                .and_then(|line| line.cells.get(cursor.0))
+                .map(|c| if c.width >= 2 { 2.0 } else { 1.0 })
+                .unwrap_or(1.0);
+            let cursor_w = cell_w * cursor_span;
+            let rect = Rect::new(cx, cy, cursor_w, cell_h);
             let visible = rect.intersects(&var_clip);
             if visible && cursor.0 < cols && cursor.1 < rows {
                 let cursor_col = col(cursor_color, 0.9);
@@ -1871,7 +1885,7 @@ impl<'a> FrameBuilder<'a> {
                     CursorShape::Block => {
                         // Quads are drawn before glyphs, so the cell text is
                         // rendered in the background color on top of this block.
-                        self.quad(cx, cy, cell_w, cell_h, col(cursor_color, 1.0));
+                        self.quad(cx, cy, cursor_w, cell_h, col(cursor_color, 1.0));
                     }
                     CursorShape::Bar => {
                         let w = 2.0 * self.s();
@@ -2765,6 +2779,94 @@ impl<'a> FrameBuilder<'a> {
         y += small_size * 1.35 + 14.0 * s;
         y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
+        // ── Startup splash toggle ───────────────────
+        let toggle_rect = Rect::new(inner_x, y, inner_w, row_h);
+        let toggle_hover = self.hovered(&toggle_rect);
+        if toggle_hover {
+            self.rounded(
+                toggle_rect.x,
+                toggle_rect.y,
+                toggle_rect.w,
+                toggle_rect.h,
+                7.0 * s,
+                self.colors.control_bg_hover,
+            );
+        }
+        let splash_on = self.config.show_splash;
+        self.row_label(
+            y,
+            label_x,
+            rtl,
+            msg.show_splash,
+            body_size,
+            fg,
+            small_size,
+            clip,
+            row_h,
+        );
+        let sw_w = 36.0 * s;
+        let sw_h = 20.0 * s;
+        let sw_x = if rtl {
+            inner_x
+        } else {
+            inner_x + inner_w - sw_w
+        };
+        let sw_y = y + (row_h - sw_h) * 0.5;
+        let sw_bg = if splash_on {
+            col(accent, 0.85)
+        } else {
+            self.colors.control_bg
+        };
+        self.bordered(
+            sw_x,
+            sw_y,
+            sw_w,
+            sw_h,
+            10.0 * s,
+            sw_bg,
+            1.0 * s,
+            if splash_on {
+                col(accent, 0.9)
+            } else {
+                self.colors.control_border
+            },
+        );
+        let knob = 14.0 * s;
+        let knob_x = if splash_on {
+            sw_x + sw_w - knob - 3.0 * s
+        } else {
+            sw_x + 3.0 * s
+        };
+        self.rounded(
+            knob_x,
+            sw_y + 3.0 * s,
+            knob,
+            knob,
+            knob * 0.5,
+            col([255, 255, 255], 0.95),
+        );
+        self.register(toggle_rect, HitAction::SplashToggle, Some(clip));
+        y += row_h + 2.0 * s;
+        let splash_hint = msg.show_splash_hint;
+        let splash_hint_w = self.measure_w(splash_hint, FontFamily::Ui, small_size);
+        let splash_hint_x = if rtl {
+            label_x - splash_hint_w
+        } else {
+            inner_x
+        };
+        self.text(
+            splash_hint_x,
+            y,
+            small_size,
+            muted,
+            FontFamily::Ui,
+            splash_hint,
+            false,
+            Some(clip.tuple()),
+        );
+        y += small_size * 1.35 + 12.0 * s;
+        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+
         // Reset button.
         let reset_rect = Rect::new(inner_x, y, inner_w, 34.0 * s);
         let reset_hover = self.hovered(&reset_rect);
@@ -3611,6 +3713,23 @@ impl<'a> FrameBuilder<'a> {
     }
 }
 
+fn block_cursor_cell(
+    focused: bool,
+    scroll: usize,
+    cursor_visible: bool,
+    row: usize,
+    col: usize,
+    cursor: (usize, usize),
+    shape: CursorShape,
+) -> bool {
+    focused
+        && scroll == 0
+        && cursor_visible
+        && row == cursor.1
+        && col == cursor.0
+        && matches!(shape, CursorShape::Block)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3685,5 +3804,27 @@ mod tests {
         let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
         assert_eq!(clamped.y, tiny.y + 4.0);
         assert_eq!(clamped.x, button.x);
+    }
+
+    #[test]
+    fn unfocused_pane_cursor_cell_does_not_invert_text() {
+        assert!(!block_cursor_cell(
+            false,
+            0,
+            true,
+            1,
+            2,
+            (2, 1),
+            CursorShape::Block
+        ));
+        assert!(block_cursor_cell(
+            true,
+            0,
+            true,
+            1,
+            2,
+            (2, 1),
+            CursorShape::Block
+        ));
     }
 }

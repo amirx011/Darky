@@ -1339,10 +1339,9 @@ pub fn apply_shell_rc(state: &mut ShellState) -> bool {
         return true;
     }
 
-    // Source once in a throwaway subshell so a stray `exit` or prompt cannot
-    // end the installation; stdin is closed.
+    // Syntax-check only; never execute the user's startup file.
     let ok = Command::new("bash")
-        .args(["-c", "source \"$1\"", "_", &rc_arg])
+        .args(["-n", &rc_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

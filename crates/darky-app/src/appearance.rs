@@ -68,6 +68,12 @@ fn gsettings_get(schema: &str, key: &str) -> Option<String> {
     )
 }
 
+/// A GTK theme containing "dark" means the desktop prefers a dark scheme
+/// (so it does *not* prefer light).
+pub fn gtk_theme_prefers_light(name: &str) -> bool {
+    !name.to_ascii_lowercase().contains("dark")
+}
+
 fn gsettings_prefers_light() -> Option<bool> {
     if let Some(scheme) = gsettings_get("org.gnome.desktop.interface", "color-scheme") {
         match scheme.as_str() {
@@ -78,7 +84,7 @@ fn gsettings_prefers_light() -> Option<bool> {
         }
     }
     let gtk = gsettings_get("org.gnome.desktop.interface", "gtk-theme")?;
-    Some(gtk.contains("dark"))
+    Some(gtk_theme_prefers_light(&gtk))
 }
 
 /// Read `[Colors:Window] BackgroundNormal` from `kdeglobals` text and decide
@@ -191,5 +197,12 @@ mod tests {
             parse_kde_background_normal("[Colors:Window]\nForegroundNormal=1,2,3\n"),
             None
         );
+    }
+
+    #[test]
+    fn appearance_gtk_theme_dark_means_not_light() {
+        assert!(!gtk_theme_prefers_light("Adwaita-dark"));
+        assert!(gtk_theme_prefers_light("Adwaita"));
+        assert!(!gtk_theme_prefers_light("Breeze-Dark"));
     }
 }

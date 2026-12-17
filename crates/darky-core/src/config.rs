@@ -1,6 +1,24 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{}.{}.darky-tmp", std::process::id(), seq));
+    PathBuf::from(os)
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
+    Ok(())
+}
 
 pub fn config_base() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -44,10 +62,7 @@ pub fn save_config_to(path: &Path, raw: &str) -> Result<(), String> {
     let pretty = serde_json::to_string_pretty(&value)
         .map_err(|err| format!("could not format config JSON: {err}"))?;
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-    }
+    ensure_parent_dir(path)?;
 
     // One-time backup of whatever was there before Darky first rewrote it.
     if path.is_file() {
@@ -61,7 +76,7 @@ pub fn save_config_to(path: &Path, raw: &str) -> Result<(), String> {
         }
     }
 
-    let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
+    let tmp = temp_path_for(path);
     {
         let mut file = fs::File::create(&tmp)
             .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
@@ -110,11 +125,8 @@ pub fn load_session() -> Option<String> {
 }
 
 pub fn save_session_to(path: &Path, raw: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-    }
-    let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
+    ensure_parent_dir(path)?;
+    let tmp = temp_path_for(path);
     {
         let mut file = fs::File::create(&tmp)
             .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
@@ -184,5 +196,16 @@ mod tests {
     fn missing_file_is_none() {
         let path = temp_path("missing");
         assert!(load_config_from(&path).is_none());
+    }
+
+    #[test]
+    fn config_saves_relative_filename() {
+        let name = format!("darky-rel-{}.json", std::process::id());
+        let path = Path::new(&name);
+        let _ = fs::remove_file(path);
+        save_config_to(path, r#"{"theme":"blue"}"#).unwrap();
+        assert!(path.is_file());
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(format!("{name}.darky-backup"));
     }
 }

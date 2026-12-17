@@ -27,6 +27,7 @@ pub struct Parser {
     params: Vec<u8>,
     intermediates: Vec<u8>,
     string: Vec<u8>,
+    string_overflow: bool,
     utf8_buf: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
@@ -40,6 +41,7 @@ impl Default for Parser {
             params: Vec::new(),
             intermediates: Vec::new(),
             string: Vec::new(),
+            string_overflow: false,
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
@@ -82,6 +84,7 @@ impl Parser {
         self.params.clear();
         self.intermediates.clear();
         self.string.clear();
+        self.string_overflow = false;
     }
 
     fn advance_byte(&mut self, term: &mut Terminal, byte: u8) {
@@ -89,7 +92,11 @@ impl Parser {
             State::Ground => self.ground(term, byte),
             State::Escape => self.escape(term, byte),
             State::EscapeIntermediate => match byte {
-                0x20..=0x2f => self.intermediates.push(byte),
+                0x20..=0x2f => {
+                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                        self.intermediates.push(byte);
+                    }
+                }
                 0x30..=0x7e => {
                     term.esc_dispatch(&self.intermediates, byte);
                     self.clear_sequence();
@@ -142,10 +149,16 @@ impl Parser {
                 _ => {}
             },
             State::CsiParam => match byte {
-                0x30..=0x3f => {
+                0x30..=0x3b => {
                     if self.params.len() < MAX_CSI_PARAMS {
                         self.params.push(byte);
                     }
+                }
+                0x3c..=0x3f => {
+                    // Private markers are only valid before the parameter
+                    // bytes; anywhere else the whole sequence is malformed.
+                    self.clear_sequence();
+                    self.state = State::CsiIgnore;
                 }
                 0x20..=0x2f => {
                     if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
@@ -215,7 +228,9 @@ impl Parser {
             },
             State::Osc => match byte {
                 0x07 => {
-                    term.osc_dispatch(&self.string);
+                    if !self.string_overflow {
+                        term.osc_dispatch(&self.string);
+                    }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
@@ -227,12 +242,16 @@ impl Parser {
                 _ => {
                     if self.string.len() < MAX_OSC {
                         self.string.push(byte);
+                    } else {
+                        self.string_overflow = true;
                     }
                 }
             },
             State::OscEsc => match byte {
                 b'\\' => {
-                    term.osc_dispatch(&self.string);
+                    if !self.string_overflow {
+                        term.osc_dispatch(&self.string);
+                    }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
@@ -252,12 +271,16 @@ impl Parser {
                 _ => {
                     if self.string.len() < MAX_APC {
                         self.string.push(byte);
+                    } else {
+                        self.string_overflow = true;
                     }
                 }
             },
             State::ApcEsc => match byte {
                 b'\\' => {
-                    term.apc_dispatch(&self.string);
+                    if !self.string_overflow {
+                        term.apc_dispatch(&self.string);
+                    }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
@@ -276,12 +299,16 @@ impl Parser {
                 _ => {
                     if self.string.len() < MAX_DCS {
                         self.string.push(byte);
+                    } else {
+                        self.string_overflow = true;
                     }
                 }
             },
             State::DcsEsc => match byte {
                 b'\\' => {
-                    term.dcs_dispatch(&self.string);
+                    if !self.string_overflow {
+                        term.dcs_dispatch(&self.string);
+                    }
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
@@ -315,13 +342,17 @@ impl Parser {
     fn ground(&mut self, term: &mut Terminal, byte: u8) {
         match byte {
             0x1b => {
+                self.flush_utf8(term);
                 self.clear_sequence();
                 self.state = State::Escape;
             }
             0x00..=0x1f => {
+                self.flush_utf8(term);
                 term.execute_byte(byte);
             }
-            0x7f => {}
+            0x7f => {
+                self.flush_utf8(term);
+            }
             0x20..=0x7e => {
                 self.flush_utf8(term);
                 term.print_char(byte as char);
@@ -329,11 +360,11 @@ impl Parser {
             _ => {
                 // UTF-8 multibyte sequence.
                 if self.utf8_need == 0 {
-                    let (need, mask) = if byte & 0xe0 == 0xc0 {
+                    let (need, mask) = if (0xc2..=0xdf).contains(&byte) {
                         (1, 0x1f)
-                    } else if byte & 0xf0 == 0xe0 {
+                    } else if (0xe0..=0xef).contains(&byte) {
                         (2, 0x0f)
-                    } else if byte & 0xf8 == 0xf0 {
+                    } else if (0xf0..=0xf4).contains(&byte) {
                         (3, 0x07)
                     } else {
                         term.print_char('\u{fffd}');
@@ -347,12 +378,23 @@ impl Parser {
                     self.utf8_len += 1;
                     self.utf8_need -= 1;
                     if self.utf8_need == 0 {
+                        let seq_len = self.utf8_len;
                         let mut cp: u32 = 0;
-                        for byte in &self.utf8_buf[..self.utf8_len] {
+                        for byte in &self.utf8_buf[..seq_len] {
                             cp = (cp << 6) | *byte as u32;
                         }
                         self.utf8_len = 0;
-                        let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
+                        let min_cp = match seq_len {
+                            2 => 0x80,
+                            3 => 0x800,
+                            4 => 0x10000,
+                            _ => 0,
+                        };
+                        let ch = if cp < min_cp || cp > 0x10_FFFF {
+                            '\u{fffd}'
+                        } else {
+                            char::from_u32(cp).unwrap_or('\u{fffd}')
+                        };
                         term.print_char(ch);
                     }
                 } else {
@@ -401,7 +443,9 @@ impl Parser {
                 self.state = State::Ground;
             }
             b' '..=b'/' => {
-                self.intermediates.push(byte);
+                if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                    self.intermediates.push(byte);
+                }
                 self.state = State::EscapeIntermediate;
             }
             b'0'..=b'~' => {

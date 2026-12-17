@@ -12,7 +12,7 @@
     "cursorStyle": "block",
     "cursorBlink": true,
     "shell": "",
-    "splashSeen": false,
+    "showSplash": false,
     "starshipTheme": "darky-blue"
   },
   "looks": {

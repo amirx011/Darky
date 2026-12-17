@@ -6,10 +6,10 @@ use crate::assets;
 use crate::palette::{self, Palette};
 use crate::theme;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EMBED_FF_CONFIG: &str = include_str!("../../../legacy/config.jsonc");
 const EMBED_FF_STARTUP: &str = include_str!("../../../legacy/config-startup.jsonc");
@@ -29,6 +29,20 @@ Usage:
   darky-theme update            re-apply the active theme (e.g. after editing files)
   darky-theme help              this text
 ";
+
+/// Create a private (0700) staging directory under `~/.cache/darky`.
+fn private_staging_dir(tag: &str) -> Option<PathBuf> {
+    let base = app::home().join(".cache/darky");
+    fs::create_dir_all(&base).ok()?;
+    let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("{tag}-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    Some(dir)
+}
 
 fn legacy_asset(name: &str, embedded: &str) -> String {
     let path = app::assets_dir().join(name);
@@ -86,22 +100,30 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
                     Some(url) => {
                         if app::ask("  Install fastfetch?") {
                             app::info("Installing fastfetch via direct download...");
-                            let downloaded = app::run_quiet(
-                                "curl",
-                                &[
-                                    "-fsSL",
-                                    "--connect-timeout",
-                                    "20",
-                                    &url,
-                                    "-o",
-                                    "/tmp/fastfetch.deb",
-                                ],
-                            );
-                            let installed = downloaded
-                                && app::run_status(
-                                    "sudo",
-                                    &["apt", "install", "-y", "/tmp/fastfetch.deb"],
-                                );
+                            let staging = private_staging_dir("fastfetch");
+                            let deb = staging.as_ref().map(|dir| dir.join("fastfetch.deb"));
+                            let installed = match deb {
+                                Some(deb) => {
+                                    let deb_str = deb.to_string_lossy().to_string();
+                                    let downloaded = app::run_quiet(
+                                        "curl",
+                                        &[
+                                            "-fsSL",
+                                            "--connect-timeout",
+                                            "20",
+                                            &url,
+                                            "-o",
+                                            deb_str.as_str(),
+                                        ],
+                                    );
+                                    downloaded
+                                        && app::run_status(
+                                            "sudo",
+                                            &["apt", "install", "-y", deb_str.as_str()],
+                                        )
+                                }
+                                None => false,
+                            };
                             if installed {
                                 app::success("fastfetch installed.");
                             } else {
@@ -109,7 +131,9 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
                                     "fastfetch could not be installed (download or apt failed). Continuing.",
                                 );
                             }
-                            let _ = fs::remove_file("/tmp/fastfetch.deb");
+                            if let Some(dir) = staging {
+                                let _ = fs::remove_dir_all(&dir);
+                            }
                         } else {
                             app::warn("Skipped fastfetch.");
                         }
@@ -753,11 +777,9 @@ pub fn install_starship_from_github() -> bool {
     let url = format!(
         "https://github.com/starship/starship/releases/latest/download/starship-{arch}.tar.gz"
     );
-    let tmp = std::env::temp_dir().join(format!("darky-starship-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    if fs::create_dir_all(&tmp).is_err() {
+    let Some(tmp) = private_staging_dir("starship") else {
         return false;
-    }
+    };
     let archive = tmp.join("starship.tar.gz");
     let downloaded = app::run_quiet(
         "curl",
@@ -787,9 +809,15 @@ pub fn install_starship_from_github() -> bool {
         if let Some(parent) = dest.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if fs::copy(&binary, &dest).is_ok() {
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        let staged = dest.with_file_name(format!(".starship.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&staged);
+        if fs::copy(&binary, &staged).is_ok()
+            && fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).is_ok()
+            && fs::rename(&staged, &dest).is_ok()
+        {
             ok = true;
+        } else {
+            let _ = fs::remove_file(&staged);
         }
     }
     let _ = fs::remove_dir_all(&tmp);

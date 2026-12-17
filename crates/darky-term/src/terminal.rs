@@ -232,6 +232,17 @@ impl Terminal {
         }
     }
 
+    /// Append bytes to the reply queue, capping total buffered output so
+    /// query floods from untrusted output cannot grow memory without bound.
+    fn push_response(&mut self, bytes: &[u8]) {
+        const MAX_RESPONSES: usize = 64 * 1024;
+        let remaining = MAX_RESPONSES.saturating_sub(self.responses.len());
+        if remaining > 0 {
+            let take = bytes.len().min(remaining);
+            self.responses.extend_from_slice(&bytes[..take]);
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
         let mut parser = std::mem::take(&mut self.parser);
         parser.advance(self, bytes);
@@ -569,7 +580,7 @@ impl Terminal {
             return;
         }
         let ch = self.translate_charset(ch);
-        let width = width.min(2);
+        let width = if self.cols < 2 { 1 } else { width.min(2) };
         if self.wrap_pending(width) {
             self.do_wrap();
         }
@@ -616,7 +627,7 @@ impl Terminal {
                 line.cells[x + 1] = spacer;
             }
             // If we overwrote half of an existing wide cell, clean its other half.
-            if x > 0 && line.cells[x].width == 1 && line.cells[x - 1].width == 2 {
+            if x > 0 && line.cells[x - 1].width == 2 {
                 line.cells[x - 1] = Cell::blank(&pen);
             }
             if x + width < cols
@@ -682,28 +693,26 @@ impl Terminal {
     }
 
     fn append_combining(&mut self, ch: char) {
-        let (x, y) = {
+        let (target_x, y) = {
             let s = self.active_screen();
-            // With a pending wrap the last printed cell is AT cursor_x.
-            (
-                if s.wrap_next {
-                    (s.cursor_x + 1).min(self.cols.saturating_sub(1))
-                } else {
-                    s.cursor_x
-                },
-                s.cursor_y,
-            )
-        };
-        let target_x = if x > 0 {
-            let s = self.active_screen();
-            let candidate = x - 1;
-            if s.lines[y].cells[candidate].is_spacer() && candidate > 0 {
+            let y = s.cursor_y;
+            let candidate = if s.wrap_next {
+                s.cursor_x.min(self.cols.saturating_sub(1))
+            } else {
+                s.cursor_x.saturating_sub(1)
+            };
+            let tx = if s
+                .lines
+                .get(y)
+                .and_then(|l| l.cells.get(candidate))
+                .is_some_and(Cell::is_spacer)
+                && candidate > 0
+            {
                 candidate - 1
             } else {
                 candidate
-            }
-        } else {
-            0
+            };
+            (tx, y)
         };
         let screen = self.active_screen_mut();
         if let Some(line) = screen.lines.get_mut(y) {
@@ -735,20 +744,19 @@ impl Terminal {
 
     fn insert_blanks_at(&mut self, x: usize, count: usize) {
         let cols = self.cols;
+        let (left, right) = self.horizontal_margins();
+        let right = right.min(cols);
+        let left = left.min(right);
         let y = self.active_screen().cursor_y;
         let pen = self.erase_pen();
         let screen = self.active_screen_mut();
         let line = &mut screen.lines[y];
-        if x >= cols {
+        if x < left || x >= right {
             return;
         }
-        let count = count.min(cols - x);
+        let count = count.min(right - x);
         line.cells.truncate(cols);
-        for cell in line.cells[x..].iter_mut().rev() {
-            // no-op placeholder to keep borrowck clear
-            let _ = cell;
-        }
-        let tail: Vec<Cell> = line.cells[x..cols - count].to_vec();
+        let tail: Vec<Cell> = line.cells[x..right - count].to_vec();
         for (i, cell) in tail.into_iter().enumerate() {
             line.cells[x + count + i] = cell;
         }
@@ -850,7 +858,8 @@ impl Terminal {
             0x09 => self.tab_forward(1),
             0x0a..=0x0c => {
                 if self.newline_mode {
-                    self.active_screen_mut().cursor_x = 0;
+                    let left = self.horizontal_margins().0;
+                    self.active_screen_mut().cursor_x = left;
                 }
                 self.line_feed_index();
                 let y = self.active_screen().cursor_y;
@@ -1059,7 +1068,9 @@ impl Terminal {
                 for row in 0..rows {
                     self.erase_cells(row, 0, cols);
                 }
-                self.graphics.placements.clear();
+                self.graphics
+                    .placements
+                    .retain(|p| p.abs_row < self.scrolled_lines);
             }
             3 => {
                 // ED 3 erases saved scrollback only; the visible screen (and
@@ -1146,6 +1157,9 @@ impl Terminal {
         let pen = Pen::default();
         self.primary = Screen::new(cols, rows, &pen);
         self.alt = Screen::new(cols, rows, &pen);
+        self.tab_stops = (0..cols).map(|i| i % 8 == 0).collect();
+        self.synchronized_output = false;
+        self.last_printed = None;
         self.alt_active = false;
         self.scroll_offset_clear();
         self.auto_wrap = true;
@@ -1153,7 +1167,7 @@ impl Terminal {
         self.newline_mode = false;
         self.cursor_visible = true;
         self.cursor_blink = true;
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = self.default_cursor_shape;
         self.app_cursor_keys = false;
         self.app_keypad = false;
         self.bracketed_paste = false;
@@ -1188,14 +1202,20 @@ impl Terminal {
         self.app_cursor_keys = false;
         self.app_keypad = false;
         self.cursor_visible = true;
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = self.default_cursor_shape;
         self.kitty_keyboard = KittyKeyboardState::default();
         self.mouse_mode = MouseMode::Off;
         self.bracketed_paste = false;
         self.focus_reporting = false;
+        self.synchronized_output = false;
+        self.last_printed = None;
         let pen = Pen::default();
         self.primary.pen = pen;
         self.alt.pen = pen;
+        self.primary.origin_mode = false;
+        self.primary.charset = 0;
+        self.alt.origin_mode = false;
+        self.alt.charset = 0;
         self.active_screen_mut().scroll_top = 0;
         self.active_screen_mut().scroll_bottom = self.rows - 1;
         self.active_screen_mut().saved_cursor = None;
@@ -1223,8 +1243,9 @@ impl Terminal {
                 self.mark_row(y);
             }
             b'E' => {
+                let left = self.horizontal_margins().0;
                 let s = self.active_screen_mut();
-                s.cursor_x = 0;
+                s.cursor_x = left;
                 self.line_feed_index();
                 let y = self.active_screen().cursor_y;
                 self.mark_row(y);
@@ -1245,7 +1266,7 @@ impl Terminal {
             b'>' => self.app_keypad = false,
             b'N' | b'O' => {}
             b'Z' => {
-                self.responses.extend_from_slice(b"\x1b[?62;c");
+                self.push_response(b"\x1b[?62;c");
             }
             _ => {}
         }
@@ -1277,8 +1298,7 @@ impl Terminal {
             let private = prefix_char == Some(b'?');
             let state = self.mode_state(private, mode);
             let q = if private { "?" } else { "" };
-            self.responses
-                .extend_from_slice(format!("\x1b[{q}{mode};{state}$y").as_bytes());
+            self.push_response(format!("\x1b[{q}{mode};{state}$y").as_bytes());
             return;
         }
         if intermediates
@@ -1362,12 +1382,14 @@ impl Terminal {
             b'E' => {
                 let n = p(0, 1);
                 self.move_cursor_rel(0, n as i32);
-                self.active_screen_mut().cursor_x = 0;
+                let left = self.horizontal_margins().0;
+                self.active_screen_mut().cursor_x = left;
             }
             b'F' => {
                 let n = p(0, 1);
                 self.move_cursor_rel(0, -(n as i32));
-                self.active_screen_mut().cursor_x = 0;
+                let left = self.horizontal_margins().0;
+                self.active_screen_mut().cursor_x = left;
             }
             b'G' | b'`' => {
                 let col = p(0, 1).saturating_sub(1);
@@ -1477,11 +1499,11 @@ impl Terminal {
             }
             b'c' => {
                 if params.is_empty() {
-                    self.responses.extend_from_slice(b"\x1b[?62;c");
+                    self.push_response(b"\x1b[?62;c");
                 } else {
                     let arg = params.first().and_then(|g| g.first()).copied().unwrap_or(0);
                     if arg == 0 {
-                        self.responses.extend_from_slice(b"\x1b[?62;c");
+                        self.push_response(b"\x1b[?62;c");
                     }
                 }
             }
@@ -1525,14 +1547,18 @@ impl Terminal {
             b'n' => {
                 let arg = p(0, 0);
                 match arg {
-                    5 => self.responses.extend_from_slice(b"\x1b[0n"),
+                    5 => self.push_response(b"\x1b[0n"),
                     6 => {
                         let (x, y) = self.cursor_position();
                         let origin = self.active_screen().origin_mode;
                         let top = self.active_screen().scroll_top;
                         let y = if origin { y.saturating_sub(top) } else { y };
-                        self.responses
-                            .extend_from_slice(format!("\x1b[{};{}R", y + 1, x + 1).as_bytes());
+                        let x = if origin && self.slrm_enabled {
+                            x.saturating_sub(self.horizontal_margins().0)
+                        } else {
+                            x
+                        };
+                        self.push_response(format!("\x1b[{};{}R", y + 1, x + 1).as_bytes());
                     }
                     _ => {}
                 }
@@ -1586,14 +1612,15 @@ impl Terminal {
                     .unwrap_or(self.rows - 1)
                     .min(self.rows - 1);
                 if top < bottom {
+                    let left = self.horizontal_margins().0;
                     let s = self.active_screen_mut();
                     s.scroll_top = top;
                     s.scroll_bottom = bottom;
                     if s.origin_mode {
-                        s.cursor_x = 0;
+                        s.cursor_x = left;
                         s.cursor_y = top;
                     } else {
-                        s.cursor_x = 0;
+                        s.cursor_x = left;
                         s.cursor_y = 0;
                     }
                     s.wrap_next = false;
@@ -1631,19 +1658,16 @@ impl Terminal {
                 match arg {
                     14 => {
                         let (w, h) = self.screen_px;
-                        self.responses
-                            .extend_from_slice(format!("\x1b[4;{h};{w}t").as_bytes());
+                        self.push_response(format!("\x1b[4;{h};{w}t").as_bytes());
                     }
                     18 => {
                         let rows = self.rows;
                         let cols = self.cols;
-                        self.responses
-                            .extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes());
+                        self.push_response(format!("\x1b[8;{rows};{cols}t").as_bytes());
                     }
                     16 => {
                         let (w, h) = self.cell_px;
-                        self.responses
-                            .extend_from_slice(format!("\x1b[6;{h};{w}t").as_bytes());
+                        self.push_response(format!("\x1b[6;{h};{w}t").as_bytes());
                     }
                     _ => {}
                 }
@@ -1679,27 +1703,29 @@ impl Terminal {
                     let origin = self.active_screen().origin_mode;
                     let top = self.active_screen().scroll_top;
                     let y = if origin { y.saturating_sub(top) } else { y };
-                    self.responses
-                        .extend_from_slice(format!("\x1b[?{};{}R", y + 1, x + 1).as_bytes());
+                    let x = if origin && self.slrm_enabled {
+                        x.saturating_sub(self.horizontal_margins().0)
+                    } else {
+                        x
+                    };
+                    self.push_response(format!("\x1b[?{};{}R", y + 1, x + 1).as_bytes());
                 }
-                15 => self.responses.extend_from_slice(b"\x1b[?13n"),
-                25 => self.responses.extend_from_slice(b"\x1b[?20n"),
+                15 => self.push_response(b"\x1b[?13n"),
+                25 => self.push_response(b"\x1b[?20n"),
                 996 => {
                     let code = if self.light_theme { 2 } else { 1 };
-                    self.responses
-                        .extend_from_slice(format!("\x1b[?996;{code}n").as_bytes());
+                    self.push_response(format!("\x1b[?996;{code}n").as_bytes());
                 }
                 _ => {}
             },
             b'c' => {
                 // DA1
-                self.responses.extend_from_slice(b"\x1b[?62;4;6;22c");
+                self.push_response(b"\x1b[?62;4;6;22c");
             }
             b'u' => {
                 // Kitty keyboard query
                 let flags = self.kitty_keyboard.flags;
-                self.responses
-                    .extend_from_slice(format!("\x1b[?{}u", flags).as_bytes());
+                self.push_response(format!("\x1b[?{}u", flags).as_bytes());
             }
             b'p' => {
                 if first == 1 {
@@ -1718,16 +1744,20 @@ impl Terminal {
         match final_byte {
             b'u' => {
                 let flags = values.first().copied().unwrap_or(0).min(31) as u8;
+                const MAX_KITTY_KB_STACK: usize = 64;
+                if self.kitty_keyboard.stack.len() >= MAX_KITTY_KB_STACK {
+                    self.kitty_keyboard.stack.remove(0);
+                }
                 self.kitty_keyboard.stack.push(self.kitty_keyboard.flags);
                 self.kitty_keyboard.flags = flags;
             }
             b'c' => {
                 // DA2
-                self.responses.extend_from_slice(b"\x1b[>0;2;0c");
+                self.push_response(b"\x1b[>0;2;0c");
             }
             b'q' => {
                 // XTVERSION
-                self.responses.extend_from_slice(
+                self.push_response(
                     format!("\x1bP>|darky({})\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
                 );
             }
@@ -1815,11 +1845,14 @@ impl Terminal {
                     self.default_fg = self.base_fg;
                     self.default_bg = self.base_bg;
                 }
+                self.dirty = true;
+                self.dirty_rows.fill(true);
             }
             6 => {
+                let left = self.horizontal_margins().0;
                 let s = self.active_screen_mut();
                 s.origin_mode = on;
-                s.cursor_x = 0;
+                s.cursor_x = left;
                 s.cursor_y = if on { s.scroll_top } else { 0 };
                 s.wrap_next = false;
             }
@@ -2017,14 +2050,16 @@ impl Terminal {
                 self.title = rest.to_string();
             }
             "7" => {
-                let path = rest.strip_prefix("file://").unwrap_or(rest);
-                // file://hostname/path -> /path
-                let path = if let Some(idx) = path.find('/') {
-                    &path[idx..]
-                } else {
-                    path
-                };
-                self.cwd = Some(percent_decode(path));
+                if !rest.is_empty() {
+                    let path = rest.strip_prefix("file://").unwrap_or(rest);
+                    // file://hostname/path -> /path
+                    let path = if let Some(idx) = path.find('/') {
+                        &path[idx..]
+                    } else {
+                        path
+                    };
+                    self.cwd = Some(percent_decode(path));
+                }
             }
             "8" => {
                 let mut it = rest.splitn(2, ';');
@@ -2133,9 +2168,7 @@ impl Terminal {
             "10" => {
                 if rest == "?" {
                     let rgb = self.default_fg;
-                    self.responses.extend_from_slice(
-                        format!("\x1b]10;{}\x1b\\", format_rgb_osc(rgb)).as_bytes(),
-                    );
+                    self.push_response(format!("\x1b]10;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.default_fg = rgb;
                 }
@@ -2143,9 +2176,7 @@ impl Terminal {
             "11" => {
                 if rest == "?" {
                     let rgb = self.default_bg;
-                    self.responses.extend_from_slice(
-                        format!("\x1b]11;{}\x1b\\", format_rgb_osc(rgb)).as_bytes(),
-                    );
+                    self.push_response(format!("\x1b]11;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.default_bg = rgb;
                 }
@@ -2153,9 +2184,7 @@ impl Terminal {
             "12" => {
                 if rest == "?" {
                     let rgb = self.cursor_color;
-                    self.responses.extend_from_slice(
-                        format!("\x1b]12;{}\x1b\\", format_rgb_osc(rgb)).as_bytes(),
-                    );
+                    self.push_response(format!("\x1b]12;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
                     self.cursor_color = rgb;
                 }
@@ -2188,7 +2217,7 @@ impl Terminal {
             }
         }
         if !out.is_empty() {
-            self.responses.extend_from_slice(out.as_bytes());
+            self.push_response(out.as_bytes());
         }
     }
 
@@ -2201,14 +2230,16 @@ impl Terminal {
                 .handle_apc(bytes, cursor, absolute, self.cell_px);
             if let Some((cols, rows, true)) = advance {
                 let cols_n = self.cols.max(1) as u64;
-                let total = cursor.0 as u64 + cols as u64;
-                let mut y = cursor.1 as u64 + (rows.max(1) as u64 - 1) + total / cols_n;
-                let x = (total % cols_n) as usize;
                 let rows_n = self.rows.max(1) as u64;
-                let overflow = y.saturating_sub(rows_n - 1);
+                let eff_cols = (cols as u64).min(cols_n);
+                let eff_rows = (rows.max(1) as u64).min(rows_n);
+                let total = cursor.0 as u64 + eff_cols;
+                let mut y = cursor.1 as u64 + (eff_rows - 1) + total / cols_n;
+                let x = (total % cols_n) as usize;
+                let overflow = y.saturating_sub(rows_n - 1).min(rows_n);
                 if overflow > 0 {
                     self.scroll_up(overflow as usize);
-                    y -= overflow;
+                    y = y.saturating_sub(overflow).min(rows_n - 1);
                 }
                 self.set_cursor(x, y as usize);
             }
@@ -2221,28 +2252,27 @@ impl Terminal {
             // XTGETTCAP: names and values are hex encoded, one reply per name.
             for name_hex in query.split(|b| *b == b';').filter(|part| !part.is_empty()) {
                 let Some(name) = decode_hex(name_hex) else {
-                    self.responses.extend_from_slice(b"\x1bP0+r\x1b\\");
+                    self.push_response(b"\x1bP0+r\x1b\\");
                     continue;
                 };
                 let upper = String::from_utf8_lossy(&name).to_ascii_uppercase();
                 match xtgettcap_value(&upper) {
                     Some(Some(value)) => {
-                        self.responses.extend_from_slice(b"\x1bP1+r");
-                        self.responses.extend_from_slice(&encode_hex(&name));
+                        self.push_response(b"\x1bP1+r");
+                        self.push_response(&encode_hex(&name));
                         self.responses.push(b'=');
-                        self.responses
-                            .extend_from_slice(&encode_hex(value.as_bytes()));
-                        self.responses.extend_from_slice(b"\x1b\\");
+                        self.push_response(&encode_hex(value.as_bytes()));
+                        self.push_response(b"\x1b\\");
                     }
                     Some(None) => {
-                        self.responses.extend_from_slice(b"\x1bP1+r");
-                        self.responses.extend_from_slice(&encode_hex(&name));
-                        self.responses.extend_from_slice(b"\x1b\\");
+                        self.push_response(b"\x1bP1+r");
+                        self.push_response(&encode_hex(&name));
+                        self.push_response(b"\x1b\\");
                     }
                     None => {
-                        self.responses.extend_from_slice(b"\x1bP0+r");
-                        self.responses.extend_from_slice(&encode_hex(&name));
-                        self.responses.extend_from_slice(b"\x1b\\");
+                        self.push_response(b"\x1bP0+r");
+                        self.push_response(&encode_hex(&name));
+                        self.push_response(b"\x1b\\");
                     }
                 }
             }
@@ -2694,8 +2724,11 @@ fn parse_osc_color(spec: &str) -> Option<Rgb> {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 3 {
             let scale = |s: &str| -> Option<u8> {
+                if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
                 let value = u32::from_str_radix(s, 16).ok()?;
-                let max = (1u32 << (4 * s.len().min(4))) - 1;
+                let max = (1u32 << (4 * s.len())) - 1;
                 Some(((value * 255 + max / 2) / max) as u8)
             };
             return Some([scale(parts[0])?, scale(parts[1])?, scale(parts[2])?]);

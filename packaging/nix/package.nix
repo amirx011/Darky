@@ -1,6 +1,7 @@
 { lib
 , rustPlatform
 , pkg-config
+, makeWrapper
 , wayland
 , libxkbcommon
 , xorg
@@ -22,7 +23,22 @@ rustPlatform.buildRustPackage rec {
     lockFile = ../../Cargo.lock;
   };
 
-  nativeBuildInputs = [ pkg-config ];
+  nativeBuildInputs = [ pkg-config makeWrapper ];
+
+  runtimeLibs = [
+    wayland
+    libxkbcommon
+    xorg.libX11
+    xorg.libXcursor
+    xorg.libXi
+    xorg.libXrandr
+    xorg.libxcb
+    vulkan-loader
+    libGL
+    libEGL
+    fontconfig
+    freetype
+  ];
 
   buildInputs = [
     wayland
@@ -41,7 +57,7 @@ rustPlatform.buildRustPackage rec {
   ];
 
   cargoBuildFlags = [ "-p" "darky" ];
-  cargoTestFlags = [ "-p" "darky" ];
+  cargoTestFlags = [ "--workspace" ];
 
   postInstall = ''
     install -Dm644 packaging/common/dev.darky.Darky.metainfo.xml \
@@ -56,6 +72,11 @@ rustPlatform.buildRustPackage rec {
       install -Dm644 "assets/icons/''${size}x''${size}.png" \
         "$out/share/icons/hicolor/''${size}x''${size}/apps/darky.png"
     done
+  '';
+
+  postFixup = ''
+    wrapProgram "$out/bin/darky" \
+      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}"
   '';
 
   meta = {

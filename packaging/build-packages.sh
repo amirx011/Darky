@@ -242,6 +242,10 @@ if errors:
 PY
 
 if [ "$SKIP_BUILD" -eq 0 ] && [ "$BINARY_SET" -eq 0 ]; then
+    if [ "$ARCH" != "$HOST_ARCH" ]; then
+        echo "build-packages.sh: cross-packaging $ARCH on $HOST_ARCH requires --binary <path> built for $ARCH" >&2
+        exit 2
+    fi
     need cargo
     log "Building Darky $VERSION (release)"
     (cd "$ROOT" && cargo build --release --locked -p darky)

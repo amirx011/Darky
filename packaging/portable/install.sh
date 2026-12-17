@@ -17,7 +17,10 @@ mkdir -p "$DEST" "$APPS" "$ICON_DIR/128x128/apps" "$ICON_DIR/512x512/apps"
 install -m 755 "$BIN" "$DEST/darky"
 install -m 644 "$HERE/darky.png" "$ICON_DIR/512x512/apps/darky.png"
 install -m 644 "$HERE/darky-128.png" "$ICON_DIR/128x128/apps/darky.png"
-sed "s|@EXEC@|$DEST/darky|g" "$HERE/darky.desktop" > "$APPS/darky.desktop"
+template="$(<"$HERE/darky.desktop")"
+# Bash 5.2+ treats `&` in a substitution replacement as the matched text.
+shopt -u patsub_replacement 2>/dev/null || true
+printf '%s\n' "${template//@EXEC@/$DEST/darky}" > "$APPS/darky.desktop"
 chmod 644 "$APPS/darky.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

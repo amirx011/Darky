@@ -39,12 +39,7 @@ Requires:       fontconfig
 Requires:       freetype
 %endif
 Recommends:     jetbrains-mono-fonts
-%if 0%{?suse_version}
-Recommends:     jetbrains-mono-fonts
 Recommends:     wl-clipboard
-%else
-Recommends:     wl-clipboard
-%endif
 
 %description
 Darky is a native Linux terminal emulator written in Rust with a custom

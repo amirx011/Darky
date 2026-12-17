@@ -61,6 +61,8 @@ pub struct KittyGraphics {
     pub images: HashMap<u32, Image>,
     pub placements: Vec<Placement>,
     chunk: Option<ChunkState>,
+    /// Set after a fatal chunk error; further chunks are ignored until `m=0`.
+    chunk_aborted: bool,
     /// Responses to bytes written back to the PTY.
     pub responses: Vec<Vec<u8>>,
 }
@@ -74,6 +76,7 @@ impl KittyGraphics {
         self.images.clear();
         self.placements.clear();
         self.chunk = None;
+        self.chunk_aborted = false;
     }
 
     fn next_image_id(&mut self) -> u32 {
@@ -89,8 +92,8 @@ impl KittyGraphics {
         self.next_placement_id
     }
 
-    fn reply(&mut self, id: Option<u32>, quiet: bool, ok: bool, message: &str) {
-        if quiet && ok {
+    fn reply(&mut self, id: Option<u32>, quiet: u8, ok: bool, message: &str) {
+        if (ok && quiet >= 1) || (!ok && quiet >= 2) {
             return;
         }
         let mut out = Vec::new();
@@ -136,8 +139,7 @@ impl KittyGraphics {
             .iter()
             .find(|(k, _)| k == "q")
             .and_then(|(_, v)| v.parse::<u8>().ok())
-            .map(|v| v >= 1)
-            .unwrap_or(false);
+            .unwrap_or(0);
         let more = control
             .iter()
             .find(|(k, _)| k == "m")
@@ -145,19 +147,25 @@ impl KittyGraphics {
             .map(|v| v == 1)
             .unwrap_or(false);
 
-        // A new command abandons any unfinished chunked transfer: control
-        // keys other than `m` only start a fresh transfer.
+        if self.chunk_aborted {
+            if !more {
+                self.chunk_aborted = false;
+            }
+            return None;
+        }
+
+        // A new command abandons any unfinished chunked transfer, but a
+        // continuation chunk repeating the same control values (such as
+        // `a=T` alongside `m=1`) keeps the active transfer alive.
         if self.chunk.is_some()
-            && (control.iter().any(|(k, _)| k == "a")
-                || control
-                    .iter()
-                    .find(|(k, _)| k == "i")
-                    .is_some_and(|(_, v)| {
-                        self.chunk
-                            .as_ref()
-                            .and_then(|c| c.control.iter().find(|(k, _)| k == "i"))
-                            .is_some_and(|(_, old)| old != v)
-                    }))
+            && control.iter().any(|(k, v)| {
+                k != "m"
+                    && self
+                        .chunk
+                        .as_ref()
+                        .and_then(|c| c.control.iter().find(|(ck, _)| ck == k))
+                        .is_some_and(|(_, old)| old != v)
+            })
         {
             self.chunk = None;
         }
@@ -170,6 +178,7 @@ impl KittyGraphics {
         state.payload.push_str(&data);
         if state.payload.len() > MAX_PAYLOAD_B64 {
             self.chunk = None;
+            self.chunk_aborted = true;
             self.reply(None, quiet, false, "EFBIG:payload too large");
             return None;
         }
@@ -257,7 +266,7 @@ impl KittyGraphics {
                     .filter(|(k, _)| **k != id)
                     .map(|(_, img)| img.pixels.len())
                     .sum();
-                if used + pixels.len() > MAX_TOTAL_BYTES {
+                if used.saturating_add(pixels.len()) > MAX_TOTAL_BYTES {
                     self.reply(Some(id), quiet, false, "ENOSPC:image quota exceeded");
                     return None;
                 }
@@ -330,14 +339,18 @@ impl KittyGraphics {
                 let what = get("d").unwrap_or("a");
                 match what {
                     "a" | "A" => self.clear(),
-                    "i" | "I" => {
-                        let id = image_id;
-                        self.images.remove(&id);
-                        self.placements.retain(|p| p.image_id != id);
+                    "i" => {
+                        self.placements.retain(|p| p.image_id != image_id);
+                    }
+                    "I" => {
+                        self.images.remove(&image_id);
+                        self.placements.retain(|p| p.image_id != image_id);
                     }
                     "p" | "P" => {
                         self.placements.retain(|p| {
-                            if placement_id != 0 {
+                            if placement_id != 0 && image_id != 0 {
+                                !(p.placement_id == placement_id && p.image_id == image_id)
+                            } else if placement_id != 0 {
                                 p.placement_id != placement_id
                             } else if image_id != 0 {
                                 p.image_id != image_id
@@ -409,13 +422,17 @@ impl KittyGraphics {
         let src_w = if src_w == 0 {
             w.saturating_sub(src_x)
         } else {
-            src_w
+            src_w.min(w.saturating_sub(src_x))
         };
         let src_h = if src_h == 0 {
             h.saturating_sub(src_y)
         } else {
-            src_h
+            src_h.min(h.saturating_sub(src_y))
         };
+        if placement_id != 0 {
+            self.placements
+                .retain(|p| !(p.image_id == image_id && p.placement_id == pid));
+        }
         if self.placements.len() >= MAX_PLACEMENTS {
             self.placements.remove(0);
         }
@@ -452,11 +469,12 @@ fn decode_raw(
         return None;
     }
     let pixels = (w as usize).checked_mul(h as usize)?;
+    let rgba_bytes = pixels.checked_mul(4)?;
     let expected = pixels.checked_mul(if format == 24 { 3 } else { 4 })?;
-    if expected > MAX_IMAGE_BYTES || bytes.len() != expected {
+    if rgba_bytes > MAX_IMAGE_BYTES || bytes.len() != expected {
         return None;
     }
-    let mut rgba = Vec::with_capacity(pixels * 4);
+    let mut rgba = Vec::with_capacity(rgba_bytes);
     if format == 24 {
         for chunk in bytes.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
@@ -485,6 +503,12 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         {
             return None;
         }
+        let est_rgba = (hdr.width as usize)
+            .checked_mul(hdr.height as usize)?
+            .checked_mul(4)?;
+        if est_rgba > MAX_IMAGE_BYTES {
+            return None;
+        }
     }
     if reader.output_buffer_size() > MAX_IMAGE_BYTES {
         return None;
@@ -492,8 +516,12 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let data = &buf[..info.buffer_size()];
-    let pixels = info.width as usize * info.height as usize;
-    let mut rgba = Vec::with_capacity(pixels * 4);
+    let pixels = (info.width as usize).checked_mul(info.height as usize)?;
+    let rgba_bytes = pixels.checked_mul(4)?;
+    if rgba_bytes > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(rgba_bytes);
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(data),
         png::ColorType::Rgb => {
@@ -513,7 +541,7 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
         png::ColorType::Indexed => return None,
     }
-    if rgba.len() != pixels * 4 {
+    if rgba.len() != rgba_bytes {
         return None;
     }
     Some((info.width, info.height, rgba))

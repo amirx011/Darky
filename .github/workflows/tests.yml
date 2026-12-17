@@ -25,7 +25,7 @@ jobs:
             packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
       - name: Python packaging writer syntax check
-        run: python3 -m py_compile packaging/package-writers.py
+        run: python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py
       - name: ShellCheck
         run: |
           sudo apt-get update
@@ -81,6 +81,10 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests (emulator, renderer, core, legacy)
         run: cargo test --workspace --locked
+      - name: Dependency and license policy
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check licenses bans sources
       - name: Build release binary
         run: |
           cargo build --release --locked -p darky
@@ -103,6 +107,9 @@ jobs:
             terminals: kitty,ghostty,foot,alacritty,wezterm,st
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build legacy Rust binary
+        run: cargo build --release --locked -p darky-legacy
       - name: Run desktop/terminal matrix
         env:
           DARKY_TEST_DESKTOP: ${{ matrix.desktop }}

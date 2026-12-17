@@ -11,6 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NEW="$1"
 
 python3 - "$ROOT" "$NEW" <<'PY'
+import datetime
 import pathlib
 import re
 import sys
@@ -66,8 +67,8 @@ sub(
 )
 sub(
     "packaging/common/dev.darky.Darky.metainfo.xml",
-    r'<release version="[^"]+"',
-    f'<release version="{new}"',
+    r'<release version="[^"]+" date="[^"]+"',
+    f'<release version="{new}" date="{datetime.date.today().isoformat()}"',
     count=1,
 )
 
@@ -87,7 +88,8 @@ if old_ebuild != new_ebuild:
 print(f"Updated Darky version metadata to {new}")
 print(
     "Reminder: refresh source checksums in packaging/alpine/APKBUILD, "
-    "packaging/void/template and packaging/solus/package.yml once the new "
+    "packaging/void/template, packaging/solus/package.yml, "
+    "packaging/arch/PKGBUILD and packaging/arch/.SRCINFO once the new "
     "tag archive exists."
 )
 PY

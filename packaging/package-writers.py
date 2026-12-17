@@ -64,21 +64,34 @@ ALPINE_DEPS = [
     "hicolor-icon-theme",
 ]
 VOID_DEPS = [
-    "wayland",
-    "libxkbcommon",
-    "fontconfig",
-    "freetype",
-    "mesa",
-    "vulkan-loader",
-    "hicolor-icon-theme",
+    "libwayland-client>=0",
+    "libwayland-egl>=0",
+    "libxkbcommon>=0",
+    "libxkbcommon-x11>=0",
+    "libxcb>=0",
+    "libX11>=0",
+    "libXcursor>=0",
+    "libXi>=0",
+    "libXrandr>=0",
+    "vulkan-loader>=0",
+    "mesa>=0",
+    "fontconfig>=0",
+    "freetype>=0",
+    "hicolor-icon-theme>=0",
 ]
 SOLUS_DEPS = [
     "wayland",
     "libxkbcommon",
+    "libxkbcommon-x11",
+    "libxcb",
+    "libx11",
+    "libxcursor",
+    "libxi",
+    "libxrandr",
     "fontconfig",
     "freetype2",
     "mesa",
-    "vulkan",
+    "vulkan-loader",
     "hicolor-icon-theme",
 ]
 GENTOO_RDEPEND = (
@@ -184,7 +197,8 @@ def collect_entries(stage, include_dirs=True):
                     )
                 )
             elif stat.S_ISREG(st.st_mode):
-                data = open(full, "rb").read()
+                with open(full, "rb") as fh:
+                    data = fh.read()
                 entries.append(
                     Entry(
                         rel,
@@ -256,7 +270,6 @@ def write_apk(stage, version, arch, out, timestamp):
     entries = collect_entries(stage, include_dirs=True)
 
     data_members = []
-    sha1_headers = {}
     for entry in entries:
         pax = None
         if entry.kind == "file":
@@ -264,7 +277,7 @@ def write_apk(stage, version, arch, out, timestamp):
                 "APK-TOOLS.checksum.SHA1": hashlib.sha1(entry.data or b"").hexdigest()
             }
         data_members.append(("./" + entry.rel, entry, pax))
-    data_tar = build_tar(data_members, timestamp, fmt=tarfile.PAX_FORMAT, exact=True)
+    data_tar = build_tar(data_members, timestamp, fmt=tarfile.PAX_FORMAT, exact=False)
     data_gz = gzip.compress(data_tar, compresslevel=9, mtime=0)
     datahash = hashlib.sha256(data_gz).hexdigest()
 
@@ -408,21 +421,21 @@ def write_xbps(stage, version, arch, out, timestamp):
 # ── Solus eopkg ────────────────────────────────────────────────────────────
 def eopkg_file_type(rel):
     path = "/" + rel
-    if path.startswith(("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/libexec")):
+    if path.startswith(("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/libexec/")):
         return "executable"
-    if path.startswith(("/usr/lib", "/lib")):
+    if path.startswith(("/usr/lib/", "/lib/")):
         return "library"
-    if path.startswith("/usr/share/man"):
+    if path.startswith("/usr/share/man/"):
         return "man"
-    if path.startswith(("/usr/share/doc", "/usr/share/help", "/usr/share/gtk-doc")):
+    if path.startswith(("/usr/share/doc/", "/usr/share/help/", "/usr/share/gtk-doc/")):
         return "doc"
-    if path.startswith("/usr/share/info"):
+    if path.startswith("/usr/share/info/"):
         return "info"
-    if path.startswith("/usr/share/locale"):
+    if path.startswith("/usr/share/locale/"):
         return "localedata"
-    if path.startswith("/usr/include"):
+    if path.startswith("/usr/include/"):
         return "header"
-    if path.startswith("/etc"):
+    if path.startswith("/etc/"):
         return "config"
     return "data"
 
@@ -449,7 +462,7 @@ def write_eopkg(stage, version, arch, out, timestamp):
     deps_xml = ""
     if SOLUS_DEPS:
         deps_xml = "        <RuntimeDependencies>\n" + "".join(
-            f'            <Dependency release="1">{xml_escape(dep)}</Dependency>\n'
+            f"            <Dependency>{xml_escape(dep)}</Dependency>\n"
             for dep in SOLUS_DEPS
         ) + "        </RuntimeDependencies>\n"
     nested_source = (
@@ -535,7 +548,7 @@ def write_eopkg(stage, version, arch, out, timestamp):
 def write_gpkg(stage, version, arch, out, timestamp):
     arch = canonical_arch(arch)
     stem = f"darky-{version}-1"
-    pf = f"darky-{version}-1"
+    pf = f"darky-{version}"
     category = "x11-terms"
     keywords = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm"}[arch]
     entries = collect_entries(stage, include_dirs=True)
@@ -555,7 +568,7 @@ def write_gpkg(stage, version, arch, out, timestamp):
         "PF": pf,
         "PN": "darky",
         "PV": version,
-        "PVR": f"{version}-1",
+        "PVR": version,
         "RDEPEND": GENTOO_RDEPEND.replace(" ", "\n"),
         "SLOT": "0",
         "SRC_URI": f"https://github.com/amirx011/Darky/archive/refs/tags/v{version}.tar.gz -> {pf}.tar.gz",
@@ -646,7 +659,8 @@ def nar_node(entry):
                     link=target,
                 )
             elif stat.S_ISREG(st.st_mode):
-                data = open(full, "rb").read()
+                with open(full, "rb") as fh:
+                    data = fh.read()
                 child = Entry(
                     name,
                     full,

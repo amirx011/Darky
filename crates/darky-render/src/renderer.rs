@@ -763,12 +763,22 @@ impl Renderer {
     }
 
     pub fn upload_images(&mut self, device: &Device, queue: &Queue, images: &[(u64, &Image)]) {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
         for (id, image) in images {
             let needs_upload = match self.images.get(id) {
                 Some(existing) => existing.generation != image.generation,
                 None => true,
             };
             if !needs_upload || image.width == 0 || image.height == 0 {
+                continue;
+            }
+            if image.width > max_dim || image.height > max_dim {
+                continue;
+            }
+            let expected_len = (image.width as usize)
+                .checked_mul(image.height as usize)
+                .and_then(|p| p.checked_mul(4));
+            if expected_len != Some(image.pixels.len()) {
                 continue;
             }
             let texture = device.create_texture(&TextureDescriptor {
@@ -967,16 +977,20 @@ impl Renderer {
             ui_installed,
         );
         // Bound the shaping cache immediately during fast bursts of output.
-        while self.shaped.len() > 2048 {
-            let Some(oldest) = self
+        // Only evict entries from earlier frames so the current frame's text
+        // is never dropped before it is drawn.
+        if self.shaped.len() > 2048 {
+            let mut stale: Vec<(u64, _)> = self
                 .shaped
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.shaped.remove(&oldest);
+                .filter(|(_, entry)| entry.last_used < frame)
+                .map(|(key, entry)| (entry.last_used, key.clone()))
+                .collect();
+            stale.sort_by_key(|(used, _)| *used);
+            let remove_count = self.shaped.len().saturating_sub(2048);
+            for (_, key) in stale.into_iter().take(remove_count) {
+                self.shaped.remove(&key);
+            }
         }
 
         if self.viewport_size != (width, height) {
@@ -985,9 +999,9 @@ impl Renderer {
         }
 
         let has_term_text = !scene.texts.is_empty();
-        if has_term_text {
+        let term_ready = has_term_text && {
             let areas = build_text_areas(&scene.texts, &term_keys, &self.shaped, width, height);
-            if let Err(err) = self.text_renderer.prepare(
+            match self.text_renderer.prepare(
                 device,
                 queue,
                 &mut self.font_system,
@@ -996,13 +1010,17 @@ impl Renderer {
                 areas,
                 &mut self.swash_cache,
             ) {
-                eprintln!("darky: text prepare failed: {err:?}");
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: text prepare failed: {err:?}");
+                    false
+                }
             }
-        }
+        };
         let has_ui_text = !scene.ui_texts.is_empty();
-        if has_ui_text {
+        let ui_ready = has_ui_text && {
             let areas = build_text_areas(&scene.ui_texts, &ui_keys, &self.shaped, width, height);
-            if let Err(err) = self.ui_text_renderer.prepare(
+            match self.ui_text_renderer.prepare(
                 device,
                 queue,
                 &mut self.font_system,
@@ -1011,12 +1029,16 @@ impl Renderer {
                 areas,
                 &mut self.swash_cache,
             ) {
-                eprintln!("darky: ui text prepare failed: {err:?}");
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: ui text prepare failed: {err:?}");
+                    false
+                }
             }
-        }
+        };
 
         let has_overlay_text = !scene.overlay_texts.is_empty();
-        if has_overlay_text {
+        let overlay_ready = has_overlay_text && {
             let areas = build_text_areas(
                 &scene.overlay_texts,
                 &overlay_keys,
@@ -1024,7 +1046,7 @@ impl Renderer {
                 width,
                 height,
             );
-            if let Err(err) = self.overlay_text_renderer.prepare(
+            match self.overlay_text_renderer.prepare(
                 device,
                 queue,
                 &mut self.font_system,
@@ -1033,9 +1055,13 @@ impl Renderer {
                 areas,
                 &mut self.swash_cache,
             ) {
-                eprintln!("darky: overlay text prepare failed: {err:?}");
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: overlay text prepare failed: {err:?}");
+                    false
+                }
             }
-        }
+        };
 
         // Reuse the persistent instance buffers; only upload when non-empty.
         let quad_count = scene.quads.len() as u32;
@@ -1152,7 +1178,7 @@ impl Renderer {
                 }
             }
 
-            if has_term_text {
+            if term_ready {
                 if let Err(err) = self
                     .text_renderer
                     .render(&self.atlas, &self.viewport, &mut pass)
@@ -1199,7 +1225,7 @@ impl Renderer {
                 pass.draw(0..6, 0..ui_quad_count);
             }
 
-            if has_ui_text {
+            if ui_ready {
                 if let Err(err) =
                     self.ui_text_renderer
                         .render(&self.atlas, &self.viewport, &mut pass)
@@ -1215,7 +1241,7 @@ impl Renderer {
                 pass.draw(0..6, 0..overlay_count);
             }
 
-            if has_overlay_text {
+            if overlay_ready {
                 if let Err(err) =
                     self.overlay_text_renderer
                         .render(&self.atlas, &self.viewport, &mut pass)
@@ -1292,13 +1318,12 @@ pub fn configure_surface(
         .contains(&CompositeAlphaMode::PreMultiplied)
     {
         CompositeAlphaMode::PreMultiplied
-    } else if caps
-        .alpha_modes
-        .contains(&CompositeAlphaMode::PostMultiplied)
-    {
-        CompositeAlphaMode::PostMultiplied
-    } else {
+    } else if caps.alpha_modes.contains(&CompositeAlphaMode::Auto) {
         CompositeAlphaMode::Auto
+    } else if caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
+        CompositeAlphaMode::Opaque
+    } else {
+        CompositeAlphaMode::PostMultiplied
     };
     let transparent = matches!(
         alpha_mode,

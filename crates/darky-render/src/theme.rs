@@ -41,7 +41,7 @@ pub struct Defaults {
     pub cursor_blink: bool,
     pub shell: String,
     pub starship_theme: String,
-    pub splash_seen: bool,
+    pub show_splash: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -59,6 +59,9 @@ pub fn presets() -> PresetFile {
 /// Parse `#rrggbb` (or `#rgb`) into 8-bit RGB.
 pub fn hex_to_rgb(hex: &str) -> [u8; 3] {
     let value = hex.trim().trim_start_matches('#');
+    if !value.is_ascii() {
+        return [0, 0, 0];
+    }
     let expand = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
     if value.len() >= 6 {
         [
@@ -108,7 +111,8 @@ pub struct Config {
     pub shell: String,
     /// Starship palette name (`darky-blue`, `darky-purple`, ...).
     pub starship_theme: String,
-    pub splash_seen: bool,
+    /// Show the branded splash animation on startup (off by default).
+    pub show_splash: bool,
     pub close_on_exit: bool,
     /// User-overridable shortcuts, keyed by action name.
     pub keybindings: std::collections::BTreeMap<String, String>,
@@ -252,7 +256,7 @@ impl Config {
             cursor_blink: d.cursor_blink,
             shell: d.shell.clone(),
             starship_theme: d.starship_theme.clone(),
-            splash_seen: d.splash_seen,
+            show_splash: d.show_splash,
             close_on_exit: false,
             keybindings: default_keybindings(),
             restore_session: true,
@@ -346,8 +350,8 @@ impl Config {
                 cfg.starship_theme = v.to_string();
             }
         }
-        if let Some(v) = obj.get("splashSeen").and_then(|v| v.as_bool()) {
-            cfg.splash_seen = v;
+        if let Some(v) = obj.get("showSplash").and_then(|v| v.as_bool()) {
+            cfg.show_splash = v;
         }
         if let Some(v) = obj.get("closeOnExit").and_then(|v| v.as_bool()) {
             cfg.close_on_exit = v;
@@ -400,7 +404,7 @@ impl Config {
             "cursorBlink": self.cursor_blink,
             "shell": self.shell,
             "starshipTheme": self.starship_theme,
-            "splashSeen": self.splash_seen,
+            "showSplash": self.show_splash,
             "closeOnExit": self.close_on_exit,
             "restoreSession": self.restore_session,
             "confirmPaste": self.confirm_paste,
@@ -424,9 +428,22 @@ impl Config {
                 _ => None,
             })
             .unwrap_or_default();
-        if let Ok(serde_json::Value::Object(known)) =
+        if let Ok(serde_json::Value::Object(mut known)) =
             serde_json::from_str::<serde_json::Value>(&self.to_json())
         {
+            if let Some(serde_json::Value::Object(known_kb)) = known.remove("keybindings") {
+                match root
+                    .entry("keybindings")
+                    .or_insert_with(|| serde_json::Value::Object(Default::default()))
+                {
+                    serde_json::Value::Object(existing_kb) => {
+                        for (action, value) in known_kb {
+                            existing_kb.insert(action, value);
+                        }
+                    }
+                    slot => *slot = serde_json::Value::Object(known_kb),
+                }
+            }
             for (k, v) in known {
                 root.insert(k, v);
             }
@@ -598,5 +615,23 @@ mod tests {
     fn parses_hex_variants() {
         assert_eq!(hex_to_rgb("#ff8000"), [255, 128, 0]);
         assert_eq!(hex_to_rgb("#f80"), [255, 136, 0]);
+    }
+
+    #[test]
+    fn hex_to_rgb_handles_non_ascii_without_panic() {
+        assert_eq!(hex_to_rgb("سلام دنیا"), [0, 0, 0]);
+        assert_eq!(hex_to_rgb("#🔥🔥🔥"), [0, 0, 0]);
+    }
+
+    #[test]
+    fn to_json_merged_preserves_future_keybinding_actions() {
+        let p = presets();
+        let cfg = Config::defaults(&p);
+        let existing = r#"{"future":1,"keybindings":{"future_action":"Alt+F9","copy":"Old"}}"#;
+        let merged = cfg.to_json_merged(Some(existing));
+        let value: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(value["future"], 1);
+        assert_eq!(value["keybindings"]["future_action"], "Alt+F9");
+        assert_eq!(value["keybindings"]["copy"], "Ctrl+Shift+C");
     }
 }

@@ -629,7 +629,8 @@ pub fn remove_starship_inner(force_confirm: bool) -> bool {
             line.contains("starship init") && line.contains("# Darky")
         });
         remove_matching_where(&rc, |line| {
-            line.starts_with("export PATH=\"") && line.ends_with("# Darky")
+            (line.starts_with("export PATH=\"") || line.starts_with("fish_add_path \""))
+                && line.ends_with("# Darky")
         });
         if !preexisting {
             remove_matching(&rc, "starship init");

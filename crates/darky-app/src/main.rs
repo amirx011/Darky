@@ -561,7 +561,7 @@ impl App {
     fn new(proxy: EventLoopProxy) -> Self {
         let presets = presets();
         let raw = app_config::load_config();
-        let mut config = raw
+        let config = raw
             .as_deref()
             .map(|raw| Config::from_json(raw, &presets))
             .unwrap_or_else(|| Config::defaults(&presets));
@@ -571,13 +571,12 @@ impl App {
         let now = Instant::now();
         let config_stamp = config_stamp();
 
-        let mut splash = None;
-        let mut save_dirty = false;
-        if !config.splash_seen {
-            config.splash_seen = true;
-            splash = Some(SplashState::new(now));
-            save_dirty = true;
-        }
+        let splash = if config.show_splash {
+            Some(SplashState::new(now))
+        } else {
+            None
+        };
+        let save_dirty = false;
 
         let ui = UiState::default();
 
@@ -714,7 +713,12 @@ impl App {
     }
 
     fn blink_on(&self, now: Instant) -> bool {
-        if !self.config.cursor_blink {
+        let term_blink = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.cursor_blink)
+            .unwrap_or(true);
+        if !self.config.cursor_blink || !term_blink {
             return true;
         }
         let elapsed = now.saturating_duration_since(self.last_input).as_millis() as u64;
@@ -1349,12 +1353,7 @@ impl App {
             text.push_str(&shell_quote_path(std::path::Path::new(&path)));
             text.push(' ');
         }
-        self.last_input = Instant::now();
-        self.send_active(text.as_bytes());
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.selection = None;
-        }
-        self.request_redraw();
+        self.paste_text(&text);
     }
 
     fn clear_scrollback(&mut self) {
@@ -1921,6 +1920,9 @@ impl App {
     }
 
     fn save_session(&self) {
+        if self.tabs.is_empty() {
+            return;
+        }
         let groups = self.group_ids();
         let active_group = self
             .active_group()
@@ -2433,9 +2435,13 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Noop => {}
+            HitAction::SplashToggle => {
+                self.config.show_splash = !self.config.show_splash;
+                self.apply_config();
+                self.schedule_save();
+            }
             HitAction::Reset => {
-                let mut defaults = Config::defaults(&self.presets);
-                defaults.splash_seen = true;
+                let defaults = Config::defaults(&self.presets);
                 self.config = defaults;
                 // Reset also restores the legacy Starship palette on disk.
                 let _ = integrations::apply_starship_palette(
@@ -2601,20 +2607,22 @@ impl App {
             self.dismiss_splash(Instant::now());
             return;
         }
-        if event.state == ElementState::Pressed && self.ui.shell_pending.is_some() {
-            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+        if self.ui.shell_pending.is_some() {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
                 self.ui.shell_pending = None;
                 self.request_redraw();
             }
             return;
         }
-        if event.state == ElementState::Pressed && self.ui.shell_installing.is_some() {
+        if self.ui.shell_installing.is_some() {
             return;
         }
-        if event.state == ElementState::Pressed
-            && (self.ui.theme_menu_open || self.ui.starship_menu_open)
-        {
-            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+        if self.ui.theme_menu_open || self.ui.starship_menu_open {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                 self.request_redraw();
@@ -2689,7 +2697,12 @@ impl App {
             self.dismiss_splash(Instant::now());
             return;
         }
-        if self.pending_paste.is_some() {
+        if self.ui.shell_pending.is_some()
+            || self.ui.shell_installing.is_some()
+            || self.ui.theme_menu_open
+            || self.ui.starship_menu_open
+            || self.pending_paste.is_some()
+        {
             return;
         }
         if self.palette_open {
@@ -2866,7 +2879,9 @@ impl App {
                 }
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
-                if self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y)) {
+                if button == Some(MouseButton::Left)
+                    && self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y))
+                {
                     let double = self.last_topbar_click.is_some_and(|t| {
                         now.saturating_duration_since(t) < Duration::from_millis(400)
                     });
@@ -2930,65 +2945,71 @@ impl App {
                             return;
                         }
                     }
-                    if let Some((row, col)) = self.grid_cell(x, y) {
-                        let count = match self.last_click {
-                            Some((at, cell, n))
-                                if now.saturating_duration_since(at)
-                                    < Duration::from_millis(400)
-                                    && cell == (row, col) =>
-                            {
-                                n.saturating_add(1).min(3)
-                            }
-                            _ => 1,
-                        };
-                        self.last_click = Some((now, (row, col), count));
-                        if let Some(tab) = self.tabs.get_mut(self.active) {
-                            let abs = tab.terminal.absolute_row(row);
-                            let (anchor, head) = if self.modifiers.shift_key() {
-                                (
-                                    tab.selection.map(|sel| sel.anchor).unwrap_or((abs, col)),
-                                    (abs, col),
-                                )
-                            } else if count >= 2 {
-                                let line = tab
-                                    .terminal
-                                    .view_line(row, tab.terminal.scroll_offset)
-                                    .cloned();
-                                let Some(line) = line else {
-                                    return;
-                                };
-                                if count >= 3 {
-                                    ((abs, 0), (abs, line.cells.len().saturating_sub(1)))
-                                } else {
-                                    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                                    let clicked = line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
-                                    if !is_word(clicked) {
-                                        ((abs, col), (abs, col))
-                                    } else {
-                                        let mut start = col;
-                                        while start > 0
-                                            && line
-                                                .cells
-                                                .get(start - 1)
-                                                .is_some_and(|c| is_word(c.ch))
-                                        {
-                                            start -= 1;
-                                        }
-                                        let mut end = col;
-                                        while line.cells.get(end + 1).is_some_and(|c| is_word(c.ch))
-                                        {
-                                            end += 1;
-                                        }
-                                        ((abs, start), (abs, end))
-                                    }
+                    if gesture_starts_selection(button) {
+                        if let Some((row, col)) = self.grid_cell(x, y) {
+                            let count = match self.last_click {
+                                Some((at, cell, n))
+                                    if now.saturating_duration_since(at)
+                                        < Duration::from_millis(400)
+                                        && cell == (row, col) =>
+                                {
+                                    n.saturating_add(1).min(3)
                                 }
-                            } else {
-                                ((abs, col), (abs, col))
+                                _ => 1,
                             };
-                            tab.selection = Some(Selection { anchor, head });
+                            self.last_click = Some((now, (row, col), count));
+                            if let Some(tab) = self.tabs.get_mut(self.active) {
+                                let abs = tab.terminal.absolute_row(row);
+                                let (anchor, head) = if self.modifiers.shift_key() {
+                                    (
+                                        tab.selection.map(|sel| sel.anchor).unwrap_or((abs, col)),
+                                        (abs, col),
+                                    )
+                                } else if count >= 2 {
+                                    let line = tab
+                                        .terminal
+                                        .view_line(row, tab.terminal.scroll_offset)
+                                        .cloned();
+                                    let Some(line) = line else {
+                                        return;
+                                    };
+                                    if count >= 3 {
+                                        ((abs, 0), (abs, line.cells.len().saturating_sub(1)))
+                                    } else {
+                                        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                                        let clicked =
+                                            line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
+                                        if !is_word(clicked) {
+                                            ((abs, col), (abs, col))
+                                        } else {
+                                            let mut start = col;
+                                            while start > 0
+                                                && line
+                                                    .cells
+                                                    .get(start - 1)
+                                                    .is_some_and(|c| is_word(c.ch))
+                                            {
+                                                start -= 1;
+                                            }
+                                            let mut end = col;
+                                            while line
+                                                .cells
+                                                .get(end + 1)
+                                                .is_some_and(|c| is_word(c.ch))
+                                            {
+                                                end += 1;
+                                            }
+                                            ((abs, start), (abs, end))
+                                        }
+                                    }
+                                } else {
+                                    ((abs, col), (abs, col))
+                                };
+                                tab.selection = Some(Selection { anchor, head });
+                            }
+                            self.selection_drag = true;
+                            self.request_redraw();
                         }
-                        self.selection_drag = true;
-                        self.request_redraw();
                     }
                 }
             }
@@ -3178,6 +3199,13 @@ impl App {
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
         if self.splash.is_some() {
+            return;
+        }
+        if self.pending_paste.is_some()
+            || self.palette_open
+            || self.ui.shell_pending.is_some()
+            || self.ui.shell_installing.is_some()
+        {
             return;
         }
         if self.modifiers.control_key() {
@@ -3539,7 +3567,9 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.flush_save();
-        self.save_session();
+        if !self.tabs.is_empty() {
+            self.save_session();
+        }
     }
 }
 
@@ -3879,6 +3909,12 @@ fn mouse_button_code(button: Option<MouseButton>) -> Option<u8> {
         Some(MouseButton::Right) => Some(2),
         _ => None,
     }
+}
+
+/// Text selection and top-bar dragging are strictly left-button gestures;
+/// right- and middle-clicks must never arm `selection_drag`.
+fn gesture_starts_selection(button: Option<MouseButton>) -> bool {
+    button == Some(MouseButton::Left)
 }
 
 fn mouse_button_from_code(code: u8) -> Option<MouseButton> {
@@ -4266,8 +4302,24 @@ fn selection_text_for(term: &Terminal, selection: Option<Selection>) -> Option<S
     let ((r0, c0), (r1, c1)) = selection;
     let mut out = String::new();
     for abs_row in r0..=r1 {
-        let line = term.absolute_line(abs_row)?;
-        let start_col = if abs_row == r0 { c0 } else { 0 };
+        let Some(line) = term.absolute_line(abs_row) else {
+            continue;
+        };
+        let mut start_col = if abs_row == r0 { c0 } else { 0 };
+        if start_col > 0
+            && line
+                .cells
+                .get(start_col)
+                .is_some_and(darky_term::Cell::is_spacer)
+        {
+            start_col -= 1;
+        }
+        if line.cells.is_empty() {
+            if abs_row < r1 && !line.wrapped {
+                out.push('\n');
+            }
+            continue;
+        }
         let end = if abs_row == r1 {
             c1.min(line.cells.len().saturating_sub(1))
         } else {
@@ -4639,9 +4691,32 @@ fn shortcut_name(event: &KeyEvent, mods: ModifiersState) -> String {
     }
 }
 
-/// Quote a dropped path for the shell, always single-quoted.
+/// Quote a dropped path for the shell, using ANSI-C `$'...'` quoting when
+/// control characters are present so raw Ctrl/ESC/CR bytes can never reach
+/// the PTY.
 fn shell_quote_path(path: &std::path::Path) -> String {
     let text = path.to_string_lossy();
+    if text.chars().any(|c| c.is_control()) {
+        let mut out = String::from("$'");
+        for ch in text.chars() {
+            match ch {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).as_bytes() {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
@@ -4721,13 +4796,15 @@ fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
     if !current.is_empty() {
         tokens.push(current);
     }
-    let padded = format!(" {} ", tokens.join(" "));
-    let compact = format!(
-        " {} ",
-        lower.split_whitespace().collect::<Vec<_>>().join(" ")
-    );
+    let normalized: Vec<&str> = tokens
+        .iter()
+        .map(|token| token.rsplit('/').next().unwrap_or(token))
+        .collect();
+    let padded = format!(" {} ", normalized.join(" "));
     const DANGEROUS: &[&str] = &[
         " sudo ",
+        " doas ",
+        " pkexec ",
         " rm -rf ",
         " rm -fr ",
         " rm -r -f ",
@@ -4738,6 +4815,7 @@ fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
         " chmod -r 777 ",
         ":(){",
     ];
+    let compact = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     if DANGEROUS
         .iter()
         .any(|pattern| padded.contains(pattern) || compact.contains(pattern))
@@ -4748,17 +4826,8 @@ fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
     tokens.windows(2).any(|pair| {
         pair[0] == "|"
             && matches!(
-                pair[1].as_str(),
-                "sh" | "bash"
-                    | "zsh"
-                    | "dash"
-                    | "ksh"
-                    | "fish"
-                    | "/bin/sh"
-                    | "/bin/bash"
-                    | "/bin/zsh"
-                    | "/usr/bin/sh"
-                    | "/usr/bin/bash"
+                pair[1].rsplit('/').next().unwrap_or(""),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
             )
     })
 }
@@ -4771,7 +4840,8 @@ fn find_urls(text: &str) -> Vec<(usize, usize, String)> {
     while index < text.len() {
         let Some((start, prefix)) = PREFIXES
             .iter()
-            .find_map(|prefix| text[index..].find(prefix).map(|rel| (index + rel, *prefix)))
+            .filter_map(|prefix| text[index..].find(prefix).map(|rel| (index + rel, *prefix)))
+            .min_by_key(|(start, _)| *start)
         else {
             break;
         };
@@ -4835,11 +4905,17 @@ fn open_url(url: &str) {
     if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
         return;
     }
-    let _ = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let url = url.to_string();
+    let _ = std::thread::Builder::new()
+        .name("darky-open-url".into())
+        .spawn(move || {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
 }
 
 fn main() {
@@ -5263,5 +5339,68 @@ mod tests {
         assert_eq!(new_tab_size(Some((30, 10)), 100, 50), (30, 10));
         assert_eq!(new_tab_size(None, 100, 50), (100, 50));
         assert_eq!(new_tab_size(Some((1, 0)), 100, 50), (2, 2));
+    }
+
+    #[test]
+    fn find_urls_returns_earliest_url_across_prefixes() {
+        let found = find_urls("see http://a.example and https://b.example");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["http://a.example", "https://b.example"]);
+    }
+
+    #[test]
+    fn shell_quote_path_escapes_control_chars() {
+        let quoted = shell_quote_path(std::path::Path::new("a\x03\r\n\x1b'"));
+        assert!(quoted.starts_with("$'"), "{quoted:?}");
+        assert!(quoted.ends_with('\''));
+        assert!(!quoted.chars().any(|c| c.is_control()), "{quoted:?}");
+        assert!(quoted.contains("\\x03"));
+        assert!(quoted.contains("\\r"));
+        assert!(quoted.contains("\\n"));
+        assert!(quoted.contains("\\x1b"));
+    }
+
+    #[test]
+    fn is_unsafe_paste_catches_full_paths_and_doas() {
+        assert!(is_unsafe_paste("/usr/bin/sudo id", false));
+        assert!(is_unsafe_paste("/bin/rm -rf /", false));
+        assert!(is_unsafe_paste("curl x | /usr/bin/bash", false));
+        assert!(is_unsafe_paste("doas reboot", false));
+        assert!(is_unsafe_paste("pkexec id", false));
+    }
+
+    #[test]
+    fn selection_text_handles_trimmed_rows_and_wide_spacer_start() {
+        let mut term = Terminal::new(10, 2, 10);
+        term.feed("中x\r\ny".as_bytes());
+        let text = selection_text_for(
+            &term,
+            Some(Selection {
+                anchor: (0, 1),
+                head: (0, 3),
+            }),
+        )
+        .unwrap();
+        assert_eq!(text, "中x");
+
+        let mut trimmed = Terminal::new(10, 3, 10);
+        trimmed.feed(b"a   \r\nb");
+        let text = selection_text_for(
+            &trimmed,
+            Some(Selection {
+                anchor: (0, 0),
+                head: (1, 1),
+            }),
+        )
+        .unwrap();
+        assert_eq!(text, "a\nb");
+    }
+
+    #[test]
+    fn right_click_does_not_start_or_stick_selection_drag() {
+        assert!(!gesture_starts_selection(Some(MouseButton::Right)));
+        assert!(!gesture_starts_selection(Some(MouseButton::Middle)));
+        assert!(!gesture_starts_selection(None));
+        assert!(gesture_starts_selection(Some(MouseButton::Left)));
     }
 }

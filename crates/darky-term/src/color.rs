@@ -119,6 +119,11 @@ impl Cell {
     }
 
     pub fn append_extra(&mut self, ch: char) {
+        const MAX_EXTRA_BYTES: usize = 64;
+        let current_len = self.extra.as_deref().map_or(0, str::len);
+        if current_len + ch.len_utf8() > MAX_EXTRA_BYTES {
+            return;
+        }
         let mut text = self
             .extra
             .take()

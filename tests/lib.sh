@@ -11,7 +11,7 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 # hidden `__test` helpers (or its user-facing CLI) against throwaway $HOME.
 export BIN="${DARKY_LEGACY_BIN:-$ROOT/target/release/darky-legacy}"
 if [ ! -x "$BIN" ]; then
-    cargo build --release --manifest-path "$ROOT/crates/darky-legacy/Cargo.toml" --quiet >/dev/null 2>&1 || true
+    cargo build --release --manifest-path "$ROOT/crates/darky-legacy/Cargo.toml" --quiet
 fi
 export DARKY_LEGACY_BIN="$BIN"
 

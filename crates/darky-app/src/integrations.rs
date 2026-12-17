@@ -8,9 +8,10 @@ use darky_core::config as app_config;
 use darky_render::theme::STARSHIP_THEMES;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
 
@@ -106,13 +107,14 @@ pub fn starship_config_with_palette(existing: Option<&str>, palette: &str) -> St
     let Some(text) = existing.filter(|text| !text.trim().is_empty()) else {
         return template;
     };
-    if !text.contains("[palettes.darky-blue]") {
+    if !text.contains(&format!("[palettes.{palette}]")) {
         return template;
     }
-    if text
+    let has_top_level_palette = text
         .lines()
-        .any(|line| line.trim_start().starts_with("palette = "))
-    {
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .any(is_palette_assignment);
+    if has_top_level_palette {
         return set_starship_palette_line(text, palette);
     }
     // Our palette tables are present but the top-level key was removed:
@@ -135,13 +137,23 @@ pub fn starship_config_with_palette(existing: Option<&str>, palette: &str) -> St
     out
 }
 
+fn is_palette_assignment(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("palette")
+        .is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
 fn set_starship_palette_line(text: &str, palette: &str) -> String {
     let replacement = format!("palette = \"{palette}\"");
     let mut replaced = false;
+    let mut in_table = false;
     let mut lines: Vec<String> = text
         .split('\n')
         .map(|line| {
-            if line.trim_start().starts_with("palette = ") {
+            if line.trim_start().starts_with('[') {
+                in_table = true;
+            }
+            if !in_table && is_palette_assignment(line) {
                 replaced = true;
                 replacement.clone()
             } else {
@@ -154,14 +166,27 @@ fn set_starship_palette_line(text: &str, palette: &str) -> String {
             .iter()
             .position(|line| line.trim_start().starts_with('['))
             .unwrap_or(lines.len());
-        lines.insert(pos, String::new());
-        lines.insert(pos + 1, replacement);
+        if pos == 0 {
+            lines.insert(0, replacement);
+        } else {
+            lines.insert(pos, String::new());
+            lines.insert(pos + 1, replacement);
+        }
     }
     lines.join("\n")
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    // Follow dotfile symlinks so Stow/chezmoi/Nix-managed files keep their
+    // symlink instead of being replaced by a regular file.
+    let resolved;
+    let path = if path.is_symlink() {
+        resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        resolved.as_path()
+    } else {
+        path
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
     }
@@ -238,6 +263,21 @@ pub fn shell_rc_path(home: &Path, shell_id: &str) -> Option<PathBuf> {
     }
 }
 
+fn rc_path_with_config_base(home: &Path, shell_id: &str, config_base: &Path) -> Option<PathBuf> {
+    match shell_id {
+        "fish" => Some(config_base.join("fish/config.fish")),
+        _ => shell_rc_path(home, shell_id),
+    }
+}
+
+/// Whether any non-comment line contains `needle`.
+fn has_active_line(text: &str, needle: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#'))
+        .any(|line| line.contains(needle))
+}
+
 pub fn starship_init_line(shell_id: &str) -> Option<&'static str> {
     match shell_id {
         "bash" => Some("eval \"$(starship init bash)\"  # Darky"),
@@ -262,7 +302,7 @@ pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
         starship_init_line(shell_id).ok_or_else(|| format!("unsupported shell: {shell_id}"))?;
     let existing = fs::read_to_string(rc).unwrap_or_default();
     let mut next = existing.clone();
-    if !next.contains(".local/bin") {
+    if !has_active_line(&next, ".local/bin") {
         let path_line = if shell_id == "fish" {
             "fish_add_path \"$HOME/.local/bin\"  # Darky"
         } else {
@@ -270,7 +310,7 @@ pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
         };
         append_rc_line(&mut next, path_line);
     }
-    if !next.contains("starship init") {
+    if !has_active_line(&next, "starship init") {
         append_rc_line(&mut next, init);
     }
     if next == existing && rc.exists() {
@@ -301,9 +341,16 @@ pub fn enable_starship_for_shells(
     if ids.is_empty() {
         return Err("no supported shell found for Starship init".to_string());
     }
+    let actual_home = home_dir().ok();
+    let config_base = if actual_home.as_deref() == Some(home) {
+        app_config::config_base()
+    } else {
+        home.join(".config")
+    };
     let mut changed = Vec::new();
     for id in ids {
-        let rc = shell_rc_path(home, id).ok_or_else(|| format!("no rc file for shell: {id}"))?;
+        let rc = rc_path_with_config_base(home, id, &config_base)
+            .ok_or_else(|| format!("no rc file for shell: {id}"))?;
         if ensure_starship_init(&rc, id)? {
             changed.push(rc);
         }
@@ -349,6 +396,26 @@ pub fn starship_release_url(machine: &str) -> Option<String> {
     ))
 }
 
+/// Create a private (0700) staging directory under `~/.cache/darky` instead
+/// of a predictable world-writable `/tmp` path.
+fn private_staging_dir(tag: &str) -> Result<PathBuf, String> {
+    let home = home_dir()?;
+    let base = home.join(".cache/darky");
+    fs::create_dir_all(&base)
+        .map_err(|err| format!("could not create {}: {err}", base.display()))?;
+    let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("{tag}-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    Ok(dir)
+}
+
 /// Download the official Starship release into `~/.local/bin` without
 /// requiring administrator rights.
 pub fn install_starship_local() -> Result<PathBuf, String> {
@@ -367,9 +434,7 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("unsupported architecture for Starship: {machine}"))?;
     let curl = find_in_env("curl").ok_or_else(|| "curl is not installed".to_string())?;
     let tar = find_in_env("tar").ok_or_else(|| "tar is not installed".to_string())?;
-    let tmp = std::env::temp_dir().join(format!("darky-starship-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|err| format!("could not create {}: {err}", tmp.display()))?;
+    let tmp = private_staging_dir("starship")?;
     let result = (|| -> Result<PathBuf, String> {
         let archive = tmp.join("starship.tar.gz");
         let output = Command::new(&curl)
@@ -407,16 +472,27 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
         }
-        fs::copy(&binary, &dest)
-            .map_err(|err| format!("could not write {}: {err}", dest.display()))?;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
-            .map_err(|err| format!("could not mark {} executable: {err}", dest.display()))?;
-        let check = Command::new(&dest)
-            .arg("--version")
-            .output()
-            .map_err(|err| format!("could not run Starship: {err}"))?;
-        if !check.status.success() {
-            return Err(format!("Starship did not start: {}", short_error(&check)));
+        let staged = dest.with_file_name(format!(".starship.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&staged);
+        let staged_result = (|| -> Result<(), String> {
+            fs::copy(&binary, &staged)
+                .map_err(|err| format!("could not write {}: {err}", staged.display()))?;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+                .map_err(|err| format!("could not mark {} executable: {err}", staged.display()))?;
+            let check = Command::new(&staged)
+                .arg("--version")
+                .output()
+                .map_err(|err| format!("could not run Starship: {err}"))?;
+            if !check.status.success() {
+                return Err(format!("Starship did not start: {}", short_error(&check)));
+            }
+            fs::rename(&staged, &dest)
+                .map_err(|err| format!("could not install {}: {err}", dest.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = staged_result {
+            let _ = fs::remove_file(&staged);
+            return Err(err);
         }
         Ok(dest)
     })();
@@ -530,12 +606,16 @@ fn shell_install_command(shell: &str) -> Result<Command, String> {
         c
     } else if let Some(sudo) = find_in_env("sudo") {
         let mut c = Command::new(sudo);
+        c.arg("-n");
         c.arg(&manager_path);
         c
     } else {
         return Err("no way to request administrator permission (pkexec/sudo missing)".into());
     };
     cmd.args(&args);
+    if manager == "apt-get" {
+        cmd.env("DEBIAN_FRONTEND", "noninteractive");
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -586,7 +666,7 @@ pub fn install_shell(shell: &str) -> Result<PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Ok(PathBuf::from(format!("/usr/bin/{shell}")))
+    Err(format!("{shell} was installed but could not be found"))
 }
 
 #[cfg(test)]
@@ -621,7 +701,8 @@ mod tests {
     fn starship_palette_inserts_missing_key_and_upgrades_old_config() {
         let with_tables = "[palettes.darky-blue]\nprimary = \"#fff\"\n";
         let fixed = starship_config_with_palette(Some(with_tables), "darky-orange");
-        assert!(fixed.starts_with("palette = \"darky-orange\""));
+        assert!(fixed.contains("palette = \"darky-orange\""));
+        assert!(fixed.contains("[palettes.darky-orange]"));
         assert!(fixed.contains("[palettes.darky-blue]"));
         // Old configuration without the Darky palettes falls back to the template.
         let old = "add_newline = true\npalette = \"darky\"\n";
@@ -848,5 +929,42 @@ mod tests {
         );
         assert!(package_install_args("dnf", "sh").is_none());
         assert_eq!(palette_short("darky-blue-light"), "blue-light");
+    }
+
+    #[test]
+    fn starship_palette_upgrades_when_target_table_missing() {
+        let old = "[palettes.darky-blue]\nprimary = \"#fff\"\n";
+        let fixed = starship_config_with_palette(Some(old), "darky-teal");
+        assert!(fixed.contains("palette = \"darky-teal\""));
+        assert!(fixed.contains("[palettes.darky-teal]"));
+    }
+
+    #[test]
+    fn starship_no_space_palette_is_replaced_once() {
+        let text =
+            STARSHIP_TEMPLATE.replacen("palette = \"darky-blue\"", "palette=\"darky-blue\"", 1);
+        let fixed = starship_config_with_palette(Some(&text), "darky-rose");
+        assert_eq!(
+            fixed.matches("\npalette = ").count() + usize::from(fixed.starts_with("palette = ")),
+            1
+        );
+        assert!(fixed.contains("palette = \"darky-rose\""));
+        assert!(!fixed.contains("palette=\"darky-blue\""));
+    }
+
+    #[test]
+    fn commented_starship_init_does_not_block_setup() {
+        let dir = temp_dir("starship-commented");
+        let rc = dir.join(".bashrc");
+        fs::write(
+            &rc,
+            "# eval \"$(starship init bash)\"\n# export PATH=\"$HOME/.local/bin:$PATH\"\n",
+        )
+        .unwrap();
+        assert!(ensure_starship_init(&rc, "bash").unwrap());
+        let text = fs::read_to_string(&rc).unwrap();
+        assert!(text.contains("eval \"$(starship init bash)\"  # Darky"));
+        assert!(text.contains("export PATH=\"$HOME/.local/bin:$PATH\"  # Darky"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

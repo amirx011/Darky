@@ -257,8 +257,11 @@ def check_xbps(path, version, arch):
         fail("xbps version")
     if props.get("architecture") != ARCH[arch]["xbps"]:
         fail(f"xbps architecture: {props.get('architecture')}")
-    if "wayland" not in props.get("run_depends", []) or "vulkan-loader" not in props.get("run_depends", []):
+    deps = props.get("run_depends", [])
+    if "libwayland-client>=0" not in deps or "vulkan-loader>=0" not in deps:
         fail("xbps run_depends")
+    if not all(re.fullmatch(r"[A-Za-z0-9_+.-]+>=0", d) for d in deps):
+        fail(f"xbps unversioned run_depends: {deps}")
     entries = {item["file"]: item for item in files.get("files", [])}
     if "/usr/bin/darky" not in entries:
         fail("xbps files.plist missing /usr/bin/darky")
@@ -288,6 +291,12 @@ def check_eopkg(path, version, arch):
     update = pkg.find("History/Update")
     if update is None or update.get("release") != "1":
         fail("eopkg update release")
+    dep_els = pkg.findall("RuntimeDependencies/Dependency")
+    if any(el.get("release") is not None for el in dep_els):
+        fail("eopkg RuntimeDependencies must not pin exact release=")
+    dep_names = {el.text for el in dep_els}
+    if "vulkan-loader" not in dep_names or "vulkan" in dep_names:
+        fail(f"eopkg RuntimeDependencies invalid: {sorted(dep_names)}")
     paths = {el.findtext("Path") for el in files_xml.findall("File")}
     for rel in CORE_PATHS:
         if rel not in paths:
@@ -431,10 +440,10 @@ def check_gpkg(path, version, arch):
             if member.name.startswith("metadata/"):
                 metadata[member.name[len("metadata/"):]] = tf.extractfile(member).read().decode()
     expected_meta = {
-        "PF": f"darky-{version}-1",
+        "PF": f"darky-{version}",
         "PN": "darky",
         "PV": version,
-        "PVR": f"{version}-1",
+        "PVR": version,
         "BUILD_ID": "1",
         "CATEGORY": "x11-terms",
         "KEYWORDS": ARCH[arch]["gpkg"],

@@ -38,7 +38,7 @@ src_compile() {
 }
 
 src_install() {
-	dobin target/release/darky
+	dobin "$(cargo_target_dir)/darky"
 	dodoc README.md
 	insinto "/usr/share/licenses/${PN}"
 	doins LICENSE

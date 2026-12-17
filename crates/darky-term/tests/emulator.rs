@@ -466,12 +466,14 @@ fn kitty_graphics_transfer_placement_and_delete() {
     t.feed(b"\x1b_Ga=d,d=p,i=42\x1b\\");
     assert_eq!(t.graphics.placements.len(), 1);
     assert!(t.graphics.images.contains_key(&42));
-    // Delete image 1 entirely; image 42 remains.
+    // `d=i` removes placements only; `d=I` frees the image data too.
     t.feed(b"\x1b_Ga=d,d=i,i=1\x1b\\");
+    assert_eq!(t.graphics.images.len(), 2);
+    assert!(t.graphics.placements.is_empty());
+    t.feed(b"\x1b_Ga=d,d=I,i=1\x1b\\");
     assert_eq!(t.graphics.images.len(), 1);
     assert!(t.graphics.images.contains_key(&42));
-    assert!(t.graphics.placements.is_empty());
-    t.feed(b"\x1b_Ga=d,d=i,i=42\x1b\\");
+    t.feed(b"\x1b_Ga=d,d=I,i=42\x1b\\");
     assert!(t.graphics.images.is_empty());
     // Quiet mode suppresses successful replies.
     let _ = t.take_responses();
@@ -1017,4 +1019,221 @@ fn kitty_placements_are_capped_oldest_first() {
     }
     assert_eq!(t.graphics.placements.len(), 1024);
     assert!(t.graphics.placements.iter().all(|p| p.cell_y != original_y));
+}
+
+#[test]
+fn parser_rejects_overlong_utf8_and_flushes_on_esc() {
+    let mut t = Terminal::new(20, 3, 10);
+    for bytes in [
+        &[0xc0u8, 0xaf][..],
+        &[0xe0, 0x80, 0xaf][..],
+        &[0xf0, 0x80, 0x80, 0xaf][..],
+        &[0xf5, 0x80, 0x80, 0x80][..],
+    ] {
+        t.feed(bytes);
+    }
+    // Truncated sequence followed by ESC must flush a replacement and still
+    // process the escape sequence.
+    t.feed(b"\x1b[31m");
+    t.feed(b"\xe2\x82");
+    t.feed(b"\x1b[0mA");
+    assert!(row_text(&t, 0).ends_with('A'));
+    assert!(row_text(&t, 0).contains('\u{fffd}'));
+}
+
+#[test]
+fn parser_bounds_escape_intermediates_and_overflow_strings() {
+    let mut t = Terminal::new(20, 3, 10);
+    // Huge escape intermediate run must stay bounded and still dispatch.
+    let mut seq = Vec::from(b"\x1b".as_slice());
+    seq.extend(std::iter::repeat_n(b' ', 100_000));
+    seq.push(b'A');
+    t.feed(&seq);
+    // Oversized OSC/APC/DCS payloads are discarded instead of dispatched.
+    let mut osc = Vec::from(b"\x1b]0;".as_slice());
+    osc.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 16));
+    osc.extend_from_slice(b"\x07");
+    t.feed(&osc);
+    assert!(t.title.is_empty());
+    let mut dcs = Vec::from(b"\x1bP+q".as_slice());
+    dcs.extend(std::iter::repeat_n(b'A', 64 * 1024 + 16));
+    dcs.extend_from_slice(b"\x1b\\");
+    t.feed(&dcs);
+    let mut apc = Vec::from(b"\x1b_Ga=t,f=24,s=2,v=1,i=1;".as_slice());
+    apc.extend(std::iter::repeat_n(b'A', 8 * 1024 * 1024 + 16));
+    apc.extend_from_slice(b"\x1b\\");
+    t.feed(&apc);
+    assert!(t.graphics.images.is_empty());
+    assert_eq!(row_text(&t, 0), "");
+}
+
+#[test]
+fn parser_csi_private_marker_in_params_ignored() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"a\x1b[1?2hb");
+    assert_eq!(row_text(&t, 0), "ab");
+}
+
+#[test]
+fn cell_combining_marks_capped() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"a");
+    for _ in 0..10_000 {
+        t.feed("\u{0301}".as_bytes());
+    }
+    let extra = t.lines()[0].cells[0].extra.as_deref().unwrap_or("");
+    assert!(extra.len() <= 64, "extra was {} bytes", extra.len());
+}
+
+#[test]
+fn osc_color_rejects_oversized_or_signed_hex() {
+    let mut t = Terminal::new(10, 2, 10);
+    let before = t.default_fg;
+    t.feed(b"\x1b]10;rgb:ffffffff/0/0\x1b\\");
+    t.feed(b"\x1b]10;rgb:+f/0/0\x1b\\");
+    assert_eq!(t.default_fg, before);
+}
+
+#[test]
+fn kitty_huge_rows_advance_clamped() {
+    let mut t = Terminal::new(5, 3, 10);
+    t.feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,r=4294967295;/wAAAQ==\x1b\\");
+    let (x, y) = t.cursor_position();
+    assert!(x < t.cols && y < t.rows);
+    assert!(t.scrolled_lines <= 3);
+}
+
+#[test]
+fn kitty_png_grayscale_quota_enforced() {
+    let mut t = Terminal::new(10, 3, 10);
+    // Valid PNG header: 20000x20000 grayscale, RGBA expansion is 1.6 GB.
+    t.feed(b"\x1b_Ga=t,f=100;iVBORw0KGgoAAAANSUhEUgAATiAAAE4gCAAAAADGGxnl\x1b\\");
+    assert!(t.graphics.images.is_empty());
+    let reply = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(reply.contains("EDECODE"), "{reply:?}");
+}
+
+#[test]
+fn kitty_quiet_mode_2_and_delete_variants() {
+    let mut t = Terminal::new(10, 4, 10);
+    // q=2 suppresses both success and error replies.
+    t.feed(b"\x1b_Ga=t,f=24,q=2;***\x1b\\");
+    assert!(t.take_responses().is_empty());
+    t.feed(b"\x1b_Ga=q,i=1,q=2\x1b\\");
+    assert!(t.take_responses().is_empty());
+    // Two images with explicit placement ids.
+    t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=10;/wAAAP8A\x1b\\");
+    t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=20;/wAAAP8A\x1b\\");
+    let _ = t.take_responses();
+    t.feed(b"\x1b_Ga=p,i=10,p=5,c=2,r=1\x1b\\");
+    t.feed(b"\x1b_Ga=p,i=10,p=5,c=2,r=1\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    t.feed(b"\x1b_Ga=p,i=20,p=5,c=2,r=1\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 2);
+    // d=p with both image and placement id only removes the matching pair.
+    t.feed(b"\x1b_Ga=d,d=p,i=10,p=5\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].image_id, 20);
+    // src_w/src_h clamp to the remaining image.
+    t.feed(b"\x1b_Ga=p,i=20,p=6,X=1,Y=0,w=99,h=99,c=1,r=1\x1b\\");
+    let p = t.graphics.placements.last().unwrap();
+    assert_eq!((p.src_w, p.src_h), (1, 1));
+    // d=I frees image data and its placements.
+    t.feed(b"\x1b_Ga=d,d=I,i=20\x1b\\");
+    assert!(!t.graphics.images.contains_key(&20));
+    assert!(t.graphics.placements.iter().all(|p| p.image_id != 20));
+}
+
+#[test]
+fn kitty_keyboard_stack_bounded() {
+    let mut t = Terminal::new(10, 2, 10);
+    for i in 1..=200u8 {
+        t.feed(format!("\x1b[>{}u", i % 32).as_bytes());
+    }
+    for _ in 0..64 {
+        t.feed(b"\x1b[<u");
+    }
+    assert_eq!(t.kitty_keyboard_flags(), 200 % 32);
+    t.feed(b"\x1b[<u");
+    assert_eq!(t.kitty_keyboard_flags(), 0);
+}
+
+#[test]
+fn wide_char_overwriting_spacer_cleans_head() {
+    let mut t = Terminal::new(4, 1, 10);
+    t.feed("中".as_bytes());
+    assert_eq!(t.lines()[0].cells[0].width, 2);
+    assert!(t.lines()[0].cells[1].is_spacer());
+    t.feed(b"\x1b[1G\x1b[1C");
+    t.feed("文".as_bytes());
+    assert_eq!(row_text(&t, 0), " 文");
+    assert_eq!(t.lines()[0].cells[0].width, 1);
+    assert_eq!(t.lines()[0].cells[1].width, 2);
+    assert!(t.lines()[0].cells[2].is_spacer());
+    assert_wide_consistent(&t);
+
+    // One column cannot hold a two-cell glyph.
+    let mut narrow = Terminal::new(1, 1, 10);
+    narrow.feed("中".as_bytes());
+    assert_eq!(narrow.lines()[0].cells[0].width, 1);
+    assert_wide_consistent(&narrow);
+}
+
+#[test]
+fn combining_mark_at_last_column_wrap_next() {
+    let mut t = Terminal::new(4, 1, 10);
+    t.feed("abce".as_bytes());
+    t.feed("\u{0301}".as_bytes());
+    assert_eq!(t.lines()[0].cells[3].text(), "e\u{0301}");
+    assert_eq!(t.lines()[0].cells[2].text(), "c");
+}
+
+#[test]
+fn screen_resize_clamps_saved_cursor() {
+    let mut t = Terminal::new(5, 3, 10);
+    t.feed(b"\x1b[3;5H\x1b7");
+    t.resize(2, 2);
+    t.feed(b"\x1b8");
+    let (x, y) = t.cursor_position();
+    assert!(x < 2 && y < 2, "cursor out of bounds: {x},{y}");
+}
+
+#[test]
+fn decslrm_insert_mode_and_cnl_cpl_respect_margins() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b[?69h\x1b[3;7s\x1b[?6h");
+    // CNL/CPL/NEL return to the left margin.
+    t.feed(b"\x1b[1;1H\x1b[2E");
+    assert_eq!(t.cursor_position(), (2, 2));
+    t.feed(b"\x1b[1F");
+    assert_eq!(t.cursor_position(), (2, 1));
+    t.feed(b"\x1bE");
+    assert_eq!(t.cursor_position(), (2, 2));
+    // DSR 6n subtracts the left margin under origin mode.
+    t.feed(b"\x1b[6n");
+    let reply = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(reply.starts_with("\x1b[3;1R"), "{reply:?}");
+    // IRM shifts only within the horizontal margins.
+    t.feed(b"\x1b[1;1H1234567890");
+    t.feed(b"\x1b[1;1H\x1b[4hX");
+    // Only columns inside the margins shift; columns 0..1 are untouched.
+    assert_eq!(row_text(&t, 0), "  X1234");
+    assert_eq!(row_text(&t, 1), "  67890");
+    t.feed(b"\x1b[4l");
+}
+
+#[test]
+fn ed2_preserves_scrollback_kitty_placements() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+    t.feed(b"\x1b[3;1H\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    let abs = t.graphics.placements[0].abs_row;
+    t.feed(b"\x1b[3;1H\r\n\r\n\r\n");
+    let scrolled = t.scrolled_lines;
+    assert!(
+        abs < scrolled,
+        "placement {abs} not in scrollback {scrolled}"
+    );
+    t.feed(b"\x1b[2J");
+    assert!(t.graphics.placements.iter().any(|p| p.abs_row == abs));
 }

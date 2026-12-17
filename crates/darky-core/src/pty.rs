@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,9 +18,10 @@ pub enum PtyEvent {
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: Sender<Vec<u8>>,
+    writer: SyncSender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     pid: Option<u32>,
+    reaped: bool,
     last_cwd: PathBuf,
 }
 
@@ -62,12 +63,14 @@ impl PtyManager {
         cwd.map(str::trim)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+            .filter(|path| path.is_dir())
             .or_else(|| {
                 std::env::var_os("HOME")
                     .filter(|value| !value.is_empty())
                     .map(PathBuf::from)
+                    .filter(|path| path.is_dir())
             })
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from("/"))
     }
 
     pub fn initial_cwd(cwd: Option<&str>) -> String {
@@ -109,25 +112,33 @@ impl PtyManager {
         let resolved_cwd = Self::resolve_cwd(cwd.as_deref());
         cmd.cwd(&resolved_cwd);
 
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|err| format!("could not start shell: {err}"))?;
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|err| format!("could not read from PTY: {err}"))?;
-        let mut writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| format!("could not write to PTY: {err}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not read from PTY: {err}"));
+            }
+        };
+        let mut writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not write to PTY: {err}"));
+            }
+        };
         let pid = child.process_id();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        thread::Builder::new()
+        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-writer-{id}"))
             .spawn(move || {
                 while let Ok(data) = writer_rx.recv() {
@@ -140,8 +151,12 @@ impl PtyManager {
                     }
                 }
             })
-            .map_err(|err| format!("could not start PTY writer: {err}"))?;
-        thread::Builder::new()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("could not start PTY writer: {err}"));
+        }
+        if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-{id}"))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
@@ -158,7 +173,11 @@ impl PtyManager {
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(err) => {
-                            if err.kind() != ErrorKind::UnexpectedEof {
+                            #[cfg(unix)]
+                            let is_pty_eof = err.raw_os_error() == Some(libc::EIO);
+                            #[cfg(not(unix))]
+                            let is_pty_eof = false;
+                            if err.kind() != ErrorKind::UnexpectedEof && !is_pty_eof {
                                 on_event(PtyEvent::Error {
                                     message: err.to_string(),
                                 });
@@ -169,7 +188,11 @@ impl PtyManager {
                     }
                 }
             })
-            .map_err(|err| format!("could not start PTY reader: {err}"))?;
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("could not start PTY reader: {err}"));
+        }
 
         let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
         sessions.insert(
@@ -179,6 +202,7 @@ impl PtyManager {
                 writer: writer_tx,
                 child,
                 pid,
+                reaped: false,
                 last_cwd: resolved_cwd,
             },
         );
@@ -210,8 +234,8 @@ impl PtyManager {
         let session = sessions.get(&id).ok_or("unknown terminal session")?;
         session
             .writer
-            .send(data.to_vec())
-            .map_err(|_| "terminal session closed".to_string())
+            .try_send(data.to_vec())
+            .map_err(|err| format!("could not write to terminal: {err}"))
     }
 
     pub fn resize(
@@ -246,7 +270,7 @@ impl PtyManager {
         if let Some(session) = session {
             let _ = thread::Builder::new()
                 .name("darky-pty-reap".into())
-                .spawn(move || reap_session(session));
+                .spawn(move || reap_session(session, Duration::from_millis(1500)));
         }
         Ok(())
     }
@@ -255,12 +279,12 @@ impl PtyManager {
     pub fn exit_code(&self, id: u32) -> Option<i32> {
         let mut sessions = self.sessions.lock().ok()?;
         let session = sessions.get_mut(&id)?;
-        session
-            .child
-            .try_wait()
-            .ok()
-            .flatten()
-            .map(|s| s.exit_code() as i32)
+        let status = session.child.try_wait().ok().flatten();
+        if status.is_some() {
+            session.reaped = true;
+            session.pid = None;
+        }
+        status.map(|s| s.exit_code() as i32)
     }
 
     pub fn close_all(&self) {
@@ -268,26 +292,22 @@ impl PtyManager {
             Ok(mut sessions) => sessions.drain().map(|(_, session)| session).collect(),
             Err(_) => Vec::new(),
         };
-        if drained.is_empty() {
-            return;
+        for session in drained {
+            reap_session(session, Duration::from_millis(300));
         }
-        let _ = thread::Builder::new()
-            .name("darky-pty-reap-all".into())
-            .spawn(move || {
-                for session in drained {
-                    reap_session(session);
-                }
-            });
     }
 }
 
 /// Ask the child's process group to hang up, wait briefly for a clean exit,
-/// then kill it. Runs on a background thread only.
-fn reap_session(mut session: PtySession) {
+/// then kill it.
+fn reap_session(mut session: PtySession, grace: Duration) {
     // Close our ends first so the child sees EOF/HUP immediately instead of
     // staying blocked for the full grace period.
     drop(session.writer);
     drop(session.master);
+    if session.reaped || matches!(session.child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(unix)]
     if let Some(pid) = session.pid {
         if pid > 1 && pid <= i32::MAX as u32 {
@@ -297,7 +317,7 @@ fn reap_session(mut session: PtySession) {
             }
         }
     }
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + grace;
     loop {
         match session.child.try_wait() {
             Ok(Some(_)) => return,
@@ -406,6 +426,105 @@ mod tests {
             thread::sleep(Duration::from_millis(40));
         }
         assert_eq!(current, "/tmp");
+        manager.close(id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_normal_exit_does_not_emit_eio_error() {
+        let manager = PtyManager::new();
+        let (tx, rx) = mpsc::channel();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn shell");
+        manager.write(id, "exit 0\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut errors = 0usize;
+        let mut exited = false;
+        while Instant::now() < deadline && !exited {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(PtyEvent::Error { .. }) => errors += 1,
+                Ok(PtyEvent::Exit { .. }) => exited = true,
+                _ => {}
+            }
+        }
+        assert!(exited, "shell did not exit");
+        assert_eq!(errors, 0);
+        manager.close(id).unwrap();
+    }
+
+    #[test]
+    fn pty_reap_after_exit_code_does_not_signal() {
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn shell");
+        manager.write(id, "exit 0\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut code = None;
+        while Instant::now() < deadline {
+            code = manager.exit_code(id);
+            if code.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(code, Some(0));
+        {
+            let sessions = manager.sessions.lock().unwrap();
+            let session = sessions.get(&id).expect("session retained");
+            assert!(session.reaped);
+            assert!(session.pid.is_none());
+        }
+        manager.close(id).unwrap();
+    }
+
+    #[test]
+    fn pty_missing_cwd_falls_back_cleanly() {
+        let dir = std::env::temp_dir().join(format!("darky-missing-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = dir.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                Some(gone.to_string_lossy().into_owned()),
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn with missing cwd");
+        let cwd = manager.cwd(id).unwrap();
+        assert!(
+            std::path::Path::new(&cwd).is_dir(),
+            "cwd not a directory: {cwd}"
+        );
         manager.close(id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

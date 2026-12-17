@@ -126,6 +126,8 @@ install -m 644 "$REPO_DIR/assets/icons/128x128.png" "$ICON_DIR/128x128/apps/dark
 install -m 644 "$REPO_DIR/assets/icons/512x512.png" "$ICON_DIR/512x512/apps/darky.png"
 
 template="$(cat "$REPO_DIR/packaging/common/darky.desktop.in")"
+# Bash 5.2+ treats `&` in a substitution replacement as the matched text.
+shopt -u patsub_replacement 2>/dev/null || true
 printf '%s\n' "${template//@EXEC@/$DEST/darky}" > "$APPS/darky.desktop"
 chmod 644 "$APPS/darky.desktop"
 

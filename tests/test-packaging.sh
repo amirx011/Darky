@@ -110,6 +110,21 @@ ck "RPM spec covers Fedora and openSUSE paths" 'grep -q "@VERSION@" "$ROOT/packa
 ck "packaging script supports all formats" 'for f in deb rpm arch appimage tarball; do grep -q "$f" "$ROOT/packaging/build-packages.sh" || exit 1; done; bash -n "$ROOT/packaging/build-packages.sh"'
 ck "Debian metadata and native dependencies are valid" 'bash -n "$ROOT/packaging/debian/postinst" "$ROOT/packaging/debian/postrm" && grep -q "Package: darky" "$ROOT/packaging/build-packages.sh" && grep -q "libwayland-client0" "$ROOT/packaging/build-packages.sh" && grep -q "libvulkan1" "$ROOT/packaging/build-packages.sh" && ! grep -q "webkit\|Tauri\|xterm.js\|npm\|node_modules" "$ROOT/packaging/build-packages.sh"'
 ck "portable installer is standalone" 'grep -q "HERE=" "$ROOT/packaging/portable/install.sh" && bash -n "$ROOT/packaging/portable/install.sh" && grep -q "portable/install.sh" "$ROOT/packaging/build-packages.sh"'
+ck "PKGBUILD and .SRCINFO carry a real checksum" 'grep -Eq "^sha256sums=.*[0-9a-f]{64}.*$" "$ROOT/packaging/arch/PKGBUILD" && grep -Eq "^	sha256sums = [0-9a-f]{64}$" "$ROOT/packaging/arch/.SRCINFO" && ! grep -q "SKIP" "$ROOT/packaging/arch/PKGBUILD" "$ROOT/packaging/arch/.SRCINFO"'
+ck "RPM spec has no duplicate font recommendation" '[[ $(grep -c "^Recommends:     jetbrains-mono-fonts$" "$ROOT/packaging/rpm/darky.spec") -eq 1 ]]'
+
+# Portable installer must handle $HOME paths containing sed metacharacters.
+SPECIAL_HOME="$TEST_TMP/home-&|special"
+mkdir -p "$SPECIAL_HOME/portable"
+cp "$ROOT/packaging/portable/install.sh" "$SPECIAL_HOME/portable/install.sh"
+printf '#!/bin/sh\nexit 0\n' > "$SPECIAL_HOME/portable/darky"
+chmod +x "$SPECIAL_HOME/portable/darky"
+printf 'PNG' > "$SPECIAL_HOME/portable/darky.png"
+printf 'PNG' > "$SPECIAL_HOME/portable/darky-128.png"
+cp "$ROOT/packaging/common/darky.desktop.in" "$SPECIAL_HOME/portable/darky.desktop"
+SPECIAL_RC=0
+HOME="$SPECIAL_HOME" bash "$SPECIAL_HOME/portable/install.sh" >/dev/null 2>&1 || SPECIAL_RC=$?
+ck "portable installer works with & and | in HOME" '[[ $SPECIAL_RC -eq 0 ]] && grep -qxF "Exec=$SPECIAL_HOME/.local/bin/darky" "$SPECIAL_HOME/.local/share/applications/darky.desktop"'
 ck "build/install scripts target native binary only" 'grep -q "target/release/darky" "$ROOT/scripts/install.sh" && grep -q "cargo build --release --locked -p darky" "$ROOT/scripts/install.sh" && ! grep -q "webkit\|Tauri\|npm\|src-tauri" "$ROOT/scripts/install.sh"'
 ck "bump-version script is valid shell" 'bash -n "$ROOT/scripts/bump-version.sh" && grep -q "packaging/arch/PKGBUILD" "$ROOT/scripts/bump-version.sh" && grep -q "VERSION" "$ROOT/scripts/bump-version.sh"'
 ck "workflow files test native Rust app and publish releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/tests.yml" && grep -q "target/release/darky" "$ROOT/.github/workflows/tests.yml" && ! grep -q "npm\|tauri\|webkit2gtk" "$ROOT/.github/workflows/tests.yml" "$ROOT/.github/workflows/release.yml"'
@@ -208,7 +223,7 @@ for atom in [
 ]:
     assert atom in ebuild, atom
 assert "cargo_src_compile -p darky" in ebuild
-assert "dobin target/release/darky" in ebuild
+assert 'dobin "$(cargo_target_dir)/darky"' in ebuild
 assert "dev.darky.Darky.metainfo.xml" in ebuild
 assert "darky.desktop.in" in ebuild
 assert "webkit" not in ebuild.lower() and "tauri" not in ebuild.lower()
@@ -223,6 +238,9 @@ assert 'mainProgram = "darky";' in nix and "license = lib.licenses.mit;" in nix
 for dep in ["wayland", "libxkbcommon", "vulkan-loader", "libGL", "libEGL", "hicolor-icon-theme"]:
     assert dep in nix, dep
 assert "dev.darky.Darky.metainfo.xml" in nix and "darky.desktop.in" in nix
+
+assert 'dobin "$(cargo_target_dir)/darky"' in ebuild
+assert "makeWrapper" in nix and "makeLibraryPath runtimeLibs" in nix and "postFixup" in nix
 
 flake = (root / "packaging/nix/flake.nix").read_text()
 for system in ["x86_64-linux", "aarch64-linux", "armv7l-linux"]:
@@ -275,8 +293,14 @@ for needle in [
     "LONG_DESCRIPTION", "pkgver = {version}-r0", "datahash",
     "props.plist", "files.plist", "metadata.xml", "install.tar.xz",
     "gpkg-1", "Manifest", "nix-archive-1",
+    '"vulkan-loader"', '"libwayland-client>=0"', '"libxkbcommon>=0"',
 ]:
     assert needle in writers, needle
+assert '<Dependency release=' not in writers
+assert 'pf = f"darky-{version}"' in writers
+assert '"PF": pf,' in writers
+assert '"PVR": version,' in writers
+assert "fmt=tarfile.PAX_FORMAT, exact=False" in writers
 
 extras = (root / "crates/darky-legacy/src/extras.rs").read_text()
 assert "fastfetch_arch" in extras and "fastfetch_deb_url" in extras
@@ -351,6 +375,10 @@ else
 fi
 
 # ── cross-arch package builder matrix (structural validation) ──
+if [ "$(uname -m)" != "aarch64" ]; then
+    out="$(bash "$ROOT/packaging/build-packages.sh" --arch aarch64 --out "$TEST_TMP/cross-out" --only tarball 2>&1)"; rc=$?
+    ck "builder requires --binary for cross-arch source builds" '[[ $rc -eq 2 && "$out" == *"--binary"* ]]'
+fi
 pkg_tools=(python3 dpkg-deb rpmbuild rpm bsdtar tar zstd sha256sum)
 missing_tools=()
 for tool in "${pkg_tools[@]}"; do
@@ -415,7 +443,11 @@ root = pathlib.Path(sys.argv[1])
 tests = (root / ".github/workflows/tests.yml").read_text()
 release = (root / ".github/workflows/release.yml").read_text()
 
-assert "python3 -m py_compile packaging/package-writers.py" in tests
+assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py" in tests
+assert "cargo deny check licenses bans sources" in tests
+assert "cargo build --release --locked -p darky-legacy" in tests
+matrix = tests.split("desktop-terminal-matrix:", 1)[1].split("  distro-containers:", 1)[0]
+assert "dtolnay/rust-toolchain@stable" in matrix and "cargo build --release --locked -p darky-legacy" in matrix
 assert "packaging/alpine/APKBUILD" in tests and "packaging/void/template" in tests
 assert "packaging/gentoo/*.ebuild" in tests
 for tool in ["dpkg-dev", "rpm", "libarchive-tools", "zstd", "file"]:

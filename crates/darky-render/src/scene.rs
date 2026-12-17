@@ -28,12 +28,7 @@ impl Quad {
             border: 0.0,
             border_color: [0.0; 4],
             rotation: 0.0,
-            clip: [
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-                f32::INFINITY,
-                f32::INFINITY,
-            ],
+            clip: [-16_777_216.0, -16_777_216.0, 16_777_216.0, 16_777_216.0],
         }
     }
 
@@ -217,5 +212,16 @@ impl Scene {
 
     pub fn overlay_text(&mut self, item: TextItem) {
         self.overlay_texts.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quad_default_clip_is_finite() {
+        let quad = Quad::rect(1.0, 2.0, 3.0, 4.0, [1.0; 4]);
+        assert!(quad.clip.iter().all(|v| v.is_finite()));
     }
 }

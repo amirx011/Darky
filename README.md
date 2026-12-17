@@ -437,7 +437,7 @@ Default configuration:
   "cursorBlink": true,
   "shell": "",
   "starshipTheme": "darky-blue",
-  "splashSeen": false,
+  "showSplash": false,
   "closeOnExit": false,
   "restoreSession": true,
   "confirmPaste": true,
@@ -485,10 +485,10 @@ Starship shell init for the configured and login shells).
 confirmation dialog, and `allowOsc52` (default `false`) opts into applications
 writing to the system clipboard through OSC 52. `keybindings` maps action names (the keys shown in the
 excerpt above) to shortcuts such as `"Ctrl+Alt+C"`, `"Alt+Shift+Left"` or
-`"F2"`; unknown actions and blank shortcuts are ignored. `splashSeen` is
-missing-false in older configs, so upgrading from a pre-0.2 install shows the
-splash once after the upgrade. The app and legacy installer preserve unknown
-keys and write a one-time `.darky-backup` before updating an existing file.
+`"F2"`; unknown actions and blank shortcuts are ignored. `showSplash`
+(default `false`) enables the startup splash screen; it can also be toggled
+in Settings. The app and legacy installer preserve unknown keys and write a
+one-time `.darky-backup` before updating an existing file.
 
 The session snapshot (`~/.config/darky/session.json`) records each tab's
 panes (working directory and title), the active pane, the split tree and the
@@ -787,9 +787,9 @@ Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
 
 ## Troubleshooting
 
-- **The splash appeared on upgrade** — expected once when `splashSeen` was
-  missing from an older config. It is saved immediately on display and will
-  not appear again.
+- **The splash appears at startup** — the opt-in startup splash is enabled
+  via `"showSplash": true` in `config.json` or the Settings toggle. Set it to
+  `false` to skip the splash and open a terminal tab directly.
 - **Window is blank or fails to start on Wayland/X11** — check that your GPU
   or Mesa driver provides Vulkan or OpenGL/EGL and that `wayland`/`libxkbcommon`
   runtime libraries are installed. Force X11 with `env -u WAYLAND_DISPLAY darky` or

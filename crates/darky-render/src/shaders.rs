@@ -26,7 +26,7 @@ struct VsOut {
     @location(3) params: vec4<f32>,
     @location(4) border_color: vec4<f32>,
     @location(5) screen_pos: vec2<f32>,
-    @location(6) clip: vec4<f32>,
+    @location(6) @interpolate(flat) clip: vec4<f32>,
 };
 
 @vertex
@@ -116,7 +116,7 @@ struct VsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
-    @location(2) clip: vec4<f32>,
+    @location(2) @interpolate(flat) clip: vec4<f32>,
     @location(3) screen_pos: vec2<f32>,
 };
 

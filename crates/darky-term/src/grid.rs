@@ -102,6 +102,10 @@ impl Screen {
         }
         self.cursor_x = self.cursor_x.min(cols.saturating_sub(1));
         self.cursor_y = self.cursor_y.min(rows.saturating_sub(1));
+        if let Some(saved) = &mut self.saved_cursor {
+            saved.x = saved.x.min(cols.saturating_sub(1));
+            saved.y = saved.y.min(rows.saturating_sub(1));
+        }
         self.scroll_top = 0;
         self.scroll_bottom = rows.saturating_sub(1);
         self.wrap_next = false;
