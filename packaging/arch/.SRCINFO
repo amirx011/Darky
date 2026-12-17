@@ -24,6 +24,6 @@ pkgbase = darky
 	optdepends = ttf-jetbrains-mono-nerd: coding font with ligatures and icons
 	optdepends = wl-clipboard: Wayland clipboard integration
 	source = darky-0.2.3.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.2.3.tar.gz
-	sha256sums = 1c974df4a03a241317f3b2f86cd3b6843ae4d3760d9161c27d9cadc77cd803c0
+	sha256sums = bbeabececfd522d7f9077c6a7ce75d66b99d575e4fcd00eab4d3dd5852ac5282
 
 pkgname = darky
