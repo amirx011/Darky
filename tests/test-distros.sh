@@ -20,9 +20,11 @@ if [ ! -x "$BIN" ]; then
 fi
 
 last_line() {
-    local line=""
-    while IFS= read -r line || [ -n "$line" ]; do :; done
-    printf '%s' "$line"
+    local line="" last=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        last="$line"
+    done
+    printf '%s' "$last"
 }
 
 contains_line() {

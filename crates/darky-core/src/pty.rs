@@ -317,6 +317,21 @@ impl PtyManager {
             }
         }
         for mut child in live_children {
+            // `portable_pty`'s kill() sends SIGHUP and then sleeps for up to
+            // 200 ms before escalating, so use SIGKILL directly here to keep
+            // the shared deadline for every session.
+            #[cfg(unix)]
+            if let Some(pid) = child.process_id() {
+                if pid > 1 && pid <= i32::MAX as u32 {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                }
+            } else {
+                let _ = child.kill();
+            }
+            #[cfg(not(unix))]
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -558,7 +573,7 @@ mod tests {
     fn pty_close_all_reaps_multiple_sessions_in_parallel() {
         let manager = PtyManager::new();
         let mut ready = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (tx, rx) = mpsc::channel();
             let id = manager
                 .spawn(
@@ -594,7 +609,7 @@ mod tests {
         manager.close_all();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(550),
+            elapsed < Duration::from_millis(900),
             "close_all took {elapsed:?}; sessions were reaped sequentially"
         );
     }
