@@ -371,7 +371,8 @@ assert sorted(p.name for p in (r / "packaging/gentoo").glob("darky-*.ebuild")) =
 PY
 }
 ck "bump-version updates a throwaway metadata tree" '[[ $rc -eq 0 && "$out" == *"9.8.7"* ]] && check_bump_tree'
-ck "bump-version renames the ebuild and reminds about checksums" '[[ "$out" == *"darky-9.8.7"* || "$out" == *"9.8.7"* ]] && [[ "$out" == *"Reminder"* && "$out" == *"checksum"* ]] && [ -f "$BV/packaging/gentoo/darky-9.8.7.ebuild" ] && [ ! -e "$BV/packaging/gentoo/darky-0.2.1.ebuild" ]'
+old_version="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+ck "bump-version renames the ebuild and reminds about checksums" '[[ "$out" == *"darky-9.8.7"* || "$out" == *"9.8.7"* ]] && [[ "$out" == *"Reminder"* && "$out" == *"checksum"* ]] && [ -f "$BV/packaging/gentoo/darky-9.8.7.ebuild" ] && [ ! -e "$BV/packaging/gentoo/darky-'"$old_version"'.ebuild" ]'
 if bash "$BV/scripts/bump-version.sh" not-a-version >/dev/null 2>&1; then
     ck "bump-version rejects invalid versions" 'false'
 else

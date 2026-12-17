@@ -6,8 +6,8 @@ description: >
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
-  version: 0.2.1
-  head_commit: a69d98b
+  version: 0.2.2
+  head_commit: 8592a33
   updated: 2026-12-17
 ---
 
@@ -108,7 +108,7 @@ or underneath earlier UI text.
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
-├── VERSION                     "0.2.1"
+├── VERSION                     "0.2.2"
 ├── deny.toml                   licence/source policy
 ├── README.md                   overview, install, configuration, shortcuts
 ├── DESIGN.md                   renderer decisions and roadmap
@@ -487,10 +487,9 @@ The formatting, lint and shell-check tools were installed under
 `ShellCheck`) the first time these gates were run; `shellcheck` checks the
 same two command sets as CI.
 
-Release note: these stages are on `main` after 0.2.1 while `VERSION` is still
-`0.2.1`. Bump the version and create a new tag before the next release; leave
-the existing release untouched. The new Alpine/Void/Solus source checksums must
-be refreshed after the new tag archive exists.
+Release note: `v0.2.2` is the release that carries these stages; leave the
+existing `v0.2.1` release untouched. The Alpine/Void/Solus/Arch source
+checksums are refreshed once the `v0.2.2` tag archive exists.
 
 ---
 

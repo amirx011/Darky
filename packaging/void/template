@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Template file for 'darky'
 pkgname=darky
-version=0.2.1
+version=0.2.2
 revision=1
 build_style=cargo
 make_build_args="--package darky"

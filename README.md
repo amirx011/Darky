@@ -572,7 +572,7 @@ packaging/
 ├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build
 ├── alpine/APKBUILD               # Alpine source build
 ├── void/template                 # Void xbps-src template
-├── gentoo/darky-0.2.1.ebuild     # Gentoo ebuild
+├── gentoo/darky-0.2.2.ebuild     # Gentoo ebuild
 ├── solus/package.yml             # Solus ypkg definition
 ├── nix/{package.nix,flake.nix}   # Nix package and flake
 ├── portable/install.sh           # standalone tarball installer
@@ -660,7 +660,7 @@ already exists it exits with an error instead of modifying it. Pushing to
 .
 ├── Cargo.toml                  # workspace: resolver 2, release LTO profile
 ├── Cargo.lock                  # locked dependency graph
-├── VERSION                     # 0.2.1 (kept in sync by bump-version.sh)
+├── VERSION                     # 0.2.2 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes (16–512), see gen-icons.py
