@@ -419,7 +419,7 @@ Rules:
 | # | Bug | Fix / current guard |
 | --- | --- | --- |
 | 54 | Packaging only produced x86_64 deb/rpm/arch/AppImage/tarball and source definitions existed for only a few distros | Three-architecture (`x86_64`, `aarch64`, `armv7l`) builder covers `deb`, `rpm`, `arch`, `apk`, `xbps`, `ebuild`/`gpkg`, `eopkg`, `nix`/`nar`, `appimage` and `tarball`; Alpine `APKBUILD`, Void template, Gentoo ebuild, Solus `package.yml` and Nix flake/package added with real source checksums |
-| 55 | AppImage download followed the moving continuous x86_64 tool without verification and could not cross-build | Pinned `appimagetool` 1.9.1 per architecture with SHA256 verification, `qemu-user-static` runner for cross-arch AppImages, explicit `APPIMAGETOOL` wrapper bypass, clear missing-qemu error |
+| 55 | AppImage download followed the moving continuous x86_64 tool without verification and could not cross-build | Pinned `appimagetool` 1.9.1 per host architecture with SHA256 verification; the host-native tool cross-builds AppImages with `ARCH` set to the target (no qemu); explicit `APPIMAGETOOL` override |
 | 56 | Release workflow triggered on pushes to `main` and refreshed an existing release; only one architecture was built | `release.yml` now runs only on `v*` tags and `workflow_dispatch`, builds all three arches with cross Rust targets/GCC linkers, writes a unified `SHA256SUMS`, disambiguates the three GPKG assets and refuses to overwrite an existing release |
 | 57 | Fastfetch installer downloaded the `amd64` Debian asset unconditionally | `fastfetch_arch`/`fastfetch_deb_url` map `x86_64`/`aarch64`/`armv7l` (and aliases) with unit tests in `extras.rs` |
 | 58 | `bump-version.sh` left the new distro definitions, ebuild filename and checksum reminder stale | Bump updates APKBUILD, Void template, Solus `package.yml` (and tag URL), Nix `package.nix`, renames `packaging/gentoo/darky-<version>.ebuild`, and reminds to refresh source checksums after the tag archive exists |
@@ -464,7 +464,7 @@ Rules:
 | Stage 5 | this commit | two-row top bar, darker legacy defaults, theme/Starship dropdowns, shell selector + permission-gated install, overlay render layer, faster settings scroll | 91 workspace tests |
 | Follow-up | working tree | Starship shell init + user-local binary install; vector-drawn title-bar window controls | 97 workspace tests |
 | Stage 6 | `a69d98b` | appearance mode (light/dark/system) separated from six colour families, Teal/Rose tables + 12 Starship palettes, Breeze circular window buttons, unified bat-terminal logo + icon pipeline, Darky-legacy repo + links | 101 workspace tests |
-| Stage 7 | this commit | three-architecture packaging for deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/AppImage/tarball, pure-Python writers, Alpine/Void/Gentoo/Solus/Nix definitions, pinned per-arch appimagetool + qemu cross builds, tag/dispatch-only release matrix, Fastfetch arch mapping, refreshed screenshots and docs | 103 workspace tests |
+| Stage 7 | this commit | three-architecture packaging for deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/AppImage/tarball, pure-Python writers, Alpine/Void/Gentoo/Solus/Nix definitions, pinned host-native appimagetool cross builds (no qemu), tag/dispatch-only release matrix, Fastfetch arch mapping, refreshed screenshots and docs | 103 workspace tests |
 
 Final validation (Stage 7):
 

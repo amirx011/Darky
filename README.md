@@ -541,13 +541,12 @@ Architecture aliases are accepted (`x86_64`/`amd64`, `aarch64`/`arm64`,
 `nix` (alias `nar`). The GPKG filename has no architecture component; use a
 separate `--out` per architecture when building locally.
 
-The AppImage tool is `appimagetool` 1.9.1, downloaded once per architecture
-into `<out>/.tools` and verified against a pinned SHA256 when `APPIMAGETOOL`
-is not set. When the target architecture differs from the host, the downloaded
-tool runs through `qemu-user-static` (`qemu-aarch64-static`,
-`qemu-arm-static` or `qemu-x86_64-static`), or the script exits with a clear
-missing-qemu error. Passing an explicit `APPIMAGETOOL` runs that executable
-unwrapped. Pin details and hashes are in
+The AppImage tool is `appimagetool` 1.9.1, downloaded once for the host
+architecture into `<out>/.tools` and verified against a pinned SHA256 when
+`APPIMAGETOOL` is not set and no `appimagetool` is on `PATH`. Cross-arch
+AppImages use that native host tool with `ARCH` set to the target architecture;
+`appimagetool` selects and downloads the matching AppImage runtime, so no qemu
+emulation is required. Pin details and hashes are in
 [`packaging/appimage/README.md`](packaging/appimage/README.md).
 
 The script refuses to build if version metadata disagrees across the five
@@ -592,8 +591,9 @@ packaging/
 - `.github/workflows/release.yml` — runs only on `v*` tag pushes and manual
   `workflow_dispatch`, never on `main` pushes. It builds `x86_64`, `aarch64`
   and `armv7l` in parallel on Ubuntu 24.04 (the glibc baseline) with cross
-  Rust targets, GCC cross-linkers and `qemu-user-static` for cross AppImages,
-  runs workspace tests on `x86_64`, then a publish job collects all three
+  Rust targets and GCC cross-linkers (the native `appimagetool` cross-builds
+  each AppImage with `ARCH` set), runs workspace tests on `x86_64`, then a
+  publish job collects all three
   architecture artifacts, disambiguates the three Gentoo GPKG assets, writes a
   unified `SHA256SUMS` and creates the GitHub Release `v<version>` with the
   GitHub CLI. It refuses to overwrite an existing release.

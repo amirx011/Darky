@@ -40,12 +40,12 @@ Usage: bash packaging/build-packages.sh [options]
 
 The package definitions for Alpine, Void, Gentoo, Solus and Nix use the
 version from VERSION; the script refuses to build if any tracked metadata
-disagrees. AppImage needs appimagetool (PATH, APPIMAGETOOL or downloaded once
-into <out>/.tools with a verified SHA256); cross-arch AppImages run the target
-tool with qemu-user-static (qemu-aarch64-static / qemu-arm-static) unless
-APPIMAGETOOL points at a runnable wrapper. Packages that cross-compile from a
-prebuilt binary can be created with --arch/--binary; build the binary on the
-target architecture (or pass a cross-compiled one) first.
+disagrees. AppImage needs host-native appimagetool (PATH, APPIMAGETOOL or
+downloaded once into <out>/.tools with a verified SHA256); cross-arch
+AppImages use that native tool with ARCH set to the target architecture.
+Packages that cross-compile from a prebuilt binary can be created with
+--arch/--binary; build the binary on the target architecture (or pass a
+cross-compiled one) first.
 EOF
 }
 
@@ -124,8 +124,6 @@ case "$ARCH" in
         APPIMAGE_ARCH=x86_64
         APK_ARCH=x86_64
         NIX_SYSTEM=x86_64-linux
-        APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
-        APPIMAGE_TOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
         ;;
     aarch64)
         DEB_ARCH=arm64
@@ -134,8 +132,6 @@ case "$ARCH" in
         APPIMAGE_ARCH=aarch64
         APK_ARCH=aarch64
         NIX_SYSTEM=aarch64-linux
-        APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage"
-        APPIMAGE_TOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
         ;;
     armv7l)
         DEB_ARCH=armhf
@@ -144,8 +140,31 @@ case "$ARCH" in
         APPIMAGE_ARCH=armhf
         APK_ARCH=armv7
         NIX_SYSTEM=armv7l-linux
+        ;;
+esac
+
+# appimagetool runs natively on the host and cross-builds by selecting the
+# target runtime from ARCH, so the pinned tool asset matches HOST_ARCH.
+case "$HOST_ARCH" in
+    x86_64)
+        APPIMAGE_TOOL_ARCH=x86_64
+        APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+        APPIMAGE_TOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+        ;;
+    aarch64)
+        APPIMAGE_TOOL_ARCH=aarch64
+        APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage"
+        APPIMAGE_TOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+        ;;
+    armv7l)
+        APPIMAGE_TOOL_ARCH=armhf
         APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-armhf.AppImage"
         APPIMAGE_TOOL_SHA256="42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d"
+        ;;
+    *)
+        APPIMAGE_TOOL_ARCH=""
+        APPIMAGE_TOOL_URL=""
+        APPIMAGE_TOOL_SHA256=""
         ;;
 esac
 
@@ -433,28 +452,18 @@ EOF
 
     tool_url="${APPIMAGETOOL_URL:-$APPIMAGE_TOOL_URL}"
     tool_sha="${APPIMAGETOOL_SHA256:-$APPIMAGE_TOOL_SHA256}"
-    tool_runner=()
     if [ -n "${APPIMAGETOOL:-}" ] && [ -x "${APPIMAGETOOL}" ]; then
         tool="$APPIMAGETOOL"
-    elif [ "$HOST_ARCH" = "$ARCH" ] && command -v appimagetool >/dev/null 2>&1; then
+    elif command -v appimagetool >/dev/null 2>&1; then
         tool="$(command -v appimagetool)"
     else
-        if [ "$HOST_ARCH" != "$ARCH" ]; then
-            case "$ARCH" in
-                x86_64) qemu="qemu-x86_64-static" ;;
-                aarch64) qemu="qemu-aarch64-static" ;;
-                armv7l) qemu="qemu-arm-static" ;;
-            esac
-            if command -v "$qemu" >/dev/null 2>&1; then
-                tool_runner=("$qemu")
-            else
-                echo "AppImage: cross-building $ARCH on $HOST_ARCH needs $qemu (install qemu-user-static or pass APPIMAGETOOL)" >&2
-                exit 1
-            fi
+        if [ -z "$tool_url" ] || [ -z "$tool_sha" ]; then
+            echo "AppImage: no pinned appimagetool download is available for host architecture '$HOST_ARCH' (pass APPIMAGETOOL)" >&2
+            exit 1
         fi
         toolsdir="$OUT/.tools"
-        archive="$toolsdir/appimagetool-${APPIMAGE_ARCH}.AppImage"
-        extractdir="$toolsdir/extract-${APPIMAGE_ARCH}"
+        archive="$toolsdir/appimagetool-${APPIMAGE_TOOL_ARCH}.AppImage"
+        extractdir="$toolsdir/extract-${APPIMAGE_TOOL_ARCH}"
         tool="$extractdir/squashfs-root/AppRun"
         mkdir -p "$toolsdir"
         if [ ! -f "$archive" ] || ! printf '%s  %s\n' "$tool_sha" "$archive" | sha256sum -c - >/dev/null 2>&1; then
@@ -474,7 +483,7 @@ EOF
         if [ ! -x "$tool" ]; then
             rm -rf "$extractdir"
             mkdir -p "$extractdir"
-            if ! (cd "$extractdir" && "${tool_runner[@]}" "$archive" --appimage-extract >/dev/null); then
+            if ! (cd "$extractdir" && "$archive" --appimage-extract >/dev/null); then
                 echo "AppImage: failed to extract appimagetool" >&2
                 exit 1
             fi
@@ -484,7 +493,7 @@ EOF
         echo "AppImage: appimagetool is not executable at $tool" >&2
         exit 1
     fi
-    if ! ARCH="$APPIMAGE_ARCH" "${tool_runner[@]}" "$tool" --no-appstream "$appdir" \
+    if ! ARCH="$APPIMAGE_ARCH" "$tool" --no-appstream "$appdir" \
         "$OUT/Darky-${VERSION}-${APPIMAGE_ARCH}.AppImage" \
         > "$WORK/appimage/build.log" 2>&1; then
         cat "$WORK/appimage/build.log" >&2

@@ -25,10 +25,10 @@ jobs:
             apt_cross: ""
           - arch: aarch64
             rust_target: aarch64-unknown-linux-gnu
-            apt_cross: gcc-aarch64-linux-gnu qemu-user-static
+            apt_cross: gcc-aarch64-linux-gnu
           - arch: armv7l
             rust_target: armv7-unknown-linux-gnueabihf
-            apt_cross: gcc-arm-linux-gnueabihf qemu-user-static
+            apt_cross: gcc-arm-linux-gnueabihf
     env:
       # Cross-compilation links with the target C toolchain; Darky loads the
       # desktop graphics/windowing libraries dynamically at runtime, so no

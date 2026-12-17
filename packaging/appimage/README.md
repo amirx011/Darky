@@ -11,12 +11,12 @@ creates a `Darky.AppDir` containing:
 
 ## Tool download and hashes
 
-When `APPIMAGETOOL` is unset and `appimagetool` is not on `PATH` for the host
-architecture, the script downloads the pinned `appimagetool` 1.9.1 AppImage for
-the target into `<out>/.tools`, verifies its SHA256 and extracts it before
+When `APPIMAGETOOL` is unset and `appimagetool` is not on `PATH`, the script
+downloads the pinned `appimagetool` 1.9.1 AppImage for the **host**
+architecture into `<out>/.tools`, verifies its SHA256 and extracts it before
 running it with `--no-appstream` and `ARCH=<target>`:
 
-| Target | Asset | AppImage arch | SHA256 |
+| Host | Asset | Tool arch | SHA256 |
 | --- | --- | --- | --- |
 | `x86_64` | `appimagetool-x86_64.AppImage` | `x86_64` | `ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0` |
 | `aarch64` | `appimagetool-aarch64.AppImage` | `aarch64` | `f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158` |
@@ -38,15 +38,14 @@ The resulting file is
 
 ## Cross-architecture builds
 
-Building an AppImage for a non-host architecture needs qemu user-mode
-emulation: `qemu-aarch64-static` or `qemu-arm-static` on x86_64 hosts (and
-`qemu-x86_64-static` in the reverse direction), installed from
-`qemu-user-static`. The downloaded/extracted tool and the `--appimage-extract`
-step both run through qemu. If qemu is missing, the script stops with a message
-naming the required binary and `qemu-user-static`.
+`appimagetool` runs natively on the host and can build an AppImage for another
+architecture: the builder sets `ARCH` to the target AppImage architecture, and
+`appimagetool` downloads the matching runtime from
+`https://github.com/AppImage/type2-runtime/releases` and assembles it with the
+host `mksquashfs`. No qemu user-mode emulation is required.
 
-Passing an explicit executable via `APPIMAGETOOL` skips the download/qemu path
-and runs that file directly; this is how CI wrappers and local test fakes are
+Passing an explicit executable via `APPIMAGETOOL` skips the download path and
+runs that file directly; this is how CI wrappers and local test fakes are
 supplied. The builder still sets `ARCH` to the target AppImage architecture.
 
 ## Runtime expectations

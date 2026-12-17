@@ -273,7 +273,8 @@ for needle in [
     'gpkg) canon="ebuild"', 'nix|nar) canon="nix"',
     "DEB_ARCH=armhf", "RPM_ARCH=armv7hl", "ARCH_PKG_ARCH=armv7h",
     "APPIMAGE_ARCH=armhf", "APK_ARCH=armv7", "NIX_SYSTEM=armv7l-linux",
-    "qemu-aarch64-static", "qemu-arm-static", "qemu-x86_64-static",
+    "APPIMAGE_TOOL_ARCH=x86_64", "APPIMAGE_TOOL_ARCH=aarch64",
+    "APPIMAGE_TOOL_ARCH=armhf",
     "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
     "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158",
     "42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d",
@@ -286,6 +287,7 @@ for needle in [
     assert needle in builder, needle
 assert "write_apk" not in builder
 assert "CKSUM" not in builder
+assert "qemu" not in builder
 
 writers = (root / "packaging/package-writers.py").read_text()
 for needle in [
@@ -433,11 +435,7 @@ EOF
     out="$(bash "$ROOT/packaging/build-packages.sh" --arch x86_64 --only flatpak 2>&1)"; rc=$?
     ck "builder rejects unknown formats" '[[ $rc -ne 0 && "$out" == *"unknown format"* ]]'
     out="$(bash "$ROOT/packaging/build-packages.sh" --help 2>&1)"; rc=$?
-    ck "builder help documents every option" '[[ $rc -eq 0 && "$out" == *"--arch ARCH"* && "$out" == *"--only LIST"* && "$out" == *"qemu-user-static"* ]]'
-    if [ "$(uname -m)" = "x86_64" ] && ! command -v qemu-aarch64-static >/dev/null 2>&1; then
-        out="$(env -u APPIMAGETOOL bash "$ROOT/packaging/build-packages.sh" --arch aarch64 --binary "$BT/fake-darky" --out "$BT/out-qemu" --only appimage 2>&1)"; rc=$?
-        ck "cross AppImage without qemu reports the requirement" '[[ $rc -ne 0 && "$out" == *"qemu-aarch64-static"* && "$out" == *"qemu-user-static"* ]]'
-    fi
+    ck "builder help documents every option" '[[ $rc -eq 0 && "$out" == *"--arch ARCH"* && "$out" == *"--only LIST"* && "$out" == *"host-native appimagetool"* ]]'
 fi
 
 # ── workflow guards ───────────────────────────
@@ -480,7 +478,7 @@ for needle in [
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
     "armv7-unknown-linux-gnueabihf",
     "gcc-aarch64-linux-gnu", "gcc-arm-linux-gnueabihf",
-    "qemu-user-static", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
+    "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
     "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER",
     "pattern: packages-*", "darky-${version}-1.gpkg.tar",
     "sha256sum", "Expected 30 release assets",
