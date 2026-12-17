@@ -19,6 +19,20 @@ if [ ! -x "$BIN" ]; then
     finish
 fi
 
+last_line() {
+    local line=""
+    while IFS= read -r line || [ -n "$line" ]; do :; done
+    printf '%s' "$line"
+}
+
+contains_line() {
+    local needle="$1" file="$2" line
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ "$line" = "$needle" ] && return 0
+    done < "$file"
+    return 1
+}
+
 make_pkg_bin() {
     local bin="$1" dir="$TEST_TMP/bin-pkg-$1"
     rm -rf "$dir"
@@ -60,16 +74,16 @@ while IFS=$'\t' read -r name fixture pm expected; do
     bin="$(manager_for_bin "$pm")"
     d="$(make_pkg_bin "$bin")"
     export PATH="$d:$BASE_PATH"
-    detected="$(DARKY_OS_RELEASE="$ROOT/tests/fixtures/$fixture.os-release" "$BIN" __distro-detect 2>/dev/null | tail -n1)"
+    detected="$(DARKY_OS_RELEASE="$ROOT/tests/fixtures/$fixture.os-release" "$BIN" __distro-detect 2>/dev/null | last_line)"
     ck "$name detected as $pm" '[[ "'"$detected"'" == "'"$pm"'" ]]'
     "$BIN" __install-pkg "$detected" fastfetch >/dev/null 2>&1; rc=$?
-    ck "$name installs via $bin" '[[ $rc -eq 0 ]] && grep -qxF "'"$expected"'" "$DARKY_TEST_LOG"'
+    ck "$name installs via $bin" '[[ $rc -eq 0 ]] && contains_line "'"$expected"'" "$DARKY_TEST_LOG"'
     export PATH="$BASE_PATH"
 done < "$ROOT/tests/fixtures/matrix.tsv"
 
 # NixOS records missing packages instead of touching the system.
 newhome install-nixos
-detected="$(DARKY_OS_RELEASE="$ROOT/tests/fixtures/nixos.os-release" "$BIN" __distro-detect 2>/dev/null | tail -n1)"
+detected="$(DARKY_OS_RELEASE="$ROOT/tests/fixtures/nixos.os-release" "$BIN" __distro-detect 2>/dev/null | last_line)"
 ck "nixos detected as nix" '[[ "'"$detected"'" == "nix" ]]'
 "$BIN" __install-pkg nix fastfetch >/dev/null 2>&1; rc=$?
 ck "nixos records missing package" '[[ $rc -eq 1 ]]'
@@ -106,7 +120,7 @@ while IFS=$'\t' read -r name fixture pm expected; do
     newhome "detect-$name"
     bin="$(manager_for_bin "$pm")"
     d="$(make_pkg_bin "$bin")"
-    detected="$(PATH="$d:$BASE_PATH" DARKY_OS_RELEASE="$ROOT/tests/fixtures/$fixture.os-release" "$BIN" __distro-detect 2>/dev/null | tail -n1)"
+    detected="$(PATH="$d:$BASE_PATH" DARKY_OS_RELEASE="$ROOT/tests/fixtures/$fixture.os-release" "$BIN" __distro-detect 2>/dev/null | last_line)"
     ck "uninstall detects $name as $pm" '[[ "'"$detected"'" == "'"$pm"'" ]]'
 done < "$ROOT/tests/fixtures/matrix.tsv"
 
@@ -116,7 +130,7 @@ while IFS=$'\t' read -r pm bin expected; do
     d="$(make_pkg_bin "$bin")"
     export PATH="$d:/usr/bin:/bin"
     "$BIN" __remove-pkg "$pm" starship >/dev/null 2>&1
-    ck "uninstall remove_pkg for $pm" 'grep -qxF "'"$expected"'" "$DARKY_TEST_LOG"'
+    ck "uninstall remove_pkg for $pm" 'contains_line "'"$expected"'" "$DARKY_TEST_LOG"'
     export PATH="$BASE_PATH"
 done <<'EOF'
 pacman	pacman	pacman -Rns --noconfirm starship
@@ -133,7 +147,7 @@ if [ -n "${DARKY_EXPECT_PM:-}" ]; then
     newhome real-os
     export PATH="$BASE_PATH"
     unset DARKY_OS_RELEASE
-    detected="$("$BIN" __distro-detect 2>/dev/null | tail -n1)"
+    detected="$("$BIN" __distro-detect 2>/dev/null | last_line)"
     ck "real /etc/os-release -> $DARKY_EXPECT_PM" '[[ "'"$detected"'" == "'"$DARKY_EXPECT_PM"'" ]]'
 fi
 

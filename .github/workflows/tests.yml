@@ -81,10 +81,10 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests (emulator, renderer, core, legacy)
         run: cargo test --workspace --locked
-      - name: Dependency and license policy
-        run: |
-          cargo install cargo-deny --locked
-          cargo deny check licenses bans sources
+      - name: License & dependency policy (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
       - name: Build release binary
         run: |
           cargo build --release --locked -p darky
@@ -156,7 +156,7 @@ jobs:
             prep: "true"
             expect_pm: emerge
           - name: Solus
-            image: solusio/solus:latest
+            image: silkeh/solus:base
             prep: eopkg install -y bash coreutils gawk grep sed || true
             expect_pm: eopkg
           - name: NixOS

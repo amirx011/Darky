@@ -382,6 +382,28 @@ Rules:
 | 47 | Starship theme only rewrote `starship.toml`; the prompt never appeared because the binary was absent and shell rc files had no `starship init` | Theme pick calls `enable_starship_prompt` for the configured + login shells (idempotent, adds `~/.local/bin` path) and, if the binary is missing, installs the official release into `~/.local/bin` in a background thread with localized notices; shell changes re-enable init when Starship exists |
 | 48 | Title-bar window controls were plain `– □ ×` text glyphs | New `FrameBuilder::line` + `Quad::rotation` draw crisp rounded vector minimize/maximize/close icons; GPU quad vertex shader rotates around centre and tests cover rotation/snapping |
 
+### Stage 5 — audit remediation and polish invariants (Passes 1–3)
+
+- **Parser & Terminal Bounds:**
+  - `State::EscapeIntermediate` is capped at `MAX_CSI_INTERMEDIATES`; UTF-8 decoding strictly enforces RFC 3629 (rejecting overlong sequences and invalid lead bytes) and flushes partial UTF-8 on `ESC`, C0, and `DEL`.
+  - Oversized `OSC`/`APC`/`DCS` payloads are discarded (`string_overflow`) rather than dispatched truncated.
+  - `Cell::append_extra` is capped at `64` bytes; `kitty_keyboard.stack` is capped at `64`; all `Terminal::responses` writes go through `push_response` (`64 KiB` cap).
+  - `parse_osc_color` accepts only `1..=4` ASCII hex digits per component.
+- **Kitty Graphics & GPU Safety:**
+  - RGBA decoded size is checked against `MAX_IMAGE_BYTES` with checked arithmetic (safe on 32-bit `armv7l`).
+  - `Terminal::apc_dispatch` clamps image row/col cursor advance to viewport bounds before scrolling.
+  - `Renderer::upload_images` skips images exceeding `device.limits().max_texture_dimension_2d` or with mismatched RGBA byte length.
+  - `q=2` suppresses all replies; `d=i` keeps image data while `d=I`/`d=P` frees unused images; Kitty natural dimensions and `x_offset`/`y_offset` use physical pixels.
+- **Input, Paste & PTY Safety:**
+  - Drag-and-drop paths containing control characters use ANSI-C `$'...'` quoting and go through `paste_text`.
+  - `PtyManager::exit_code` marks `reaped = true` and clears `pid` to prevent PID-reuse `SIGHUP` races; Linux `EIO` on master read is treated as normal EOF; `close_all()` reaps all sessions in parallel under a shared `300 ms` deadline.
+  - Relative `DARKY_CONFIG` paths handle empty `parent()` cleanly; private `0o700` staging directories are used instead of hardcoded `/tmp` paths.
+- **Packaging Metadata Contracts:**
+  - Solus `.eopkg` dependencies must never pin `release="1"` and must depend on `vulkan-loader`.
+  - Void `.xbps` `run_depends` must use versioned patterns (`>=0`) and split `libwayland-client`/`libwayland-egl`.
+  - Gentoo `.gpkg` uses `PF=darky-<ver>`, `PVR=<ver>`, and `BUILD_ID=1` (never `-1` in `PF`/`PVR`).
+  - NixOS `package.nix` wraps `$out/bin/darky` with `LD_LIBRARY_PATH` for runtime `dlopen` libraries inside a `let ... in` block.
+
 ### Stage 6 — appearance modes, new palettes, Breeze controls and unified logo
 
 | # | Bug | Fix / current guard |

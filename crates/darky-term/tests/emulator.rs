@@ -1237,3 +1237,29 @@ fn ed2_preserves_scrollback_kitty_placements() {
     t.feed(b"\x1b[2J");
     assert!(t.graphics.placements.iter().any(|p| p.abs_row == abs));
 }
+
+#[test]
+fn kitty_delete_uppercase_p_frees_unused_image() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,p=1;/wAAAP8A\x1b\\");
+    assert!(t.graphics.images.contains_key(&1));
+    assert_eq!(t.graphics.placements.len(), 1);
+    t.feed(b"\x1b_Ga=d,d=P,i=1,p=1\x1b\\");
+    assert!(t.graphics.placements.is_empty());
+    assert!(!t.graphics.images.contains_key(&1));
+}
+
+#[test]
+fn kitty_abandoned_implicit_chunk_cleared_by_delete() {
+    let mut t = Terminal::new(10, 3, 10);
+    let _ = t.take_responses();
+    t.feed(b"\x1b_Gf=32,s=1,v=1,m=1;AAAA\x1b\\");
+    t.feed(b"\x1b_Ga=d,d=a\x1b\\");
+    let reply = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(reply.contains("OK"), "{reply:?}");
+    assert!(t.graphics.images.is_empty());
+    assert!(t.graphics.placements.is_empty());
+    // The next transfer must start cleanly instead of inheriting stale chunk state.
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=9,q=2;/wAAAP8A\x1b\\");
+    assert!(t.graphics.images.contains_key(&9));
+}

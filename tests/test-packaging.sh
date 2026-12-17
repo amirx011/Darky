@@ -344,6 +344,10 @@ r = pathlib.Path(sys.argv[1]); v = "9.8.7"
 assert (r / "VERSION").read_text().strip() == v
 for crate in ["darky-app", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
     assert re.search(r"(?m)^version = \"9[.]8[.]7\"", (r / "crates" / crate / "Cargo.toml").read_text()), crate
+for crate, deps in [("darky-app", ["darky-core", "darky-term", "darky-render"]), ("darky-render", ["darky-term"])]:
+    toml = (r / "crates" / crate / "Cargo.toml").read_text()
+    for dep in deps:
+        assert re.search(r"^" + dep + r' = \{ path = "\.\./' + dep + r'", version = "9[.]8[.]7" \}$', toml, re.M), (crate, dep)
 lock = (r / "Cargo.lock").read_text()
 for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
     assert re.search(r"name = \"" + re.escape(package) + r"\"\nversion = \"9[.]8[.]7\"", lock), package
@@ -444,7 +448,9 @@ tests = (root / ".github/workflows/tests.yml").read_text()
 release = (root / ".github/workflows/release.yml").read_text()
 
 assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py" in tests
-assert "cargo deny check licenses bans sources" in tests
+assert "EmbarkStudios/cargo-deny-action@v2" in tests
+assert "command: check licenses bans sources" in tests
+assert "cargo install cargo-deny --locked" not in tests
 assert "cargo build --release --locked -p darky-legacy" in tests
 matrix = tests.split("desktop-terminal-matrix:", 1)[1].split("  distro-containers:", 1)[0]
 assert "dtolnay/rust-toolchain@stable" in matrix and "cargo build --release --locked -p darky-legacy" in matrix
@@ -452,7 +458,7 @@ assert "packaging/alpine/APKBUILD" in tests and "packaging/void/template" in tes
 assert "packaging/gentoo/*.ebuild" in tests
 for tool in ["dpkg-dev", "rpm", "libarchive-tools", "zstd", "file"]:
     assert tool in tests, f"tests.yml unit job missing {tool}"
-for distro, pm in [("gentoo/stage3", "emerge"), ("solusio/solus", "eopkg"), ("nixos/nix", "nix")]:
+for distro, pm in [("gentoo/stage3", "emerge"), ("silkeh/solus", "eopkg"), ("nixos/nix", "nix")]:
     assert distro in tests and f"expect_pm: {pm}" in tests, distro
 assert "gh release" not in tests
 

@@ -38,6 +38,13 @@ for rel in [
 ]:
     sub(rel, r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
 
+for rel in ["crates/darky-app/Cargo.toml", "crates/darky-render/Cargo.toml"]:
+    sub(
+        rel,
+        r'(darky-(?:core|term|render)\s*=\s*\{[^}]*version\s*=\s*")[^"]+(")',
+        rf'\g<1>{new}\g<2>',
+    )
+
 for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
     sub(
         "Cargo.lock",

@@ -292,8 +292,33 @@ impl PtyManager {
             Ok(mut sessions) => sessions.drain().map(|(_, session)| session).collect(),
             Err(_) => Vec::new(),
         };
-        for session in drained {
-            reap_session(session, Duration::from_millis(300));
+        let mut live_children = Vec::with_capacity(drained.len());
+        for mut session in drained {
+            drop(session.writer);
+            drop(session.master);
+            if session.reaped || matches!(session.child.try_wait(), Ok(Some(_))) {
+                continue;
+            }
+            #[cfg(unix)]
+            if let Some(pid) = session.pid {
+                if pid > 1 && pid <= i32::MAX as u32 {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGHUP);
+                    }
+                }
+            }
+            live_children.push(session.child);
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while !live_children.is_empty() && Instant::now() < deadline {
+            live_children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            if !live_children.is_empty() {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        for mut child in live_children {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -527,5 +552,50 @@ mod tests {
         );
         manager.close(id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_close_all_reaps_multiple_sessions_in_parallel() {
+        let manager = PtyManager::new();
+        let mut ready = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::channel();
+            let id = manager
+                .spawn(
+                    Some("/bin/sh".to_string()),
+                    None,
+                    80,
+                    24,
+                    0,
+                    0,
+                    false,
+                    move |event| {
+                        if let PtyEvent::Data { data } = event {
+                            if String::from_utf8_lossy(&data).contains("DARKY_READY") {
+                                let _ = tx.send(());
+                            }
+                        }
+                    },
+                )
+                .expect("spawn shell");
+            manager
+                .write(
+                    id,
+                    "trap '' HUP; printf 'DARKY_READY\\n'; while :; do :; done\n",
+                )
+                .unwrap();
+            ready.push(rx);
+        }
+        for rx in ready {
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("shell did not install HUP trap");
+        }
+        let started = Instant::now();
+        manager.close_all();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "close_all took {elapsed:?}; sessions were reaped sequentially"
+        );
     }
 }

@@ -13,18 +13,7 @@
 , hicolor-icon-theme
 }:
 
-rustPlatform.buildRustPackage rec {
-  pname = "darky";
-  version = "0.2.1";
-
-  src = ../..;
-
-  cargoLock = {
-    lockFile = ../../Cargo.lock;
-  };
-
-  nativeBuildInputs = [ pkg-config makeWrapper ];
-
+let
   runtimeLibs = [
     wayland
     libxkbcommon
@@ -39,6 +28,18 @@ rustPlatform.buildRustPackage rec {
     fontconfig
     freetype
   ];
+in
+rustPlatform.buildRustPackage rec {
+  pname = "darky";
+  version = "0.2.1";
+
+  src = ../..;
+
+  cargoLock = {
+    lockFile = ../../Cargo.lock;
+  };
+
+  nativeBuildInputs = [ pkg-config makeWrapper ];
 
   buildInputs = [
     wayland

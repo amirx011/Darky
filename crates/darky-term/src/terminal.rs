@@ -2260,7 +2260,7 @@ impl Terminal {
                     Some(Some(value)) => {
                         self.push_response(b"\x1bP1+r");
                         self.push_response(&encode_hex(&name));
-                        self.responses.push(b'=');
+                        self.push_response(b"=");
                         self.push_response(&encode_hex(value.as_bytes()));
                         self.push_response(b"\x1b\\");
                     }

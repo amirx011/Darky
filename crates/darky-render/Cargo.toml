@@ -7,7 +7,7 @@ description = "Native wgpu/glyphon terminal renderer for Darky"
 license = "MIT"
 
 [dependencies]
-darky-term = { path = "../darky-term" }
+darky-term = { path = "../darky-term", version = "0.2.1" }
 bytemuck = { version = "1", features = ["derive"] }
 glyphon = "0.12"
 wgpu = "30"

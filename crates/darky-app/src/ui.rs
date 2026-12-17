@@ -1522,10 +1522,10 @@ impl<'a> FrameBuilder<'a> {
             if image.width == 0 || image.height == 0 {
                 continue;
             }
-            let px = ox + placement.cell_x as f32 * cell_w + placement.x_offset as f32 * s;
+            let px = ox + placement.cell_x as f32 * cell_w + placement.x_offset as f32;
             let top = term.scrolled_lines as i64 - term.scroll_offset as i64;
             let row = placement.abs_row as i64 - top;
-            let py = oy + row as f32 * cell_h + placement.y_offset as f32 * s;
+            let py = oy + row as f32 * cell_h + placement.y_offset as f32;
             let (dw, dh) = if placement.cols > 0 && placement.rows > 0 {
                 (
                     placement.cols as f32 * cell_w,

@@ -3886,9 +3886,16 @@ impl ApplicationHandler for App {
             if phase != self.last_drawn_blink_phase {
                 self.request_redraw();
             }
-            let elapsed = now.saturating_duration_since(self.last_input).as_millis() as u64;
-            let next_ms = (elapsed / 530 + 1) * 530;
-            wake = wake.min(self.last_input + Duration::from_millis(next_ms));
+            let term_blink = self
+                .tabs
+                .get(self.active)
+                .map(|tab| tab.terminal.cursor_blink)
+                .unwrap_or(true);
+            if term_blink {
+                let elapsed = now.saturating_duration_since(self.last_input).as_millis() as u64;
+                let next_ms = (elapsed / 530 + 1) * 530;
+                wake = wake.min(self.last_input + Duration::from_millis(next_ms));
+            }
         }
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));

@@ -157,17 +157,30 @@ impl KittyGraphics {
         // A new command abandons any unfinished chunked transfer, but a
         // continuation chunk repeating the same control values (such as
         // `a=T` alongside `m=1`) keeps the active transfer alive.
-        if self.chunk.is_some()
-            && control.iter().any(|(k, v)| {
+        if self.chunk.is_some() {
+            let action_conflict = control
+                .iter()
+                .find(|(k, _)| k == "a")
+                .is_some_and(|(_, v)| {
+                    let existing = self
+                        .chunk
+                        .as_ref()
+                        .and_then(|c| c.control.iter().find(|(ck, _)| ck == "a"))
+                        .map(|(_, old)| old.as_str())
+                        .unwrap_or("t");
+                    v != existing
+                });
+            let control_conflict = control.iter().any(|(k, v)| {
                 k != "m"
                     && self
                         .chunk
                         .as_ref()
                         .and_then(|c| c.control.iter().find(|(ck, _)| ck == k))
                         .is_some_and(|(_, old)| old != v)
-            })
-        {
-            self.chunk = None;
+            });
+            if action_conflict || control_conflict {
+                self.chunk = None;
+            }
         }
 
         let data = String::from_utf8_lossy(data_bytes);
@@ -358,6 +371,12 @@ impl KittyGraphics {
                                 true
                             }
                         });
+                        if what == "P"
+                            && image_id != 0
+                            && !self.placements.iter().any(|p| p.image_id == image_id)
+                        {
+                            self.images.remove(&image_id);
+                        }
                     }
                     "c" | "C" => {
                         // Same cell in absolute-line coordinates, so scrolling
