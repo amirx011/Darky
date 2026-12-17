@@ -394,6 +394,8 @@ struct App {
     last_cols: usize,
     last_rows: usize,
     last_cell_px: (u32, u32),
+    /// Fractional rows left over from touchpad / smooth wheel scrolling.
+    scroll_remainder: f32,
     config_stamp: Option<(SystemTime, u64)>,
     next_config_poll: Instant,
     // Stage 3 state: panes, search, palette, paste guard.
@@ -638,6 +640,7 @@ impl App {
             last_cols: 80,
             last_rows: 24,
             last_cell_px: (8, 16),
+            scroll_remainder: 0.0,
             config_stamp,
             next_config_poll: now + Duration::from_millis(500),
             split_trees: BTreeMap::new(),
@@ -3245,7 +3248,8 @@ impl App {
             // Focus follows the wheel; the next frame refreshes the active grid.
         }
         let lines = wheel_lines(delta);
-        if lines == 0.0 {
+        let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32);
+        if lines == 0.0 && rows == 0.0 {
             return;
         }
         let mouse_mode = self
@@ -3254,7 +3258,7 @@ impl App {
             .map(|tab| tab.terminal.mouse_mode);
         if mouse_mode.is_some_and(|mode| mode != MouseMode::Off) && !self.modifiers.shift_key() {
             if let Some((col, row)) = self.mouse_report_cell(x, y) {
-                let button = if lines > 0.0 { 64 } else { 65 };
+                let button = if rows > 0.0 { 64 } else { 65 };
                 self.send_mouse_report(button, MouseReport::Press, col, row);
             }
             return;
@@ -3265,13 +3269,13 @@ impl App {
             .map(|t| (t.terminal.alt_active(), t.terminal.app_cursor_keys))
         {
             // No scrollback on the alternate screen: let the app see arrow keys.
-            let key: &[u8] = match (lines > 0.0, app_keys) {
+            let key: &[u8] = match (rows > 0.0, app_keys) {
                 (true, true) => b"\x1bOA",
                 (true, false) => b"\x1b[A",
                 (false, true) => b"\x1bOB",
                 (false, false) => b"\x1b[B",
             };
-            let count = lines.abs().ceil().clamp(1.0, 5.0) as usize;
+            let count = rows.abs().ceil().clamp(1.0, 5.0) as usize;
             let data: Vec<u8> = key
                 .iter()
                 .copied()
@@ -3283,9 +3287,13 @@ impl App {
         }
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let max_scroll = tab.terminal.max_scroll_offset();
-            let delta_px = lines * 3.0; // rows, not pixels
-            let current = tab.terminal.scroll_offset as f32;
-            let next = (current + delta_px).round().clamp(0.0, max_scroll as f32) as usize;
+            let (next, remainder) = apply_scroll_rows(
+                tab.terminal.scroll_offset,
+                max_scroll,
+                self.scroll_remainder,
+                rows,
+            );
+            self.scroll_remainder = remainder;
             if next != tab.terminal.scroll_offset {
                 tab.terminal.scroll_offset = next;
                 self.last_input = Instant::now();
@@ -4011,6 +4019,50 @@ fn wheel_lines(delta: MouseScrollDelta) -> f32 {
             }
         }
         _ => 0.0,
+    }
+}
+
+/// Rows per wheel notch, in the same sign convention as winit: positive
+/// values mean the content moves down (revealing older scrollback).
+const WHEEL_ROWS_PER_LINE: f32 = 3.0;
+
+/// Convert a wheel/touchpad scroll delta into fractional scrollback rows.
+fn wheel_scroll_rows(delta: MouseScrollDelta, cell_h: f32) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y * WHEEL_ROWS_PER_LINE,
+        MouseScrollDelta::PixelDelta(pos) => {
+            let h = if cell_h.is_finite() && cell_h > 0.0 {
+                cell_h
+            } else {
+                16.0
+            };
+            pos.y as f32 / h
+        }
+        _ => 0.0,
+    }
+}
+
+/// Apply a fractional row delta to the integer scroll offset, carrying the
+/// remainder into the next event so touchpad scrolling never gets rounded
+/// away to zero.
+fn apply_scroll_rows(current: usize, max: usize, remainder: f32, delta_rows: f32) -> (usize, f32) {
+    if !delta_rows.is_finite() {
+        return (current, 0.0);
+    }
+    let remainder = if remainder.is_finite() {
+        remainder
+    } else {
+        0.0
+    };
+    let total = remainder + delta_rows;
+    let whole = total.trunc();
+    let target = current as f32 + whole;
+    if target < 0.0 {
+        (0, 0.0)
+    } else if target > max as f32 {
+        (max, 0.0)
+    } else {
+        (target as usize, total - whole)
     }
 }
 
@@ -5337,6 +5389,35 @@ mod tests {
         assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
         assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
         assert_eq!(settings_scroll_target(10.0, 1.0, 1.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn touchpad_scroll_accumulates_fractional_rows() {
+        let pixel = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 4.0));
+        let rows = wheel_scroll_rows(pixel, 16.0);
+        assert!((rows - 0.25).abs() < 1e-6);
+
+        // A 4px touchpad event is a quarter row: it must not be rounded away.
+        let (offset, rem) = apply_scroll_rows(0, 100, 0.0, rows);
+        assert_eq!(offset, 0);
+        assert!((rem - 0.25).abs() < 1e-6);
+        let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
+        assert_eq!(offset, 0);
+        let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
+        assert_eq!(offset, 0);
+        let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
+        assert_eq!(offset, 1);
+        assert!(rem.abs() < 1e-6);
+
+        // Discrete wheel notches keep their 3-row step and direction.
+        let line = MouseScrollDelta::LineDelta(0.0, 1.0);
+        assert_eq!(wheel_scroll_rows(line, 16.0), 3.0);
+        assert_eq!(apply_scroll_rows(0, 100, 0.0, 3.0), (3, 0.0));
+        assert_eq!(apply_scroll_rows(3, 100, 0.0, -3.0), (0, 0.0));
+
+        // Clamping at either edge drops the stale remainder.
+        assert_eq!(apply_scroll_rows(99, 100, 0.5, 5.0), (100, 0.0));
+        assert_eq!(apply_scroll_rows(1, 100, 0.5, -5.0), (0, 0.0));
     }
 
     #[test]

@@ -1151,6 +1151,33 @@ impl Terminal {
         }
     }
 
+    fn decaln(&mut self) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let pen = Pen::default();
+        self.slrm_enabled = false;
+        self.left_margin = 0;
+        self.right_margin = cols;
+        self.scroll_offset_clear();
+        let screen = self.active_screen_mut();
+        screen.scroll_top = 0;
+        screen.scroll_bottom = rows.saturating_sub(1);
+        screen.origin_mode = false;
+        screen.cursor_x = 0;
+        screen.cursor_y = 0;
+        screen.wrap_next = false;
+        for line in &mut screen.lines {
+            for cell in &mut line.cells {
+                *cell = Cell::blank(&pen);
+                cell.ch = 'E';
+            }
+            line.wrapped = false;
+        }
+        self.last_printed = None;
+        self.dirty = true;
+        self.dirty_rows.fill(true);
+    }
+
     fn reset(&mut self) {
         let cols = self.cols;
         let rows = self.rows;
@@ -1229,6 +1256,7 @@ impl Terminal {
             match (intermediates[0], final_byte) {
                 (b'(', b'0') => self.active_screen_mut().charset = 1,
                 (b'(', b'B') | (b'(', b'U') => self.active_screen_mut().charset = 0,
+                (b'#', b'8') => self.decaln(),
                 (b')', b'0') => {}
                 _ => {}
             }
@@ -2448,8 +2476,15 @@ fn scroll_region_up(
     if rows == 0 || top >= rows || bottom >= rows || top > bottom || left >= right {
         return;
     }
-    let count = count.min(bottom - top + 1);
+    let height = bottom - top + 1;
+    let count = count.min(height);
     if count == 0 {
+        return;
+    }
+    if count >= height {
+        for line in &mut lines[top..=bottom] {
+            blank_line_segment(line, left, right, pen);
+        }
         return;
     }
     // Snapshot the source rows so overlapping shifts cannot clobber them.
@@ -2480,8 +2515,15 @@ fn scroll_region_down(
     if rows == 0 || top >= rows || bottom >= rows || top > bottom || left >= right {
         return;
     }
-    let count = count.min(bottom - top + 1);
+    let height = bottom - top + 1;
+    let count = count.min(height);
     if count == 0 {
+        return;
+    }
+    if count >= height {
+        for line in &mut lines[top..=bottom] {
+            blank_line_segment(line, left, right, pen);
+        }
         return;
     }
     let sources: Vec<(Vec<Cell>, bool)> = lines[top..=bottom - count]

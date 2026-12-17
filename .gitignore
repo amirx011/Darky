@@ -2,6 +2,9 @@
 points.md
 AGENTS.md
 
+# ── Local QA campaign archive ──────────────────
+docs/qa/
+
 # ── Editor / tooling leftovers ─────────────────
 .polydev/
 .base/

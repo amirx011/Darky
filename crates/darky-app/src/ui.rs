@@ -289,6 +289,18 @@ fn snapped_layout_metrics(font_size: f32, scale: f32, line_height: f32) -> (f32,
     (font_px, cell_h)
 }
 
+/// Snap the measured monospace advance to the same integer pixel advance
+/// that hinted shaping uses. `ceil()` would leave a one pixel gap per glyph
+/// whenever the fractional advance is below .5 (for example 14px -> 8.4),
+/// making ASCII runs drift out of their cells.
+fn snapped_cell_width(probe: f32, font_px: f32) -> f32 {
+    if probe.is_finite() && probe > 0.0 {
+        probe.round().max(1.0)
+    } else {
+        (font_px * 0.6).round().max(1.0)
+    }
+}
+
 pub fn compute_layout(
     renderer: &mut Renderer,
     width: f32,
@@ -302,11 +314,7 @@ pub fn compute_layout(
     let topbar_h = titlebar_h + toolbar_h;
     let (font_px, cell_h) = snapped_layout_metrics(config.font_size, scale, config.line_height);
     let probe = renderer.measure_text("M", FontFamily::Mono, font_px);
-    let cell_w = if probe.is_finite() && probe > 0.0 {
-        probe.ceil()
-    } else {
-        font_px * 0.6
-    };
+    let cell_w = snapped_cell_width(probe, font_px);
     let pad = config.padding * scale;
     let (settings_overlay, panel, term) =
         panel_and_term_rects(width, height, scale, settings_open, rtl);
@@ -3736,6 +3744,14 @@ mod tests {
 
     #[test]
     fn terminal_layout_metrics_snap_to_physical_pixels() {
+        // Terminal cell width follows the integer hinted advance used by
+        // shaping, not the unrounded float probe.
+        assert_eq!(snapped_cell_width(7.8, 13.0), 8.0);
+        assert_eq!(snapped_cell_width(8.4, 14.0), 8.0);
+        assert_eq!(snapped_cell_width(7.2, 12.0), 7.0);
+        assert_eq!(snapped_cell_width(9.6, 16.0), 10.0);
+        assert_eq!(snapped_cell_width(0.0, 13.0), 8.0);
+        assert_eq!(snapped_cell_width(f32::NAN, 10.0), 6.0);
         assert_eq!(snapped_layout_metrics(13.0, 1.0, 1.2), (13.0, 16.0));
         assert_eq!(snapped_layout_metrics(13.0, 1.25, 1.2), (16.0, 19.0));
         assert_eq!(snapped_layout_metrics(22.0, 1.0, 1.2), (22.0, 26.0));

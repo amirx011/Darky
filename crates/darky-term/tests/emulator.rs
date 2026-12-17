@@ -1263,3 +1263,54 @@ fn kitty_abandoned_implicit_chunk_cleared_by_delete() {
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=9,q=2;/wAAAP8A\x1b\\");
     assert!(t.graphics.images.contains_key(&9));
 }
+
+#[test]
+fn decaln_fills_screen_and_resets_margins() {
+    let mut t = Terminal::new(6, 3, 10);
+    t.feed(b"abc\r\n\x1b[2;3r\x1b[?6h\x1b[?69h\x1b[2;5s\x1b[3;2H");
+    t.feed(b"\x1b#8");
+    for row in 0..3 {
+        assert_eq!(row_text(&t, row), "EEEEEE");
+    }
+    assert_eq!(t.cursor_position(), (0, 0));
+    // Origin mode and vertical margins are reset, so a line feed scrolls full screen.
+    t.feed(b"\x1b[3;1H\nX");
+    assert_eq!(row_text(&t, 0), "EEEEEE");
+    assert_eq!(row_text(&t, 1), "EEEEEE");
+    assert_eq!(row_text(&t, 2), "X");
+    // Horizontal margins are reset, so output can reach the final column.
+    t.feed(b"\x1b[1;1H123456");
+    assert_eq!(row_text(&t, 0), "123456");
+}
+
+#[test]
+fn insert_delete_lines_with_oversized_count_clear_instead_of_panicking() {
+    let mut t = Terminal::new(5, 3, 10);
+    t.feed(b"aaaaa\r\nbbbbb\r\nccccc");
+    t.feed(b"\x1b[1;1H\x1b[999L");
+    for row in 0..3 {
+        assert_eq!(row_text(&t, row), "", "IL row {row}");
+    }
+    t.feed(b"ddddd\r\neeeee\r\nfffff\x1b[1;1H\x1b[999M");
+    for row in 0..3 {
+        assert_eq!(row_text(&t, row), "", "DL row {row}");
+    }
+}
+
+#[test]
+fn insert_delete_lines_with_oversized_count_respect_horizontal_margins() {
+    let mut t = Terminal::new(6, 3, 10);
+    t.feed(b"abcdef\r\nghijkl\r\nmnopqr");
+    t.feed(b"\x1b[?69h\x1b[2;5s");
+    t.feed(b"\x1b[1;1H\x1b[999L");
+    assert_eq!(row_text(&t, 0), "a    f");
+    assert_eq!(row_text(&t, 1), "g    l");
+    assert_eq!(row_text(&t, 2), "m    r");
+    let mut t = Terminal::new(6, 3, 10);
+    t.feed(b"abcdef\r\nghijkl\r\nmnopqr");
+    t.feed(b"\x1b[?69h\x1b[2;5s");
+    t.feed(b"\x1b[2;2H\x1b[999M");
+    assert_eq!(row_text(&t, 0), "abcdef");
+    assert_eq!(row_text(&t, 1), "g    l");
+    assert_eq!(row_text(&t, 2), "m    r");
+}

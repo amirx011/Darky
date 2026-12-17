@@ -893,9 +893,9 @@ impl Renderer {
         } else {
             font_size * 0.6
         };
-        // Terminal cells are slightly wider than the raw bleedless glyph
-        // advance so box-drawing and Nerd Font glyphs never collide.
-        (width.ceil(), font_size * 1.2)
+        // Terminal cells are snapped to the same integer advance hinted
+        // shaping uses so rows shaped as one run stay on the grid.
+        (width.round().max(1.0), font_size * 1.2)
     }
 
     #[allow(clippy::too_many_arguments)]
