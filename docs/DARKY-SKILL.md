@@ -6,9 +6,9 @@ description: >
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
-  version: 0.2.2
+  version: 0.2.3
   head_commit: 8592a33
-  updated: 2026-12-17
+  updated: 2026-12-18
 ---
 
 # Darky — engineering skill, architecture and work report
@@ -66,7 +66,7 @@ This document keeps three things together:
 - **VERSION and tags:** version changes only through
   `scripts/bump-version.sh`. Tag/release only when `VERSION` matches every
   manifest. Never overwrite an existing GitHub Release.
-- **Packaging and release workflow:** only `x86_64`, `aarch64` and `armv7l`
+- **Packaging and release workflow:** only `x86_64` and `aarch64`
   are supported targets; all ten package formats, the new distro definitions
   and version checksums go through `packaging/build-packages.sh`. Release
   publishing runs only on `v*` tag pushes and `workflow_dispatch` — never add
@@ -108,13 +108,14 @@ or underneath earlier UI text.
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
-├── VERSION                     "0.2.2"
+├── VERSION                     "0.2.3"
 ├── deny.toml                   licence/source policy
 ├── README.md                   overview, install, configuration, shortcuts
 ├── DESIGN.md                   renderer decisions and roadmap
 ├── points.md                   developer notes
 ├── docs/
 │   ├── DARKY-SKILL.md          this document
+│   ├── qa/                     VM test campaign archive and evidence
 │   └── screenshots/            README images
 ├── assets/
 │   ├── presets.json            themes, fonts, defaults (embedded)
@@ -134,7 +135,7 @@ Darky/
 │   │   ├── src/grid.rs         cells, wide/combining characters
 │   │   ├── src/kitty_graphics.rs
 │   │   ├── src/color.rs
-│   │   └── tests/emulator.rs   36 regression tests
+│   │   └── tests/emulator.rs   59 regression tests
 │   ├── darky-render/           wgpu + glyphon
 │   │   └── src/
 │   │       ├── renderer.rs     ~1.3k lines: buffers, three text renderers (terminal/UI/overlay), two passes
@@ -390,7 +391,7 @@ Rules:
   - `Cell::append_extra` is capped at `64` bytes; `kitty_keyboard.stack` is capped at `64`; all `Terminal::responses` writes go through `push_response` (`64 KiB` cap).
   - `parse_osc_color` accepts only `1..=4` ASCII hex digits per component.
 - **Kitty Graphics & GPU Safety:**
-  - RGBA decoded size is checked against `MAX_IMAGE_BYTES` with checked arithmetic (safe on 32-bit `armv7l`).
+  - RGBA decoded size is checked against `MAX_IMAGE_BYTES` with checked arithmetic (safe on 32-bit targets).
   - `Terminal::apc_dispatch` clamps image row/col cursor advance to viewport bounds before scrolling.
   - `Renderer::upload_images` skips images exceeding `device.limits().max_texture_dimension_2d` or with mismatched RGBA byte length.
   - `q=2` suppresses all replies; `d=i` keeps image data while `d=I`/`d=P` frees unused images; Kitty natural dimensions and `x_offset`/`y_offset` use physical pixels.
@@ -449,6 +450,14 @@ Rules:
 - `reap_session`: drops writer/master before signalling and only reaps
   `1 < pid <= i32::MAX`.
 
+
+### Stage 8 — VM test campaign fixes (post-v0.2.2)
+
+| # | Bug | Fix / current guard |
+| --- | --- | --- |
+| 49 | DECALN (`ESC # 8`) was ignored, so the screen-alignment test left the display blank (`G112`) | `esc_dispatch` handles `(b'#', b'8')`; `Terminal::decaln()` fills the active screen with `E`, resets scroll/SLRM margins and origin mode, homes the cursor, clears `wrap_next` and marks all rows dirty; `decaln_fills_screen_and_resets_margins` |
+| 50 | Oversized IL/DL counts (`ESC [ 999 L` / `ESC [ 999 M`) underflowed `bottom - count` in `scroll_region_up`/`scroll_region_down` (`A298`, `A299`) | Clamp count to region height; when `count >= height`, blank the affected rows within the active horizontal margins and return; regression tests cover full-height IL/DL and horizontal margins |
+
 ---
 
 ## 7. Work report
@@ -465,6 +474,7 @@ Rules:
 | Follow-up | working tree | Starship shell init + user-local binary install; vector-drawn title-bar window controls | 97 workspace tests |
 | Stage 6 | `a69d98b` | appearance mode (light/dark/system) separated from six colour families, Teal/Rose tables + 12 Starship palettes, Breeze circular window buttons, unified bat-terminal logo + icon pipeline, Darky-legacy repo + links | 101 workspace tests |
 | Stage 7 | this commit | three-architecture packaging for deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/AppImage/tarball, pure-Python writers, Alpine/Void/Gentoo/Solus/Nix definitions, pinned host-native appimagetool cross builds (no qemu), tag/dispatch-only release matrix, Fastfetch arch mapping, refreshed screenshots and docs | 103 workspace tests |
+| Stage 8 | working tree (post-v0.2.2) | DECALN + full-height IL/DL underflow fixes after the 1000-case VM audit; campaign archived in `docs/qa/vm-test-campaign/` | 141 workspace tests |
 
 Final validation (Stage 7):
 
@@ -478,7 +488,7 @@ shellcheck -S error -x -f gcc <debian/arch/alpine/void/gentoo/tests> OK
 bash -n scripts/*.sh packaging/*.sh tests/run.sh               OK
 python3 -m py_compile packaging/package-writers.py tests/validate_packages.py OK
 bash tests/run.sh (temporary HOME)                            OK
-builder matrix (x86_64/aarch64/armv7l, structural validation) OK
+builder matrix (x86_64/aarch64, structural validation) OK
 headless / Wayland smoke with temporary XDG_CONFIG_HOME       OK
 ```
 
@@ -487,9 +497,10 @@ The formatting, lint and shell-check tools were installed under
 `ShellCheck`) the first time these gates were run; `shellcheck` checks the
 same two command sets as CI.
 
-Release note: `v0.2.2` is the release that carries these stages; leave the
-existing `v0.2.1` release untouched. The Alpine/Void/Solus/Arch source
-checksums are refreshed once the `v0.2.2` tag archive exists.
+Release note: `v0.2.3` carries Stage 8, removes the unneeded `armv7l`
+release target (only `x86_64` and `aarch64` are built) and leaves existing
+releases untouched. The Alpine/Void/Solus/Arch source checksums are refreshed
+once the `v0.2.3` tag archive exists.
 
 ---
 
@@ -538,7 +549,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Every bug fix has a regression test in the nearest crate.
 - [ ] `cargo fmt --all --check` is green.
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` has no warnings.
-- [ ] `cargo test --workspace` is green (keep at least the current 103 tests).
+- [ ] `cargo test --workspace` is green (keep at least the current 141 tests).
 - [ ] Real smoke test ran with a temporary `XDG_CONFIG_HOME` and no panic/log errors.
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.
@@ -565,6 +576,7 @@ To test split layout/session restore, place a `session.json` under
 | PTY, config, session | `crates/darky-core/src/{pty.rs,config.rs}` |
 | Packaging/versioning | `packaging/build-packages.sh`, `packaging/package-writers.py`, per-distro dirs, `scripts/bump-version.sh`, `VERSION` |
 | Packaging tests / release workflow | `tests/test-packaging.sh`, `tests/validate_packages.py`, `.github/workflows/{tests,release}.yml` |
+| VM audit reports / evidence | `docs/qa/vm-test-campaign/` |
 
 ---
 

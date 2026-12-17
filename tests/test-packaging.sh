@@ -156,7 +156,7 @@ import pathlib, re, struct, sys
 root = pathlib.Path(sys.argv[1]); version = sys.argv[2]
 
 apk = (root / "packaging/alpine/APKBUILD").read_text()
-assert 'arch="x86_64 aarch64 armv7"' in apk
+assert 'arch="x86_64 aarch64"' in apk
 assert "pkgrel=0" in apk
 assert 'source="$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v$pkgver.tar.gz"' in apk
 assert 'builddir="$srcdir/Darky-$pkgver"' in apk
@@ -214,7 +214,7 @@ assert "tauri" not in solus.lower()
 
 ebuild = (root / f"packaging/gentoo/darky-{version}.ebuild").read_text()
 assert "EAPI=8" in ebuild and "inherit cargo" in ebuild
-assert 'KEYWORDS="amd64 arm64 arm"' in ebuild
+assert 'KEYWORDS="amd64 arm64"' in ebuild
 assert 'SRC_URI="https://github.com/amirx011/Darky/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz"' in ebuild
 assert 'S="${WORKDIR}/Darky-${PV}"' in ebuild
 for atom in [
@@ -243,15 +243,15 @@ assert 'dobin "$(cargo_target_dir)/darky"' in ebuild
 assert "makeWrapper" in nix and "makeLibraryPath runtimeLibs" in nix and "postFixup" in nix
 
 flake = (root / "packaging/nix/flake.nix").read_text()
-for system in ["x86_64-linux", "aarch64-linux", "armv7l-linux"]:
+for system in ["x86_64-linux", "aarch64-linux"]:
     assert f'"{system}"' in flake, system
 assert "callPackage ./package.nix" in flake and "default = darky;" in flake
 
 pkgbuild = (root / "packaging/arch/PKGBUILD").read_text()
-assert "arch=('x86_64' 'aarch64' 'armv7h')" in pkgbuild
+assert "arch=('x86_64' 'aarch64')" in pkgbuild
 srcinfo = (root / "packaging/arch/.SRCINFO").read_text()
 arches = re.findall(r"(?m)^\tarch = (\S+)$", srcinfo)
-assert arches == ["x86_64", "aarch64", "armv7h"], arches
+assert arches == ["x86_64", "aarch64"], arches
 
 spec = (root / "packaging/rpm/darky.spec").read_text()
 assert "BuildArch" not in spec and "ExclusiveArch" not in spec
@@ -271,13 +271,11 @@ for needle in [
     'ALL_FORMATS="deb,rpm,arch,appimage,tarball,apk,xbps,ebuild,eopkg,nix"',
     "--arch", "--binary", "--skip-build", "--out", "--only",
     'gpkg) canon="ebuild"', 'nix|nar) canon="nix"',
-    "DEB_ARCH=armhf", "RPM_ARCH=armv7hl", "ARCH_PKG_ARCH=armv7h",
-    "APPIMAGE_ARCH=armhf", "APK_ARCH=armv7", "NIX_SYSTEM=armv7l-linux",
+    "DEB_ARCH=arm64", "RPM_ARCH=aarch64", "ARCH_PKG_ARCH=aarch64",
+    "APPIMAGE_ARCH=aarch64", "APK_ARCH=aarch64", "NIX_SYSTEM=aarch64-linux",
     "APPIMAGE_TOOL_ARCH=x86_64", "APPIMAGE_TOOL_ARCH=aarch64",
-    "APPIMAGE_TOOL_ARCH=armhf",
     "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
     "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158",
-    "42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d",
     "run_writer apk", "run_writer xbps", "run_writer gpkg",
     "run_writer eopkg", "run_writer nar",
     "packaging/alpine/APKBUILD", "packaging/void/template",
@@ -407,7 +405,7 @@ printf 'FAKE-APPIMAGE %s\n' "${ARCH:-}" > "$out"
 EOF
     chmod +x "$BT/fake-appimagetool"
 
-    for arch in x86_64 aarch64 armv7l; do
+    for arch in x86_64 aarch64; do
         outdir="$BT/out-$arch"
         log="$BT/appimage-$arch.log"
         : > "$log"
@@ -423,15 +421,17 @@ EOF
 
     envout="$BT/out-env-alias"
     DARKY_BIN="$BT/fake-darky" DARKY_OUT="$envout" \
-        bash "$ROOT/packaging/build-packages.sh" --arch armv7 --only "gpkg, nar" \
+        bash "$ROOT/packaging/build-packages.sh" --arch aarch64 --only "gpkg, nar" \
         > "$BT/env-alias.log" 2>&1
     rc=$?
     if [ "$rc" -ne 0 ]; then cat "$BT/env-alias.log"; fi
-    ck "builder honors DARKY_BIN/DARKY_OUT and --only aliases" '[[ $rc -eq 0 ]] && grep -q "Gentoo GPKG package (armv7l keywords)" "$BT/env-alias.log" && grep -q "Nix NAR (armv7l-linux)" "$BT/env-alias.log"'
-    ck "alias build contains only gpkg and nar" 'python3 "$ROOT/tests/validate_packages.py" --version "$VERSION" --arch armv7l --out "$envout" --formats ebuild,nix --fake-binary "$BT/fake-darky"'
+    ck "builder honors DARKY_BIN/DARKY_OUT and --only aliases" '[[ $rc -eq 0 ]] && grep -q "Gentoo GPKG package (aarch64 keywords)" "$BT/env-alias.log" && grep -q "Nix NAR (aarch64-linux)" "$BT/env-alias.log"'
+    ck "alias build contains only gpkg and nar" 'python3 "$ROOT/tests/validate_packages.py" --version "$VERSION" --arch aarch64 --out "$envout" --formats ebuild,nix --fake-binary "$BT/fake-darky"'
 
     out="$(bash "$ROOT/packaging/build-packages.sh" --arch riscv64 --only tarball 2>&1)"; rc=$?
     ck "builder rejects unsupported architectures" '[[ $rc -ne 0 && "$out" == *"unsupported architecture"* ]]'
+    out="$(bash "$ROOT/packaging/build-packages.sh" --arch armv7 --only tarball 2>&1)"; rc=$?
+    ck "builder rejects removed armv7l architecture" '[[ $rc -ne 0 && "$out" == *"unsupported architecture"* ]]'
     out="$(bash "$ROOT/packaging/build-packages.sh" --arch x86_64 --only flatpak 2>&1)"; rc=$?
     ck "builder rejects unknown formats" '[[ $rc -ne 0 && "$out" == *"unknown format"* ]]'
     out="$(bash "$ROOT/packaging/build-packages.sh" --help 2>&1)"; rc=$?
@@ -474,14 +474,12 @@ assert "already exists" in release and "gh release create" in release
 assert "gh release upload" not in release and "gh release edit" not in release
 assert "--clobber" not in release
 for needle in [
-    "arch: x86_64", "arch: aarch64", "arch: armv7l",
+    "arch: x86_64", "arch: aarch64",
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
-    "armv7-unknown-linux-gnueabihf",
-    "gcc-aarch64-linux-gnu", "gcc-arm-linux-gnueabihf",
+    "gcc-aarch64-linux-gnu",
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
-    "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER",
     "pattern: packages-*", "darky-${version}-1.gpkg.tar",
-    "sha256sum", "Expected 30 release assets",
+    "sha256sum", "Expected 20 release assets",
 ]:
     assert needle in release, f"release.yml missing {needle}"
 assert "cargo test --workspace" in release

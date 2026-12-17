@@ -114,8 +114,6 @@ ARCH_ALIASES = {
     "amd64": "x86_64",
     "aarch64": "aarch64",
     "arm64": "aarch64",
-    "armv7l": "armv7l",
-    "armv7": "armv7l",
 }
 
 
@@ -266,7 +264,7 @@ def raw_file_entry(name, data, mode=0o644):
 # ── Alpine APK v2 ──────────────────────────────────────────────────────────
 def write_apk(stage, version, arch, out, timestamp):
     arch = canonical_arch(arch)
-    apk_arch = {"x86_64": "x86_64", "aarch64": "aarch64", "armv7l": "armv7"}[arch]
+    apk_arch = {"x86_64": "x86_64", "aarch64": "aarch64"}[arch]
     entries = collect_entries(stage, include_dirs=True)
 
     data_members = []
@@ -550,7 +548,7 @@ def write_gpkg(stage, version, arch, out, timestamp):
     stem = f"darky-{version}-1"
     pf = f"darky-{version}"
     category = "x11-terms"
-    keywords = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm"}[arch]
+    keywords = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
     entries = collect_entries(stage, include_dirs=True)
 
     metadata = {

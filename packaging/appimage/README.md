@@ -1,7 +1,7 @@
 # Darky AppImage
 
 The AppImage is assembled by `packaging/build-packages.sh` (format `appimage`)
-for `x86_64`, `aarch64` and `armv7l` (`armhf` AppImage naming). The script
+for `x86_64` and `aarch64`. The script
 creates a `Darky.AppDir` containing:
 
 - `AppRun` — launches `usr/bin/darky`
@@ -20,7 +20,6 @@ running it with `--no-appstream` and `ARCH=<target>`:
 | --- | --- | --- | --- |
 | `x86_64` | `appimagetool-x86_64.AppImage` | `x86_64` | `ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0` |
 | `aarch64` | `appimagetool-aarch64.AppImage` | `aarch64` | `f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158` |
-| `armv7l` | `appimagetool-armhf.AppImage` | `armhf` | `42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d` |
 
 URLs are
 `https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-<arch>.AppImage`.
@@ -34,7 +33,6 @@ The resulting file is
 
 - `Darky-<version>-x86_64.AppImage`
 - `Darky-<version>-aarch64.AppImage`
-- `Darky-<version>-armhf.AppImage`
 
 ## Cross-architecture builds
 

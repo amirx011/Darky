@@ -26,9 +26,6 @@ ARCH = {
     "aarch64": dict(deb="arm64", rpm="aarch64", arch="aarch64", appimage="aarch64",
                     apk="aarch64", xbps="aarch64", eopkg="aarch64", nix="aarch64-linux",
                     gpkg="arm64"),
-    "armv7l": dict(deb="armhf", rpm="armv7hl", arch="armv7h", appimage="armhf",
-                   apk="armv7", xbps="armv7l", eopkg="armv7l", nix="armv7l-linux",
-                   gpkg="arm"),
 }
 
 CORE_PATHS = [

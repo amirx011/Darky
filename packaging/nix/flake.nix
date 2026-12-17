@@ -8,7 +8,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "armv7l-linux"
       ];
       forAllSystems = f:
         nixpkgs.lib.genAttrs systems

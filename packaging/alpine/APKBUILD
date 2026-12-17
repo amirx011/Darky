@@ -1,11 +1,11 @@
 # shellcheck shell=bash
 # Maintainer: amirx011 <amirx011@users.noreply.github.com>
 pkgname=darky
-pkgver=0.2.2
+pkgver=0.2.3
 pkgrel=0
 pkgdesc="Native GPU terminal with themes, tabs and matte glass"
 url="https://github.com/amirx011/Darky"
-arch="x86_64 aarch64 armv7"
+arch="x86_64 aarch64"
 license="MIT"
 depends="
 	wayland-libs-client

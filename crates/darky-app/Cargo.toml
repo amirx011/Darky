@@ -1,6 +1,6 @@
 [package]
 name = "darky"
-version = "0.2.2"
+version = "0.2.3"
 rust-version = "1.90"
 edition = "2021"
 description = "Darky — a native GPU-accelerated terminal emulator"
@@ -11,9 +11,9 @@ name = "darky"
 path = "src/main.rs"
 
 [dependencies]
-darky-core = { path = "../darky-core", version = "0.2.2" }
-darky-term = { path = "../darky-term", version = "0.2.2" }
-darky-render = { path = "../darky-render", version = "0.2.2" }
+darky-core = { path = "../darky-core", version = "0.2.3" }
+darky-term = { path = "../darky-term", version = "0.2.3" }
+darky-render = { path = "../darky-render", version = "0.2.3" }
 winit = "=0.31.0-beta.5"
 wgpu = "30"
 pollster = "0.4"

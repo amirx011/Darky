@@ -13,7 +13,7 @@ S="${WORKDIR}/Darky-${PV}"
 
 LICENSE="MIT"
 SLOT="0"
-KEYWORDS="amd64 arm64 arm"
+KEYWORDS="amd64 arm64"
 IUSE=""
 
 RDEPEND="

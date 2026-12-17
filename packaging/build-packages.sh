@@ -26,8 +26,8 @@ usage() {
     cat <<'EOF'
 Usage: bash packaging/build-packages.sh [options]
 
-  --arch ARCH       Target architecture: x86_64|amd64, aarch64|arm64 or
-                    armv7l|armv7 (default: host `uname -m`).
+  --arch ARCH       Target architecture: x86_64|amd64 or aarch64|arm64
+                    (default: host `uname -m`).
   --binary PATH     Use an existing Darky binary instead of running cargo
                     build (same as setting DARKY_BIN).
   --skip-build      Reuse target/release/darky instead of rebuilding.
@@ -101,9 +101,8 @@ RAW_ARCH="${ARCH:-$(uname -m)}"
 case "$RAW_ARCH" in
     x86_64|amd64) ARCH=x86_64 ;;
     aarch64|arm64) ARCH=aarch64 ;;
-    armv7l|armv7) ARCH=armv7l ;;
     *)
-        echo "build-packages.sh: unsupported architecture '$RAW_ARCH' (supported: x86_64/amd64, aarch64/arm64, armv7l/armv7)" >&2
+        echo "build-packages.sh: unsupported architecture '$RAW_ARCH' (supported: x86_64/amd64, aarch64/arm64)" >&2
         exit 2
         ;;
 esac
@@ -112,7 +111,6 @@ HOST_RAW="$(uname -m)"
 case "$HOST_RAW" in
     x86_64|amd64) HOST_ARCH=x86_64 ;;
     aarch64|arm64) HOST_ARCH=aarch64 ;;
-    armv7l|armv7h|armv7) HOST_ARCH=armv7l ;;
     *) HOST_ARCH="$HOST_RAW" ;;
 esac
 
@@ -133,14 +131,6 @@ case "$ARCH" in
         APK_ARCH=aarch64
         NIX_SYSTEM=aarch64-linux
         ;;
-    armv7l)
-        DEB_ARCH=armhf
-        RPM_ARCH=armv7hl
-        ARCH_PKG_ARCH=armv7h
-        APPIMAGE_ARCH=armhf
-        APK_ARCH=armv7
-        NIX_SYSTEM=armv7l-linux
-        ;;
 esac
 
 # appimagetool runs natively on the host and cross-builds by selecting the
@@ -155,11 +145,6 @@ case "$HOST_ARCH" in
         APPIMAGE_TOOL_ARCH=aarch64
         APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage"
         APPIMAGE_TOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
-        ;;
-    armv7l)
-        APPIMAGE_TOOL_ARCH=armhf
-        APPIMAGE_TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-armhf.AppImage"
-        APPIMAGE_TOOL_SHA256="42b61cba5495d8aaf418a5c9a015a49b85ad92efabcbd3c341f1540440e4e23d"
         ;;
     *)
         APPIMAGE_TOOL_ARCH=""

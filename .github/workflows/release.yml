@@ -26,15 +26,11 @@ jobs:
           - arch: aarch64
             rust_target: aarch64-unknown-linux-gnu
             apt_cross: gcc-aarch64-linux-gnu
-          - arch: armv7l
-            rust_target: armv7-unknown-linux-gnueabihf
-            apt_cross: gcc-arm-linux-gnueabihf
     env:
       # Cross-compilation links with the target C toolchain; Darky loads the
       # desktop graphics/windowing libraries dynamically at runtime, so no
       # target pkg-config files are required at build time.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
       PKG_CONFIG_PATH: /nonexistent
       PKG_CONFIG_LIBDIR: /nonexistent
       PKG_CONFIG_ALLOW_CROSS: "1"
@@ -115,7 +111,7 @@ jobs:
           rm -rf release
           mkdir -p release
           shopt -s nullglob
-          for arch in x86_64 aarch64 armv7l; do
+          for arch in x86_64 aarch64; do
             dir="dist/packages-${arch}"
             if [ ! -d "$dir" ]; then
               echo "Missing artifact directory $dir" >&2
@@ -132,7 +128,7 @@ jobs:
                 "darky-${version}-1.gpkg.tar")
                   # The Gentoo GPKG filename has no architecture; keep the
                   # local name in build-packages.sh but disambiguate the
-                  # release asset so all three architectures can coexist.
+                  # release asset so both architectures can coexist.
                   cp "$file" "release/darky-${version}-1-${arch}.gpkg.tar"
                   ;;
                 *)
@@ -142,8 +138,8 @@ jobs:
             done
           done
           count="$(find release -maxdepth 1 -type f | wc -l)"
-          if [ "$count" -ne 30 ]; then
-            echo "Expected 30 release assets, found $count" >&2
+          if [ "$count" -ne 20 ]; then
+            echo "Expected 20 release assets, found $count" >&2
             find release -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 1
           fi
