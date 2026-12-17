@@ -40,13 +40,14 @@ make_pkg_bin() {
     rm -rf "$dir"
     mkdir -p "$dir"
     cat > "$dir/$bin" <<'EOF'
-#!/usr/bin/env bash
-echo "$(basename "$0") $*" >> "${DARKY_TEST_LOG:-/dev/null}"
+#!/bin/sh
+name="${0##*/}"
+echo "$name $*" >> "${DARKY_TEST_LOG:-/dev/null}"
 exit 0
 EOF
     chmod +x "$dir/$bin"
     cat > "$dir/sudo" <<'EOF'
-#!/usr/bin/env bash
+#!/bin/sh
 exec "$@"
 EOF
     chmod +x "$dir/sudo"
@@ -150,6 +151,11 @@ if [ -n "${DARKY_EXPECT_PM:-}" ]; then
     export PATH="$BASE_PATH"
     unset DARKY_OS_RELEASE
     detected="$("$BIN" __distro-detect 2>/dev/null | last_line)"
+    if [ "$detected" != "$DARKY_EXPECT_PM" ]; then
+        echo "  real detection: expected '$DARKY_EXPECT_PM', got '$detected'" >&2
+        [ -r /etc/os-release ] && cat /etc/os-release >&2
+        command -v eopkg >&2 || true
+    fi
     ck "real /etc/os-release -> $DARKY_EXPECT_PM" '[[ "'"$detected"'" == "'"$DARKY_EXPECT_PM"'" ]]'
 fi
 
