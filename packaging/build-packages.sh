@@ -151,10 +151,12 @@ if wants deb; then
         printf 'Description: native GPU terminal with themes, tabs and matte glass\n'
         printf ' Darky is a native Linux terminal emulator written in Rust with a\n'
         printf ' custom wgpu/winit GPU renderer, a Kitty-parity VT emulator and\n'
-        printf ' no WebKit or browser dependency. It ships eight colour themes,\n'
-        printf ' three surface presets, tabs that follow the shell working\n'
-        printf ' directory and an English-first interface that switches to\n'
-        printf ' right-to-left Persian on Persian system locales.\n'
+        printf ' no WebKit or browser dependency. It ships twelve colour\n'
+        printf ' palettes across six colour families with light, dark and\n'
+        printf ' follow-system appearance modes, three surface presets, tabs\n'
+        printf ' that follow the shell working directory and an English-first\n'
+        printf ' interface that switches to right-to-left Persian on Persian\n'
+        printf ' system locales.\n'
     } > "$root/DEBIAN/control"
     (cd "$root" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
     dpkg-deb --root-owner-group -Zxz --build "$root" "$OUT/darky_${VERSION}_amd64.deb" >/dev/null

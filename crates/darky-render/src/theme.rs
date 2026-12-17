@@ -29,6 +29,8 @@ pub struct LookDef {
 #[serde(rename_all = "camelCase")]
 pub struct Defaults {
     pub theme: String,
+    /// `dark`, `light` or `system`.
+    pub mode: String,
     pub preset: String,
     pub opacity: f32,
     pub font_family: String,
@@ -91,7 +93,10 @@ pub fn rgba(hex: &str, alpha: f32) -> [f32; 4] {
 /// The active configuration persisted to `~/.config/darky/config.json`.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Base colour name (`blue`, `orange`, `purple`, `green`, `teal`, `rose`).
     pub theme: String,
+    /// Appearance mode: `dark`, `light` or `system` (follow the desktop).
+    pub mode: String,
     pub preset: String,
     pub opacity: f32,
     pub font_family: String,
@@ -113,16 +118,70 @@ pub struct Config {
     pub allow_osc52: bool,
 }
 
-pub const STARSHIP_THEMES: [&str; 8] = [
+/// Colour families offered in appearance settings. Each has a dark table
+/// (`blue`) and a light table (`blue-light`) in `presets.json`.
+pub const COLOR_THEMES: [&str; 6] = ["blue", "orange", "purple", "green", "teal", "rose"];
+
+/// The three-way appearance switch: explicit dark/light or follow the desktop.
+pub const MODES: [&str; 3] = ["light", "dark", "system"];
+
+pub const STARSHIP_THEMES: [&str; 12] = [
     "darky-blue",
     "darky-orange",
     "darky-purple",
     "darky-green",
+    "darky-teal",
+    "darky-rose",
     "darky-blue-light",
     "darky-orange-light",
     "darky-purple-light",
     "darky-green-light",
+    "darky-teal-light",
+    "darky-rose-light",
 ];
+
+pub fn is_valid_mode(mode: &str) -> bool {
+    MODES.contains(&mode)
+}
+
+/// Whether the resolved appearance is light for `mode` and the desktop's
+/// current preference. Unknown system state falls back to dark.
+pub fn mode_is_light(mode: &str, system_light: Option<bool>) -> bool {
+    match mode {
+        "light" => true,
+        "system" => system_light.unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Look up the table for a colour family in the requested brightness.
+pub fn theme_for_color<'a>(
+    presets: &'a PresetFile,
+    color: &str,
+    light: bool,
+) -> Option<&'a ThemeDef> {
+    let base = color.strip_suffix("-light").unwrap_or(color);
+    let key = if light {
+        format!("{base}-light")
+    } else {
+        base.to_string()
+    };
+    presets
+        .themes
+        .get(&key)
+        .or_else(|| presets.themes.get(base))
+}
+
+/// Resolve the theme table for `config` given the desktop's light/dark state.
+pub fn resolve_theme<'a>(
+    presets: &'a PresetFile,
+    color: &str,
+    mode: &str,
+    system_light: Option<bool>,
+) -> Option<&'a ThemeDef> {
+    let light = mode_is_light(mode, system_light);
+    theme_for_color(presets, color, light).or_else(|| presets.themes.get(&presets.defaults.theme))
+}
 
 pub const KEYBINDING_ACTIONS: [&str; 19] = [
     "copy",
@@ -182,6 +241,7 @@ impl Config {
         let d = &presets.defaults;
         Self {
             theme: d.theme.clone(),
+            mode: d.mode.clone(),
             preset: d.preset.clone(),
             opacity: d.opacity,
             font_family: d.font_family.clone(),
@@ -210,10 +270,43 @@ impl Config {
         let Some(obj) = value.as_object() else {
             return cfg;
         };
-        if let Some(v) = obj.get("theme").and_then(|v| v.as_str()) {
-            if presets.themes.contains_key(v) {
-                cfg.theme = v.to_string();
+        // Theme and mode were separate fields in older configs: `blue-light`
+        // implied light mode and `blue` implied dark. New configs store the
+        // base colour in `theme` and the explicit `mode` alongside it.
+        let raw_theme = obj
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let raw_mode = obj
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let raw_color = raw_theme.and_then(|value| {
+            let base = value.strip_suffix("-light").unwrap_or(value);
+            presets
+                .themes
+                .contains_key(value)
+                .then_some((base, value.ends_with("-light")))
+        });
+        match (raw_color, raw_mode) {
+            (Some((base, _)), Some(mode)) if is_valid_mode(mode) => {
+                cfg.theme = base.to_string();
+                cfg.mode = mode.to_string();
             }
+            (Some((base, was_light)), None) => {
+                cfg.theme = base.to_string();
+                cfg.mode = if was_light { "light" } else { "dark" }.to_string();
+            }
+            (Some((base, was_light)), Some(_)) => {
+                cfg.theme = base.to_string();
+                cfg.mode = if was_light { "light" } else { "dark" }.to_string();
+            }
+            (None, Some(mode)) if is_valid_mode(mode) => {
+                cfg.mode = mode.to_string();
+            }
+            _ => {}
         }
         if let Some(v) = obj.get("preset").and_then(|v| v.as_str()) {
             if presets.looks.contains_key(v) || v == "custom" {
@@ -296,6 +389,7 @@ impl Config {
         };
         let value = serde_json::json!({
             "theme": self.theme,
+            "mode": self.mode,
             "preset": self.preset,
             "opacity": round(self.opacity, 2),
             "fontFamily": self.font_family,
@@ -353,15 +447,22 @@ mod tests {
             "orange",
             "purple",
             "green",
+            "teal",
+            "rose",
             "blue-light",
             "orange-light",
             "purple-light",
             "green-light",
+            "teal-light",
+            "rose-light",
         ] {
             let theme = p.themes.get(id).expect("theme exists");
             assert_eq!(theme.palette.len(), 16);
             assert!(theme.background.starts_with('#'));
+            assert_eq!(theme.light, id.ends_with("-light"), "light flag of {id}");
         }
+        assert_eq!(COLOR_THEMES.len(), 6);
+        assert_eq!(STARSHIP_THEMES.len(), 12);
         assert_eq!(p.looks.len(), 3);
     }
 
@@ -370,6 +471,7 @@ mod tests {
         let p = presets();
         let cfg = Config::defaults(&p);
         assert_eq!(cfg.theme, "blue");
+        assert_eq!(cfg.mode, "system");
         assert_eq!(cfg.preset, "matte");
         assert!((cfg.opacity - 0.88).abs() < 1e-6);
         assert_eq!(cfg.starship_theme, "darky-blue");
@@ -386,16 +488,64 @@ mod tests {
         let p = presets();
         let mut cfg = Config::defaults(&p);
         cfg.theme = "purple".into();
+        cfg.mode = "light".into();
         cfg.opacity = 0.75;
         cfg.font_size = 16.0;
         let parsed = Config::from_json(&cfg.to_json(), &p);
         assert_eq!(parsed.theme, "purple");
+        assert_eq!(parsed.mode, "light");
         assert!((parsed.opacity - 0.75).abs() < 1e-6);
         assert_eq!(parsed.font_size, 16.0);
         let clamped = Config::from_json(r#"{"opacity":9,"fontSize":99,"theme":"nope"}"#, &p);
         assert_eq!(clamped.opacity, 1.0);
         assert_eq!(clamped.font_size, 22.0);
         assert_eq!(clamped.theme, p.defaults.theme);
+        assert_eq!(clamped.mode, p.defaults.mode);
+    }
+
+    #[test]
+    fn legacy_theme_keys_migrate_to_mode_plus_base_colour() {
+        let p = presets();
+        let dark = Config::from_json(r#"{"theme":"blue"}"#, &p);
+        assert_eq!(dark.theme, "blue");
+        assert_eq!(dark.mode, "dark");
+        let light = Config::from_json(r#"{"theme":"purple-light"}"#, &p);
+        assert_eq!(light.theme, "purple");
+        assert_eq!(light.mode, "light");
+        let modern = Config::from_json(r#"{"theme":"teal","mode":"system"}"#, &p);
+        assert_eq!(modern.theme, "teal");
+        assert_eq!(modern.mode, "system");
+        // A bogus mode falls back to the brightness the old key implied.
+        let bogus = Config::from_json(r#"{"theme":"green","mode":"neon"}"#, &p);
+        assert_eq!(bogus.theme, "green");
+        assert_eq!(bogus.mode, "dark");
+        // A valid mode alone keeps the default colour.
+        let mode_only = Config::from_json(r#"{"mode":"light"}"#, &p);
+        assert_eq!(mode_only.theme, "blue");
+        assert_eq!(mode_only.mode, "light");
+    }
+
+    #[test]
+    fn modes_resolve_dark_light_and_system_tables() {
+        let p = presets();
+        let dark = resolve_theme(&p, "teal", "dark", Some(true)).unwrap();
+        assert_eq!(dark.background, "#0E181A");
+        assert!(!dark.light);
+        let light = resolve_theme(&p, "teal", "light", Some(false)).unwrap();
+        assert_eq!(light.background, "#F1FBFA");
+        assert!(light.light);
+        let sys_light = resolve_theme(&p, "rose", "system", Some(true)).unwrap();
+        assert_eq!(sys_light.background, "#FDF3F8");
+        let sys_dark = resolve_theme(&p, "rose", "system", Some(false)).unwrap();
+        assert_eq!(sys_dark.background, "#1A1016");
+        // Unknown system preference falls back to dark.
+        let sys_unknown = resolve_theme(&p, "rose", "system", None).unwrap();
+        assert!(!sys_unknown.light);
+        assert!(mode_is_light("light", None));
+        assert!(!mode_is_light("dark", Some(true)));
+        assert!(mode_is_light("system", Some(true)));
+        assert!(theme_for_color(&p, "blue-light", false).is_some());
+        assert!(theme_for_color(&p, "teal", true).unwrap().light);
     }
 
     #[test]
@@ -438,6 +588,7 @@ mod tests {
         assert!(raw.contains("\"opacity\":0.88"), "{raw}");
         assert!(raw.contains("\"fontSize\":13"), "{raw}");
         assert!(raw.contains("\"starshipTheme\":\"darky-blue\""), "{raw}");
+        assert!(raw.contains("\"mode\":\"system\""), "{raw}");
         assert!(!raw.contains("0000"), "{raw}");
         let bad = Config::from_json(r#"{"starshipTheme":"nope"}"#, &p);
         assert_eq!(bad.starship_theme, "darky-blue");

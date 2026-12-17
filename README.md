@@ -33,7 +33,9 @@ Darky 0.2 is a packaged native Linux app:
 
 - single small release binary built from one Cargo workspace
 - no multi-process browser engine or WebKit runtime
-- eight hand-tuned themes, three surface presets, translucent rounded window
+- twelve hand-tuned colour tables (six colour families × dark/light), three
+  separate appearance modes (Light, Dark, Follow system), three surface presets,
+  translucent rounded window
 - tabs titled with the shell's current directory and full-path tooltips
 - Kitty keyboard protocol, Kitty graphics protocol, full SGR, hyperlinks,
   clipboard, mouse reporting, shell integration markers and scrollback
@@ -95,13 +97,17 @@ Darky 0.2 is a packaged native Linux app:
   slightly lighter toolbar for tabs, new-tab and settings
 - Tabs show the current directory basename; hovering shows the full path;
   middle-click closes a tab
-- Vector-drawn window controls (minimize, maximize/restore, close) with drag
-  to move and double-click title bar to maximize
-- First-run splash with the origami bat mark, auto-dismiss or any key/click
-- Settings panel (`Ctrl+,`) with a colour-theme dropdown, surface presets,
-  opacity, typography, a shell selector (with a permission prompt and
-  package-manager install for missing bash/zsh/fish) and a Starship theme
-  dropdown; native sliders, elided labels and fast wheel scrolling
+- Breeze-style vector window controls: circular hover states, chevron
+  minimize/maximize, a diamond restore glyph when maximized and Breeze red on
+  close; drag to move and double-click the title bar to maximize
+- First-run splash with the redesigned origami bat mark inside a minimal
+  terminal frame, auto-dismiss or any key/click
+- Settings panel (`Ctrl+,`) with an appearance mode switch (Light / Dark /
+  Follow system), a colour-theme dropdown (six colour families with resolved
+  swatches), surface presets, opacity, typography, a shell selector (with a
+  permission prompt and package-manager install for missing bash/zsh/fish), a
+  Starship theme dropdown and a link to the archived desktop edition; native
+  sliders, elided labels and fast wheel scrolling
 - Selection anchored to absolute lines (survives scrolling and new output),
   double-click word and triple-click line selection, shift-click extend,
   copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
@@ -247,6 +253,16 @@ light/dark watcher is also part of the same Rust binary (`darky-theme watch`).
 The theme installer is intentionally separate from the app: Darky works on its
 own, and the legacy shell scripts no longer exist.
 
+### Darky Legacy (archived desktop edition)
+
+The original standalone desktop edition that preceded this Rust rewrite is
+preserved at [`amirx011/Darky-legacy`](https://github.com/amirx011/Darky-legacy).
+It is a separate, unmaintained repository with its own installer, prompts,
+screenshots and themes; the in-tree `crates/darky-legacy` binary described
+above is the Rust port that ships with this workspace. The settings panel
+links to the archived repository, and older desktop installations can be
+removed with its own `uninstall.sh` before switching to the native app.
+
 ## Using Darky
 
 ### Tabs and working directories
@@ -293,9 +309,19 @@ first-run splash right away.
 
 ![Settings panel](docs/screenshots/settings.png)
 
-- **Color theme** — a dropdown of 8 themes (Blue, Orange, Purple, Green and
-  their light variants), each row previewing background, accent, secondary
-  and foreground swatches. Darker legacy-inspired backgrounds are the default.
+- **Appearance mode** — three segmented buttons at the top of settings:
+  Light, Dark and Follow system (the fresh-install default). The mode decides
+  brightness only; it is independent of the colour theme. Follow system
+  queries the desktop's colour-scheme preference through the XDG portal
+  (`org.freedesktop.appearance color-scheme`) with `gsettings`
+  (`color-scheme` / `gtk-theme`) and `~/.config/kdeglobals`
+  (`[Colors:Window] BackgroundNormal`) fallbacks, and re-checks in a
+  background thread so the window follows desktop changes while running.
+- **Color theme** — a dropdown of six colour families (Blue, Orange, Purple,
+  Green, Teal and Rose). The selected family is resolved to its dark or
+  `-light` table for the current mode (12 themes total), and each row
+  previews background, accent, secondary and foreground swatches for that
+  brightness. Darker legacy-inspired backgrounds are the default.
 - **Surface** — Glass (80% opaque), Matte glass (88%, default), Solid (100%);
   the opacity slider creates a custom look between presets.
 - **Typography** — JetBrainsMono Nerd Font (default), JetBrains Mono or system
@@ -304,13 +330,17 @@ first-run splash right away.
   that is not installed shows a prompt explaining that it is missing and asks
   permission before installing it through the system package manager
   (`pkexec`/`sudo`); new tabs open with the chosen shell.
-- **Starship theme** — a dropdown of the 8 `darky-*` prompt palettes
-  (`darky-blue` is the default). Selecting one atomically rewrites the
+- **Starship theme** — a dropdown of the 12 `darky-*` prompt palettes
+  (dark and light variants of all six colour families; `darky-blue` is the
+  default). Selecting one atomically rewrites the
   top-level `palette` line in `~/.config/starship.toml`, keeping personal
   prompt customisations and creating a one-time backup; it also wires
   `starship init` into the selected shell and the login shell's rc file. If
   the `starship` binary is missing, Darky downloads the official release
   into `~/.local/bin` in the background without asking for root.
+- **Darky Legacy on GitHub** — opens
+  [`amirx011/Darky-legacy`](https://github.com/amirx011/Darky-legacy), the
+  archived standalone desktop edition, in the default browser.
 - **Reset to defaults** — restores the defaults above (including the default
   Starship palette) while keeping the first-run splash suppressed.
 
@@ -336,16 +366,27 @@ reordered.
 
 ### Themes reference
 
+The config stores a base colour family in `theme` (`blue`, `orange`,
+`purple`, `green`, `teal`, `rose`) and the brightness in `mode` (`dark`,
+`light`, `system`). Each family has a dark table and a `-light` table in
+`assets/presets.json`; the 12 tables also exist as matching Starship palettes
+(`darky-blue` … `darky-rose-light`). Older configs with `theme: "teal-light"`
+or `"rose-light"` are migrated to the base colour plus `mode: "light"`.
+
 | ID | Name | Mode | Background | Accent |
 | --- | --- | --- | --- | --- |
 | `blue` | Darky Blue | Dark | `#10161D` | `#94B9F8` |
 | `orange` | Darky Orange | Dark | `#15100D` | `#E95420` |
 | `purple` | Darky Purple | Dark | `#1F212C` | `#BD93F9` |
 | `green` | Darky Green | Dark | `#10161D` | `#9DD6A4` |
+| `teal` | Darky Teal | Dark | `#0E181A` | `#5FE0D0` |
+| `rose` | Darky Rose | Dark | `#1A1016` | `#F472B6` |
 | `blue-light` | Darky Blue Light | Light | `#F4F7FC` | `#2E6BD6` |
 | `orange-light` | Darky Orange Light | Light | `#FDF6F0` | `#C2410C` |
 | `purple-light` | Darky Purple Light | Light | `#F8F7FC` | `#6D4AC7` |
 | `green-light` | Darky Green Light | Light | `#F4FBF5` | `#2E7D32` |
+| `teal-light` | Darky Teal Light | Light | `#F1FBFA` | `#0D9488` |
+| `rose-light` | Darky Rose Light | Light | `#FDF3F8` | `#DB2777` |
 
 | Preset | Opacity | Description |
 | --- | --- | --- |
@@ -371,6 +412,7 @@ Default configuration:
 ```json
 {
   "theme": "blue",
+  "mode": "system",
   "preset": "matte",
   "opacity": 0.88,
   "fontFamily": "JetBrainsMono Nerd Font",
@@ -413,7 +455,12 @@ Default configuration:
 `assets/presets.json` is embedded into the renderer at compile time as the
 source of defaults and theme palettes (including the legacy Darky defaults:
 Blue theme, Matte surface at 88% opacity, `darky-blue` Starship palette).
-Every key is optional: `closeOnExit` selects whether a tab closes when its
+`theme` is one of the six base colour families and `mode` is `dark`, `light`
+or `system`; a fresh install defaults to Follow system, while an older config
+without `mode` keeps its previous brightness (a `-light` theme maps to the
+base colour + `light`, a dark theme to `dark`). `preset` is `glass`, `matte`,
+`solid` or `custom` (when the opacity slider is between presets). Every key is
+optional: `closeOnExit` selects whether a tab closes when its
 shell exits (and the app quits with the last tab), `cursorStyle` accepts
 `block`, `bar`/`beam` and `underline`, `shell` is the shell path for new tabs
 (empty means `$SHELL`), and `starshipTheme` is one of the `darky-*` palettes
@@ -541,12 +588,13 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
 ├── VERSION                     # 0.2.1 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
-│   ├── icons/*.png             # generated PNG sizes (16–512)
+│   ├── icons/*.png             # generated PNG sizes (16–512), see gen-icons.py
 │   └── presets.json            # themes, look presets, defaults (embedded)
 ├── crates/
 │   ├── darky-app/              # binary `darky` (package name `darky`)
 │   │   ├── src/main.rs         # winit app loop, tabs, input, PTY glue
 │   │   ├── src/ui.rs           # scene builder: topbar, terminal, settings
+│   │   ├── src/appearance.rs   # system light/dark detection + watcher
 │   │   └── src/i18n.rs         # EN/FA strings, locale detection, RTL
 │   ├── darky-term/             # VT/Kitty emulator (parser, grid, protocols)
 │   │   ├── src/terminal.rs     # CSI/OSC/DCS/APC dispatch, SGR, modes
@@ -564,6 +612,7 @@ Pushing to `main` already publishes or refreshes the `v<version>` release.
 ├── scripts/
 │   ├── install.sh              # cargo build + per-user install
 │   ├── uninstall.sh            # remove per-user install
+│   ├── gen-icons.py            # rasterize icon.svg into assets/icons/*.png
 │   └── bump-version.sh         # sync version metadata
 ├── packaging/                  # deb / rpm / arch / appimage / tarball
 ├── tests/                      # headless Rust + shell packaging tests
@@ -599,12 +648,16 @@ with chunking. `crates/darky-term/tests/emulator.rs` covers these paths.
 
 `main.rs` drives the `winit` event loop: PTY output polling, keyboard and IME
 input, mouse selection and reporting, shortcuts, tab management, CWD polling
-and clipboard bridge. `ui.rs` builds the renderer scene each frame: custom top
-bar, tabs, terminal viewport with selection/cursor/hyperlinks/Kitty images,
-splash, tooltips and the scrollable settings panel. `darky-core::pty` owns
-PTY spawning, I/O and `/proc/<pid>/cwd` lookup; `darky-core::config` resolves
-paths (`DARKY_CONFIG`, `~/.config/darky`, migration fallback), validates JSON
-and saves atomically.
+and clipboard bridge. `appearance.rs` detects the desktop's light/dark
+preference (XDG portal, `gsettings`, `kdeglobals`) and polls for changes in a
+background thread; `darky-render::theme::{resolve_theme, theme_for_color}`
+combine the colour family with the appearance mode. `ui.rs` builds the
+renderer scene each frame: custom top bar with Breeze-style circular window
+controls, tabs, terminal viewport with selection/cursor/hyperlinks/Kitty
+images, splash, tooltips and the scrollable settings panel. `darky-core::pty`
+owns PTY spawning, I/O and `/proc/<pid>/cwd` lookup; `darky-core::config`
+resolves paths (`DARKY_CONFIG`, `~/.config/darky`, migration fallback),
+validates JSON and saves atomically.
 
 ### Legacy theme stack (`crates/darky-legacy`)
 
@@ -626,7 +679,7 @@ one-time config backup.
 # Fast type check of every crate
 cargo check --workspace
 
-# All workspace tests: emulator (40), renderer (8), app (22), core (6), legacy
+# All workspace tests: emulator (40), renderer (14), app (41), core (6), legacy
 cargo test --workspace --locked
 
 # Run the app in development (debug profile)

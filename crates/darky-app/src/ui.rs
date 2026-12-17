@@ -5,7 +5,7 @@ use crate::i18n::{
 };
 use crate::integrations::{palette_short, shell_display_name, shell_id_from_config};
 use crate::{Selection, TabInfo};
-use darky_render::theme::STARSHIP_THEMES;
+use darky_render::theme::{theme_for_color, COLOR_THEMES, MODES, STARSHIP_THEMES};
 use darky_render::{
     hex_to_rgb, rgba, Config, FontFamily, ImageDraw, PresetFile, Quad, Renderer, Scene, TextItem,
     TextSpan, ThemeDef,
@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
 pub const LOGO_BIG_ID: u32 = 0xFFFF_FFE1;
+/// Archived desktop edition of Darky, linked from settings.
+pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -104,6 +106,8 @@ pub enum HitAction {
     WinClose,
     Theme(String),
     ThemeMenuToggle,
+    Mode(String),
+    OpenLink(String),
     StarshipPick(String),
     StarshipMenuToggle,
     Look(String),
@@ -165,6 +169,9 @@ pub struct UiState {
     pub tooltip_text: Option<(String, Rect)>,
     pub tooltip_above: bool,
     pub preedit: String,
+    /// Whether the window is currently maximized (switches the Breeze
+    /// maximize glyph to the diamond restore glyph).
+    pub maximized: bool,
 }
 
 impl UiState {
@@ -959,71 +966,91 @@ impl<'a> FrameBuilder<'a> {
             None,
         );
 
-        let ctrl_w = 34.0 * s;
-        let ctrl_h = (title_h - 8.0 * s).max(20.0 * s);
+        // Breeze-style circular window buttons. Breeze paints an 18-unit
+        // symbol inside a 20-unit square with a 1.01-unit pen: minimise is a
+        // downward chevron, maximise an upward chevron (a diamond when
+        // maximized) and close an X. Hover fills the 18-unit circle and knocks
+        // the glyph out in the title-bar colour; close turns Breeze red.
+        let ctrl_sz = (title_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
         let ctrl_gap = 2.0 * s;
-        let controls_w = ctrl_w * 3.0 + ctrl_gap * 2.0;
+        let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
         let controls_x = if rtl {
             margin
         } else {
             w - 8.0 * s - controls_w
         };
-        let cy = (title_h - ctrl_h) * 0.5;
-        let buttons = [
-            (self.msg().minimize, HitAction::WinMin),
-            (self.msg().maximize, HitAction::WinMax),
-            (self.msg().close, HitAction::WinClose),
-        ];
-        let stroke = 1.5 * s;
-        for (i, (label, action)) in buttons.iter().enumerate() {
-            let bx = controls_x + i as f32 * (ctrl_w + ctrl_gap);
-            let rect = Rect::new(bx, cy, ctrl_w, ctrl_h);
+        let ctrl_y = (title_h - ctrl_sz) * 0.5;
+        let unit = ctrl_sz / 20.0;
+        let stroke = 1.01 * unit;
+        let maximized = self.ui.maximized;
+        let msg = self.msg();
+        let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
+        for (i, action) in actions.iter().enumerate() {
+            let bx = controls_x + i as f32 * (ctrl_sz + ctrl_gap);
+            let rect = Rect::new(bx, ctrl_y, ctrl_sz, ctrl_sz);
             let is_close = i == 2;
             let hovered = self.hovered(&rect);
-            let bg = if is_close && hovered {
-                [222.0 / 255.0, 72.0 / 255.0, 72.0 / 255.0, 0.92]
-            } else if hovered {
-                self.colors.control_bg_hover
-            } else {
-                [0.0; 4]
+            let label = match i {
+                0 => msg.minimize,
+                1 if maximized => msg.restore,
+                1 => msg.maximize,
+                _ => msg.close,
             };
-            if bg[3] > 0.0 {
-                self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg);
-            }
             if hovered {
                 self.tooltip_under(rect, label);
             }
-            let fg = if is_close && hovered {
-                [1.0, 1.0, 1.0, 1.0]
-            } else if hovered {
-                col(self.colors.fg, 1.0)
+            let (glyph, fill) = if hovered {
+                let fill = if is_close {
+                    [218.0 / 255.0, 68.0 / 255.0, 83.0 / 255.0, 1.0]
+                } else {
+                    col(self.colors.fg, 1.0)
+                };
+                (col(self.colors.bg, 1.0), Some(fill))
             } else {
-                self.colors.muted
+                (col(self.colors.fg, 0.9), None)
             };
             let cx = rect.center_x();
             let cy = rect.center_y();
+            let radius = 9.0 * unit;
+            if let Some(fill) = fill {
+                self.rounded(
+                    cx - radius,
+                    cy - radius,
+                    radius * 2.0,
+                    radius * 2.0,
+                    radius,
+                    fill,
+                );
+            }
+            // Breeze's 0..18 symbol coordinates map onto the button centre.
+            let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
+            let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                let (x1, y1) = pt(a.0, a.1);
+                let (x2, y2) = pt(b.0, b.1);
+                self.line(x1, y1, x2, y2, stroke, glyph);
+            };
             match i {
                 0 => {
-                    let half = 5.25 * s;
-                    self.line(cx - half, cy, cx + half, cy, stroke, fg);
+                    seg((4.0, 7.0), (9.0, 12.0));
+                    seg((9.0, 12.0), (14.0, 7.0));
+                }
+                1 if maximized => {
+                    for (a, b) in [
+                        ((4.0, 9.0), (9.0, 4.0)),
+                        ((9.0, 4.0), (14.0, 9.0)),
+                        ((14.0, 9.0), (9.0, 14.0)),
+                        ((9.0, 14.0), (4.0, 9.0)),
+                    ] {
+                        seg(a, b);
+                    }
                 }
                 1 => {
-                    let side = 10.5 * s;
-                    self.bordered(
-                        cx - side * 0.5,
-                        cy - side * 0.5,
-                        side,
-                        side,
-                        2.4 * s,
-                        [0.0; 4],
-                        stroke,
-                        fg,
-                    );
+                    seg((4.0, 11.0), (9.0, 6.0));
+                    seg((9.0, 6.0), (14.0, 11.0));
                 }
                 _ => {
-                    let arm = 3.9 * s;
-                    self.line(cx - arm, cy - arm, cx + arm, cy + arm, stroke, fg);
-                    self.line(cx - arm, cy + arm, cx + arm, cy - arm, stroke, fg);
+                    seg((5.0, 5.0), (13.0, 13.0));
+                    seg((13.0, 5.0), (5.0, 13.0));
                 }
             }
             self.register(rect, action.clone(), None);
@@ -2265,21 +2292,14 @@ impl<'a> FrameBuilder<'a> {
         let inner_w = (panel.w - 2.0 * pad - 4.0 * s).max(10.0);
         let label_x = if rtl { inner_x + inner_w } else { inner_x };
 
-        // Build dropdown data before mutating the frame builder.
-        let theme_ids = [
-            "blue",
-            "orange",
-            "purple",
-            "green",
-            "blue-light",
-            "orange-light",
-            "purple-light",
-            "green-light",
-        ];
-        let theme_items: Vec<DropdownItem> = theme_ids
+        // Build dropdown data before mutating the frame builder. Colour
+        // families are separate from the appearance mode: each swatch shows
+        // that family's table for the currently resolved light/dark mode.
+        let light = self.theme.light;
+        let theme_items: Vec<DropdownItem> = COLOR_THEMES
             .iter()
             .filter_map(|id| {
-                let theme = self.presets.themes.get(*id)?;
+                let theme = theme_for_color(self.presets, id, light)?;
                 Some(DropdownItem {
                     id: (*id).to_string(),
                     label: theme_label(lang, id, &theme.name),
@@ -2375,6 +2395,82 @@ impl<'a> FrameBuilder<'a> {
         self.quad_clip = Some(body);
 
         let mut y = body.y + 18.0 * s - self.ui.settings_scroll;
+
+        // ── Appearance mode (segmented control) ──────
+        self.section_heading(
+            y,
+            label_x,
+            inner_w,
+            rtl,
+            msg.appearance_mode,
+            heading_size,
+            clip,
+        );
+        y += 18.0 * s;
+        let mode_gap = 4.0 * s;
+        let mode_w = (inner_w - 2.0 * mode_gap) / 3.0;
+        let mode_h = 32.0 * s;
+        for (idx, id) in MODES.iter().enumerate() {
+            let mx = if rtl {
+                inner_x + inner_w - (idx as f32 + 1.0) * mode_w - idx as f32 * mode_gap
+            } else {
+                inner_x + idx as f32 * (mode_w + mode_gap)
+            };
+            let rect = Rect::new(mx, y, mode_w, mode_h);
+            let active = self.config.mode == *id;
+            let hovered = self.hovered(&rect);
+            let bg = if active {
+                col(accent, 0.18)
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            let border = if active {
+                col(accent, 0.6)
+            } else {
+                self.colors.control_border
+            };
+            self.bordered(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg, 1.0 * s, border);
+            let label = match *id {
+                "light" => msg.mode_light,
+                "dark" => msg.mode_dark,
+                _ => msg.mode_system,
+            };
+            let shown = self.elide(
+                label,
+                FontFamily::Ui,
+                10.5 * s,
+                (mode_w - 8.0 * s).max(10.0),
+            );
+            self.text_aligned(
+                rect,
+                &shown,
+                10.5 * s,
+                if active { col(accent, 1.0) } else { fg },
+                FontFamily::Ui,
+                active,
+                Align::Center,
+                Some(clip.tuple()),
+            );
+            self.register(rect, HitAction::Mode((*id).to_string()), Some(clip));
+        }
+        y += mode_h + 6.0 * s;
+        let mode_hint = self.elide(msg.mode_hint, FontFamily::Ui, small_size, inner_w);
+        let mode_hint_w = self.measure_w(&mode_hint, FontFamily::Ui, small_size);
+        let mode_hint_x = if rtl { label_x - mode_hint_w } else { inner_x };
+        self.text(
+            mode_hint_x,
+            y,
+            small_size,
+            muted,
+            FontFamily::Ui,
+            &mode_hint,
+            false,
+            Some(clip.tuple()),
+        );
+        y += small_size * 1.35 + 10.0 * s;
+        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
         // ── Color theme (dropdown) ───────────────────
         self.section_heading(
@@ -2701,7 +2797,78 @@ impl<'a> FrameBuilder<'a> {
             Some(clip.tuple()),
         );
         self.register(reset_rect, HitAction::Reset, Some(clip));
-        y += 34.0 * s + 18.0 * s;
+        y += 34.0 * s + 10.0 * s;
+
+        // Link to the archived desktop edition on GitHub.
+        let link_rect = Rect::new(inner_x, y, inner_w, 32.0 * s);
+        let link_hover = self.hovered(&link_rect);
+        self.bordered(
+            link_rect.x,
+            link_rect.y,
+            link_rect.w,
+            link_rect.h,
+            9.0 * s,
+            if link_hover {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            },
+            1.0 * s,
+            if link_hover {
+                col(accent, 0.4)
+            } else {
+                self.colors.control_border
+            },
+        );
+        let arrow_w = 20.0 * s;
+        let arrow_rect = Rect::new(
+            if rtl {
+                link_rect.x + 6.0 * s
+            } else {
+                link_rect.right() - arrow_w - 6.0 * s
+            },
+            link_rect.y,
+            arrow_w,
+            link_rect.h,
+        );
+        let (link_text_x, link_text_w) = if rtl {
+            (
+                arrow_rect.right() + 4.0 * s,
+                (link_rect.right() - arrow_rect.right() - 12.0 * s).max(1.0),
+            )
+        } else {
+            (
+                link_rect.x + 12.0 * s,
+                (arrow_rect.x - link_rect.x - 16.0 * s).max(1.0),
+            )
+        };
+        let link_shown = self.elide(msg.legacy_repo, FontFamily::Ui, 11.0 * s, link_text_w);
+        self.text_aligned(
+            Rect::new(link_text_x, link_rect.y, link_text_w, link_rect.h),
+            &link_shown,
+            11.0 * s,
+            if link_hover { col(accent, 1.0) } else { fg },
+            FontFamily::Ui,
+            false,
+            if rtl { Align::End } else { Align::Start },
+            Some(clip.tuple()),
+        );
+        self.text_aligned(
+            arrow_rect,
+            "↗",
+            11.0 * s,
+            col(accent, 1.0),
+            FontFamily::Ui,
+            true,
+            Align::Center,
+            Some(clip.tuple()),
+        );
+        self.register(
+            link_rect,
+            HitAction::OpenLink(LEGACY_REPO_URL.to_string()),
+            Some(clip),
+        );
+        y += 32.0 * s + 18.0 * s;
 
         let content_h = y + self.ui.settings_scroll - body.y;
         let max_scroll = (content_h - body.h).max(0.0);

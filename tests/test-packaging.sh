@@ -55,6 +55,30 @@ PY'
 ck "terminal engine implements Kitty and VT protocols" 'grep -q "kitty_keyboard" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "KITTY_KB_ASSOCIATED_TEXT" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "handle_apc" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "decode_png" "$ROOT/crates/darky-term/src/kitty_graphics.rs" && grep -q "UnderlineStyle::Curly" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"8\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"52\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"133\" =>" "$ROOT/crates/darky-term/src/terminal.rs"'
 ck "renderer draws text directly through wgpu and glyphon" 'grep -q "glyphon" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "wgpu" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "clip" "$ROOT/crates/darky-render/src/shaders.rs" && grep -q "Rgba8UnormSrgb" "$ROOT/crates/darky-render/src/renderer.rs"'
 ck "native UI keeps features, settings and locale laws" 'grep -q "settings_open" "$ROOT/crates/darky-app/src/main.rs" && grep -q "splash" "$ROOT/crates/darky-app/src/main.rs" && grep -q "detect_system_lang\|detect_lang\|LANG" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "starts_with(\"fa\")\|starts_with(\"fa\")" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "cwd" "$ROOT/crates/darky-app/src/main.rs" && grep -q "tooltip" "$ROOT/crates/darky-app/src/ui.rs"'
+ck "appearance modes, twelve colour tables and legacy link are wired" 'python3 - "$ROOT" <<'"'"'PY'"'"'
+import json, pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+presets = json.loads((root / "assets/presets.json").read_text())
+assert presets["defaults"]["mode"] == "system"
+themes = presets["themes"]
+expected = {"blue", "orange", "purple", "green", "teal", "rose"}
+expected |= {f"{name}-light" for name in expected}
+assert set(themes) == expected, sorted(themes)
+assert len(themes) == 12 and themes["teal"]["light"] is False and themes["rose-light"]["light"] is True
+starship = (root / "legacy/starship.toml").read_text()
+palettes = set(re.findall(r"^\[palettes\.(darky-[a-z-]+)\]$", starship, re.M))
+assert palettes == {f"darky-{name}" for name in expected}, sorted(palettes)
+theme_rs = (root / "crates/darky-render/src/theme.rs").read_text()
+assert "COLOR_THEMES: [&str; 6]" in theme_rs and "MODES: [&str; 3]" in theme_rs
+app = root / "crates/darky-app/src"
+assert (app / "appearance.rs").is_file()
+ui = (app / "ui.rs").read_text()
+assert "https://github.com/amirx011/Darky-legacy" in ui and "HitAction::Mode" in ui
+assert (root / "scripts/gen-icons.py").is_file()
+readme = (root / "README.md").read_text()
+assert "github.com/amirx011/Darky-legacy" in readme
+PY'
+ck "appearance module detects portal, gsettings and KDE preferences" 'grep -q "org.freedesktop.appearance" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "org.gnome.desktop.interface" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "kdeglobals" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "parse_portal_color_scheme\|parse_kde_background_normal" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "SystemAppearance" "$ROOT/crates/darky-app/src/appearance.rs"'
 
 # ── icons and desktop assets ──────────────────
 ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "linearGradient" "$ROOT/assets/icon.svg" && [ -s "$ROOT/assets/mark.svg" ]'

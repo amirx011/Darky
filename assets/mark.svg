@@ -1,72 +1,43 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bgFill" x1="0.15" y1="0" x2="0.85" y2="1">
-      <stop offset="0%" stop-color="#21365a"/>
-      <stop offset="48%" stop-color="#14223b"/>
-      <stop offset="100%" stop-color="#0a111d"/>
+    <linearGradient id="tile" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#1E3157"/>
+      <stop offset="50%" stop-color="#121F3A"/>
+      <stop offset="100%" stop-color="#070D1A"/>
     </linearGradient>
     <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
-      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.04"/>
-      <stop offset="100%" stop-color="#7db2ff" stop-opacity="0.22"/>
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#7DB2FF" stop-opacity="0.28"/>
     </linearGradient>
-    <linearGradient id="screenFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#172a47"/>
-      <stop offset="100%" stop-color="#0b1424"/>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1B3057"/>
+      <stop offset="100%" stop-color="#0A1529"/>
     </linearGradient>
-    <linearGradient id="frameStroke" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#d6e7ff" stop-opacity="0.95"/>
-      <stop offset="100%" stop-color="#6fa4ff" stop-opacity="0.78"/>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#E4EFFF"/>
+      <stop offset="100%" stop-color="#6E9BF2"/>
     </linearGradient>
-    <linearGradient id="batFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#f2f7ff"/>
-      <stop offset="42%" stop-color="#b8d5ff"/>
-      <stop offset="100%" stop-color="#6fa4ff"/>
+    <linearGradient id="bat" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F4F8FF"/>
+      <stop offset="45%" stop-color="#BFD9FF"/>
+      <stop offset="100%" stop-color="#6E9BF2"/>
     </linearGradient>
-    <radialGradient id="batGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#7db2ff" stop-opacity="0.42"/>
-      <stop offset="55%" stop-color="#7db2ff" stop-opacity="0.11"/>
-      <stop offset="100%" stop-color="#7db2ff" stop-opacity="0"/>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7DB2FF" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#7DB2FF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#7DB2FF" stop-opacity="0"/>
     </radialGradient>
   </defs>
-
-  <rect x="8" y="8" width="496" height="496" rx="116" fill="url(#bgFill)"/>
+  <rect x="8" y="8" width="496" height="496" rx="116" fill="url(#tile)"/>
   <rect x="8" y="8" width="496" height="496" rx="116" fill="none" stroke="url(#edge)" stroke-width="3"/>
-
-  <!-- terminal window -->
-  <rect x="56" y="80" width="400" height="352" rx="48" fill="url(#screenFill)" stroke="url(#frameStroke)" stroke-width="12"/>
-  <path d="M82 158 H430" stroke="#8ab8ff" stroke-opacity="0.30" stroke-width="6" stroke-linecap="round"/>
-
-  <!-- window controls -->
-  <circle cx="106" cy="120" r="11" fill="#ff7b7b"/>
-  <circle cx="142" cy="120" r="11" fill="#ffd166"/>
-  <circle cx="178" cy="120" r="11" fill="#6ee7a0"/>
-
-  <!-- bat mark -->
-  <ellipse cx="256" cy="282" rx="158" ry="112" fill="url(#batGlow)"/>
-  <g transform="translate(256 282) scale(0.65) translate(-256 -236)">
-    <path d="M256 174
-L310 104 L304 198
-L372 170 L494 150
-L452 290 L414 244 L372 316 L334 260 L300 326 L282 274
-L276 330 L256 372
-L236 330 L230 274 L212 326 L178 260 L140 316 L98 244 L60 290
-L18 150 L140 170 L208 198
-L202 104 Z" fill="url(#batFill)"/>
-    <!-- inner ears -->
-    <path d="M288 156 L305 122 L302 184 Z" fill="#12213a" fill-opacity="0.55"/>
-    <path d="M224 156 L207 122 L210 184 Z" fill="#12213a" fill-opacity="0.55"/>
-    <!-- wing membrane folds -->
-    <g fill="none" stroke="#31548a" stroke-opacity="0.42" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M304 198 L452 290 M304 198 L414 244 M304 198 L372 316 M304 198 L334 260 M304 198 L300 326"/>
-      <path d="M208 198 L60 290 M208 198 L98 244 M208 198 L140 316 M208 198 L178 260 M208 198 L212 326"/>
-      <path d="M372 170 L414 244 M140 170 L98 244"/>
-    </g>
-    <!-- head highlight -->
-    <path d="M256 174 L304 198 L286 240 L256 258 L226 240 L208 198 Z" fill="#eaf4ff" fill-opacity="0.30"/>
+  <rect x="64" y="84" width="384" height="344" rx="46" fill="url(#screen)" stroke="url(#frame)" stroke-width="14"/>
+  <ellipse cx="256" cy="266" rx="150" ry="110" fill="url(#glow)"/>
+  <path d="M 256 226 C 268 210 280 194 292 174 C 300 190 305 216 306 242 C 344 232 388 220 420 190 Q 406 238 384 286 Q 370 256 354 250 Q 343 276 333 306 Q 320 278 304 272 Q 296 292 288 318 Q 276 294 268 288 Q 262 318 256 350 Q 250 318 244 288 Q 236 294 224 318 Q 216 292 208 272 Q 192 278 179 306 Q 169 276 158 250 Q 142 256 128 286 Q 106 238 92 190 C 124 220 168 232 206 242 C 207 216 212 190 220 174 C 232 194 244 210 256 226 Z" fill="url(#bat)"/>
+  <g fill="#0D1A33" fill-opacity="0.72">
+    <ellipse cx="241" cy="242" rx="5" ry="3.6" transform="rotate(-14 241 242)"/>
+    <ellipse cx="271" cy="242" rx="5" ry="3.6" transform="rotate(14 271 242)"/>
   </g>
-
-  <!-- prompt -->
-  <path d="M104 380 L124 392 L104 404" fill="none" stroke="#7db2ff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="137" y="395" width="30" height="9" rx="4.5" fill="#b8d5ff"/>
+  <path d="M188 374 L203 386 L188 398" fill="none" stroke="#7DB2FF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="214" y="393" width="30" height="10" rx="5" fill="#B8D5FF"/>
 </svg>

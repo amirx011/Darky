@@ -1,5 +1,6 @@
 //! Darky — native GPU terminal app (winit + wgpu + darky-term).
 
+mod appearance;
 mod i18n;
 mod integrations;
 mod ui;
@@ -7,6 +8,7 @@ mod ui;
 use arboard::Clipboard;
 use darky_core::config as app_config;
 use darky_core::pty::{PtyEvent, PtyManager};
+use darky_render::theme::{is_valid_mode, resolve_theme, COLOR_THEMES};
 use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
 use darky_term::terminal::{
     KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END,
@@ -355,6 +357,9 @@ struct App {
     proxy: EventLoopProxy,
     presets: PresetFile,
     config: Config,
+    /// Latest desktop colour-scheme preference; `None` means unknown (dark).
+    system_light: Option<bool>,
+    appearance: appearance::SystemAppearance,
     lang: Lang,
     ui: UiState,
     measure: MeasureCache,
@@ -560,6 +565,8 @@ impl App {
             .as_deref()
             .map(|raw| Config::from_json(raw, &presets))
             .unwrap_or_else(|| Config::defaults(&presets));
+        let system_light = appearance::detect_system_light();
+        let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
         let lang = detect_lang();
         let now = Instant::now();
         let config_stamp = config_stamp();
@@ -592,6 +599,8 @@ impl App {
             proxy,
             presets,
             config,
+            system_light,
+            appearance,
             lang,
             ui,
             measure: MeasureCache::default(),
@@ -735,12 +744,13 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.mono_family = mono;
         }
-        let theme = self
-            .presets
-            .themes
-            .get(&self.config.theme)
-            .or_else(|| self.presets.themes.get(&self.presets.defaults.theme))
-            .cloned();
+        let theme = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        )
+        .cloned();
         if let Some(theme) = theme {
             let fg = theme_rgb(&theme.foreground);
             let bg = theme_rgb(&theme.background);
@@ -809,11 +819,13 @@ impl App {
             }
         };
 
-        let light_theme = self
-            .presets
-            .themes
-            .get(&self.config.theme)
-            .is_some_and(|t| t.light);
+        let light_theme = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        )
+        .is_some_and(|t| t.light);
         let queued = Arc::clone(&self.pty_events);
         let proxy = self.proxy.clone();
         let pty_id = match self.pty.spawn(
@@ -1769,17 +1781,15 @@ impl App {
     }
 
     fn cycle_theme(&mut self, dir: i32) {
-        let mut themes: Vec<&String> = self.presets.themes.keys().collect();
-        themes.sort();
-        if themes.is_empty() {
+        if COLOR_THEMES.is_empty() {
             return;
         }
-        let current = themes
+        let current = COLOR_THEMES
             .iter()
-            .position(|t| **t == self.config.theme)
+            .position(|t| *t == self.config.theme)
             .unwrap_or(0) as i32;
-        let next = (current + dir).rem_euclid(themes.len() as i32) as usize;
-        self.config.theme = themes[next].clone();
+        let next = (current + dir).rem_euclid(COLOR_THEMES.len() as i32) as usize;
+        self.config.theme = COLOR_THEMES[next].to_string();
         self.apply_config();
         self.schedule_save();
     }
@@ -2372,13 +2382,23 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Theme(id) => {
-                if self.presets.themes.contains_key(&id) {
+                if COLOR_THEMES.contains(&id.as_str()) {
                     self.config.theme = id;
                     self.ui.theme_menu_open = false;
                     self.apply_config();
                     self.schedule_save();
                 }
             }
+            HitAction::Mode(id) => {
+                if is_valid_mode(&id) {
+                    self.config.mode = id;
+                    self.ui.theme_menu_open = false;
+                    self.ui.starship_menu_open = false;
+                    self.apply_config();
+                    self.schedule_save();
+                }
+            }
+            HitAction::OpenLink(url) => open_url(&url),
             HitAction::StarshipPick(palette) => {
                 self.ui.starship_menu_open = false;
                 self.pick_starship_theme(&palette);
@@ -3358,6 +3378,10 @@ impl App {
             .active_group()
             .and_then(|group| groups.iter().position(|g| *g == group))
             .unwrap_or(0);
+        self.ui.maximized = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_maximized());
         let tabs_info: Vec<TabInfo> = rep_indices
             .iter()
             .filter_map(|&index| {
@@ -3368,11 +3392,12 @@ impl App {
                 })
             })
             .collect();
-        let theme_ref = self
-            .presets
-            .themes
-            .get(&self.config.theme)
-            .or_else(|| self.presets.themes.get(&self.presets.defaults.theme));
+        let theme_ref = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        );
         let Some(theme_ref) = theme_ref else {
             return;
         };
@@ -3770,6 +3795,16 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.poll_shell_install();
         self.poll_starship_install();
+        if let Some(system_light) = self.appearance.poll() {
+            if system_light != self.system_light {
+                self.system_light = system_light;
+                if self.config.mode == "system" {
+                    self.apply_config();
+                } else {
+                    self.request_redraw();
+                }
+            }
+        }
         let now = Instant::now();
         let mut wake = now + Duration::from_secs(2);
 
