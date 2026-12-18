@@ -56,7 +56,13 @@ impl PtyManager {
                     .ok()
                     .filter(|value| !value.is_empty())
             })
-            .unwrap_or_else(|| "/bin/bash".to_string())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "android") {
+                    "/system/bin/sh".to_string()
+                } else {
+                    "/bin/bash".to_string()
+                }
+            })
     }
 
     pub fn resolve_cwd(cwd: Option<&str>) -> PathBuf {
@@ -70,7 +76,13 @@ impl PtyManager {
                     .map(PathBuf::from)
                     .filter(|path| path.is_dir())
             })
-            .unwrap_or_else(|| PathBuf::from("/"))
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "android") {
+                    PathBuf::from("/system/bin")
+                } else {
+                    PathBuf::from("/")
+                }
+            })
     }
 
     pub fn initial_cwd(cwd: Option<&str>) -> String {

@@ -5,15 +5,15 @@
 <h1 align="center">Darky</h1>
 
 <p align="center">
-  A calmer, sharper terminal for Linux — a native Rust GPU renderer, a
-  Kitty-parity emulator and a focused, themeable interface. No browser, no
-  WebKit, no Electron.
+  A calmer, sharper terminal for Linux and Android — a native Rust GPU
+  renderer, a Kitty-parity emulator and a focused, themeable interface. No
+  browser, no WebKit, no Electron.
 </p>
 
 <p align="center">
   <a href="https://github.com/amirx011/Darky/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/amirx011/Darky/actions/workflows/tests.yml/badge.svg" /></a>
   <a href="https://github.com/amirx011/Darky/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/amirx011/Darky" /></a>
-  <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-2e6bd6" />
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Android-2e6bd6" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-8cd2a0" />
 </p>
 
@@ -29,7 +29,8 @@ from the original Darky theme project, while adding a fast native terminal
 window with tabs, a first-run splash, English-first localization and a Persian
 RTL interface.
 
-Darky 0.2 is a packaged native Linux app:
+Darky 0.2 is a packaged native Linux app with an Android port from the same
+workspace:
 
 - single small release binary built from one Cargo workspace
 - no multi-process browser engine or WebKit runtime
@@ -43,6 +44,9 @@ Darky 0.2 is a packaged native Linux app:
   Debian `.deb`, Fedora/RHEL/openSUSE `.rpm`, Arch `.pkg.tar.zst`, Alpine
   APK, Void XBPS, Gentoo GPKG, Solus eopkg, Nix NAR, AppImage and portable
   tarball, published from tags or manual dispatch to GitHub Releases
+- native Android APK built by `scripts/build-android.sh` (NativeActivity,
+  local shell PTY, embedded JetBrains Mono and Vazirmatn fonts, touch keybar,
+  IME and system clipboard integration)
 
 ## Features
 
@@ -237,6 +241,42 @@ cargo build --release --locked -p darky
 ./target/release/darky
 ```
 
+### Android
+
+Darky's Android port uses the same Rust emulator, renderer and app code. The
+APK contains no Java/Kotlin app code and needs no Gradle: `android-activity`
+loads `libdarky_app.so` through `android.app.NativeActivity`, and the shell
+runs as a local `/system/bin/sh` PTY inside the app sandbox.
+
+Requirements:
+
+- Rust Android targets, for example `rustup target add aarch64-linux-android`
+  (add `x86_64-linux-android` for the emulator)
+- Android SDK with `platform-tools`, `build-tools` (`aapt2`, `zipalign`,
+  `apksigner`) and a platform `android.jar`
+- Android NDK (the NDK `clang` wrappers are used directly as linker and C
+  compiler). Set `ANDROID_HOME`/`ANDROID_SDK_ROOT` if the SDK is not at
+  `~/Android/Sdk`.
+
+Build and install:
+
+```bash
+# Debug build for an x86_64 emulator (default target is aarch64-linux-android)
+bash scripts/build-android.sh --target x86_64-linux-android --out /tmp/darky-debug.apk
+adb install -r /tmp/darky-debug.apk
+
+# Release build for phones; repeat --target to pack several ABIs in one APK
+bash scripts/build-android.sh --release --target aarch64-linux-android \
+  --out packaging/out/darky-android.apk
+```
+
+The script compiles each selected ABI, packages resources with `aapt2`,
+stores native libraries uncompressed and page-aligned, aligns with `zipalign`
+and signs with the debug keystore by default. For a release keystore set
+`DARKY_ANDROID_KEYSTORE`, `DARKY_ANDROID_KEY_ALIAS`,
+`DARKY_ANDROID_KEYSTORE_PASS` and optionally `DARKY_ANDROID_KEY_PASS` (see
+`DARKY_ANDROID_KEY_ALIAS` etc. in the script header).
+
 ### Legacy Darky theme installer
 
 The original Darky shell/theme installer has been rewritten in Rust in
@@ -318,6 +358,25 @@ runs the selected action.
 
 Clicking the splash, pressing any key, or clicking/tapping dismisses the
 first-run splash right away.
+
+### Android controls
+
+On Android the desktop title bar and window controls are hidden and the app
+fills the screen inside the system bars and IME insets:
+
+- Top toolbar: tab chips, **+** for a new tab and the settings button.
+- Bottom keybar: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, `Copy`, `Paste` and
+  `Kbd`. `Ctrl`/`Alt` latch until the next key and combine with soft-keyboard
+  input; `Kbd` toggles the IME explicitly.
+- Tap the terminal to open the soft keyboard; **Back** hides the keyboard
+  when it is open and otherwise moves the task to the background, keeping the
+  terminal session alive.
+- Drag vertically to scroll scrollback, drag horizontally to select text, and
+  double/triple tap to select a word or line. `Copy` and `Paste` use the
+  Android system clipboard.
+- The settings panel is an edge card over the terminal and scrolls with a
+  vertical drag; all controls respect display cutouts, status/navigation bars
+  and the soft keyboard.
 
 ### Appearance and terminal settings
 
@@ -576,6 +635,7 @@ packaging/
 ├── nix/{package.nix,flake.nix}   # Nix package and flake
 ├── portable/install.sh           # standalone tarball installer
 ├── appimage/README.md            # AppImage tool hashes and notes
+├── android/                      # NativeActivity manifest, theme, icons, resources
 └── out/                          # ignored build output
 ```
 
@@ -653,6 +713,8 @@ already exists it exits with an error instead of modifying it. Pushing to
   `~/.local` without root.
 - **Runtime**: a Vulkan or OpenGL/EGL-capable GPU driver (Mesa llvmpipe works
   for software compositing), Wayland or X11 session, and a monospace font.
+- **Android**: API 26+ (Android 8.0 or newer), OpenGL ES 3.0 for `wgpu`;
+  fonts are embedded in the APK so no system font setup is required.
 
 ## Architecture
 
@@ -664,11 +726,14 @@ already exists it exits with an error instead of modifying it. Pushing to
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes (16–512), see gen-icons.py
+│   ├── fonts/                  # embedded Android fonts (JetBrains Mono, Vazirmatn, OFL)
 │   └── presets.json            # themes, look presets, defaults (embedded)
 ├── crates/
-│   ├── darky-app/              # binary `darky` (package name `darky`)
-│   │   ├── src/main.rs         # winit app loop, tabs, input, PTY glue
-│   │   ├── src/ui.rs           # scene builder: topbar, terminal, settings
+│   ├── darky-app/              # binary `darky` + Android cdylib `darky_app`
+│   │   ├── src/lib.rs          # winit app loop, tabs, input, PTY glue, mobile UI
+│   │   ├── src/main.rs         # thin desktop entry calling lib::run_desktop
+│   │   ├── src/android.rs      # Android entry, insets, IME, JNI clipboard, env
+│   │   ├── src/ui.rs           # scene builder: topbar, terminal, keybar, settings
 │   │   ├── src/appearance.rs   # system light/dark detection + watcher
 │   │   └── src/i18n.rs         # EN/FA strings, locale detection, RTL
 │   ├── darky-term/             # VT/Kitty emulator (parser, grid, protocols)
@@ -687,9 +752,12 @@ already exists it exits with an error instead of modifying it. Pushing to
 ├── scripts/
 │   ├── install.sh              # cargo build + per-user install
 │   ├── uninstall.sh            # remove per-user install
+│   ├── build-android.sh        # cross-build + package + sign Android APK
 │   ├── gen-icons.py            # rasterize icon.svg into assets/icons/*.png
 │   └── bump-version.sh         # sync version metadata
-├── packaging/                  # multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/tarball
+├── packaging/                  # multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/tarball + android/
+├── vendor/glyphon/             # patched glyphon 0.12 (GLES-safe WGSL for Android)
+├── assets/fonts/               # bundled Android fonts and OFL licences
 ├── tests/                      # headless Rust + shell packaging tests + validators
 ├── docs/DARKY-SKILL.md         # architecture, bug catalog, work report
 ├── docs/qa/                    # VM audit reports, harnesses and evidence
@@ -722,18 +790,23 @@ with chunking. `crates/darky-term/tests/emulator.rs` covers these paths.
 
 ### App (`crates/darky-app`)
 
-`main.rs` drives the `winit` event loop: PTY output polling, keyboard and IME
-input, mouse selection and reporting, shortcuts, tab management, CWD polling
-and clipboard bridge. `appearance.rs` detects the desktop's light/dark
-preference (XDG portal, `gsettings`, `kdeglobals`) and polls for changes in a
-background thread; `darky-render::theme::{resolve_theme, theme_for_color}`
+`lib.rs` drives the `winit` event loop: PTY output polling, keyboard and IME
+input, mouse/touch selection and reporting, shortcuts, tab management, CWD
+polling and clipboard bridge; `main.rs` is the thin desktop entry point and
+`android.rs` the Android `NativeActivity` entry and JNI glue. `appearance.rs`
+detects the desktop's light/dark preference (XDG portal, `gsettings`,
+`kdeglobals`) and polls for changes in a background thread; `darky-render::theme::{resolve_theme, theme_for_color}`
 combine the colour family with the appearance mode. `ui.rs` builds the
 renderer scene each frame: custom top bar with Breeze-style circular window
 controls, tabs, terminal viewport with selection/cursor/hyperlinks/Kitty
-images, splash, tooltips and the scrollable settings panel. `darky-core::pty`
+images, splash, tooltips and the scrollable settings panel, plus the mobile
+toolbar/keybar layout inside system-bar and IME insets. `darky-core::pty`
 owns PTY spawning, I/O and `/proc/<pid>/cwd` lookup; `darky-core::config`
 resolves paths (`DARKY_CONFIG`, `~/.config/darky`, migration fallback),
-validates JSON and saves atomically.
+validates JSON and saves atomically. On Android, `android.rs` sets up
+sandbox `HOME`/`XDG_CONFIG_HOME`/`TMPDIR`, serves the system clipboard over
+JNI and tracks `content_rect()` insets for the keyboard; fonts come from
+`assets/fonts/` because `fontdb` does not scan Android `/system/fonts`.
 
 ### Legacy theme stack (`crates/darky-legacy`)
 
@@ -766,6 +839,9 @@ cargo build --release --locked -p darky
 
 # All headless shell/installer/packaging tests (fake $HOME)
 bash tests/run.sh
+
+# Android debug APK (requires SDK + NDK; emulator ABI shown)
+bash scripts/build-android.sh --target x86_64-linux-android --out /tmp/darky-debug.apk
 
 # Python packaging writers / test validator syntax
 python3 -m py_compile packaging/package-writers.py tests/validate_packages.py

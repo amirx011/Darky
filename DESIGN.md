@@ -161,6 +161,44 @@ resulting change is persisted with the debounced config writer.
   off; multi-line text or dangerous commands open a move-blocking confirmation
   modal instead of sending input.
 
+## Android port
+
+The Android build reuses the same emulator, renderer and app state machine
+without Java/Kotlin UI code. `crates/darky-app` is an `rlib` + `cdylib`
+(`libdarky_app.so`) loaded by `android.app.NativeActivity`; the desktop
+`main.rs` only calls `run_desktop()`, while `android.rs` provides
+`android_main`, sandbox environment setup, JNI clipboard access and
+`content_rect()` insets.
+
+- **Windowing and rendering.** `winit`'s `android-native-activity` backend
+  drives the event loop. `wgpu` is restricted to the GL backend on Android and
+  the device requests `Limits::downlevel_defaults()`, which matches GLES
+  drivers. `vendor/glyphon` carries a one-line WGSL fix removing `@invariant`
+  from `gl_FragCoord` (naga 30 rejects it on GLES); the workspace patches
+  `glyphon` to that local path.
+- **Fonts.** `fontdb` does not scan Android's `/system/fonts`, so JetBrains
+  Mono (regular/medium/bold/italic) and Vazirmatn are embedded from
+  `assets/fonts/` with their OFL licences and selected when `cfg!(target_os =
+  "android")`.
+- **System bars and IME.** The surface is full-screen; `content_rect()` is
+  polled each frame and converted to `ui::Insets`. The toolbar, terminal,
+  settings card and bottom keybar are laid out inside those insets, while the
+  background still covers the whole surface. Android hides the IME on system
+  Back without delivering a key event, so the app reconciles
+  `ui.mobile_keyboard` from the bottom inset and falls back to
+  `show_soft_input`/`hide_soft_input` when winit's IME state is stale.
+- **Mobile layout and input.** The title bar and window controls are hidden;
+  the toolbar keeps tabs/new-tab/settings and a bottom keybar adds Esc, Ctrl,
+  Alt, Tab, arrows, Copy, Paste and Kbd. Ctrl/Alt latch for the next key or
+  IME commit. Touch gestures distinguish tap (open keyboard / clear
+  selection), vertical drag (scrollback or settings panel), horizontal drag
+  (selection), double tap (word) and triple tap (line). Back hides the IME
+  when open and otherwise moves the task to the background so the single
+  winit `EventLoop` and live shell session survive relaunch.
+- **Clipboard.** Android clipboard read/write goes through JNI
+  `ClipboardManager`/`ClipData`; `arboard` remains desktop-only. Paste keeps
+  the same bracketed/unsafe-paste guards as the desktop app.
+
 ## Roadmap
 
 P0 (done): security and correctness fixes, colour pipeline, pixel snapping,

@@ -94,6 +94,21 @@ impl SliderKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileKey {
+    Esc,
+    Ctrl,
+    Alt,
+    Tab,
+    Left,
+    Up,
+    Down,
+    Right,
+    Copy,
+    Paste,
+    Keyboard,
+}
+
 #[derive(Clone, Debug)]
 pub enum HitAction {
     NewTab,
@@ -125,6 +140,7 @@ pub enum HitAction {
     SearchBar,
     SearchCase,
     SearchRegex,
+    MobileKey(MobileKey),
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +189,11 @@ pub struct UiState {
     /// Whether the window is currently maximized (switches the Breeze
     /// maximize glyph to the diamond restore glyph).
     pub maximized: bool,
+    /// Sticky on-screen modifiers for the Android key bar.
+    pub mobile_ctrl: bool,
+    pub mobile_alt: bool,
+    /// Whether the Android soft keyboard is currently requested.
+    pub mobile_keyboard: bool,
 }
 
 impl UiState {
@@ -221,10 +242,20 @@ impl MeasureCache {
     }
 }
 
+/// Space reserved for system bars / display cutouts around the surface.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Insets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
 pub struct Layout {
     pub scale: f32,
     pub width: f32,
     pub height: f32,
+    pub insets: Insets,
     /// Total height of the title bar plus the toolbar.
     pub topbar_h: f32,
     pub titlebar_h: f32,
@@ -239,15 +270,34 @@ pub struct Layout {
     pub rtl: bool,
     pub corner_radius: f32,
     pub bg_alpha: f32,
+    pub mobile: bool,
+    /// Rect of the Android on-screen key bar (empty on desktop).
+    pub keybar: Rect,
+}
+
+impl Layout {
+    pub fn content_x(&self) -> f32 {
+        self.insets.left
+    }
+
+    pub fn content_w(&self) -> f32 {
+        (self.width - self.insets.left - self.insets.right).max(1.0)
+    }
 }
 
 pub const TITLEBAR_BASE_H: f32 = 34.0;
 pub const TOOLBAR_BASE_H: f32 = 40.0;
+pub const KEYBAR_BASE_H: f32 = 44.0;
 
 /// Heights of the two top bars: the window title bar (same colour as the page)
 /// and the slightly lighter toolbar carrying tabs, new-tab and settings.
+/// Android is fullscreen so it keeps only the toolbar row.
 pub fn topbar_heights(scale: f32) -> (f32, f32) {
-    (TITLEBAR_BASE_H * scale, TOOLBAR_BASE_H * scale)
+    if cfg!(target_os = "android") {
+        (0.0, TOOLBAR_BASE_H * scale)
+    } else {
+        (TITLEBAR_BASE_H * scale, TOOLBAR_BASE_H * scale)
+    }
 }
 
 fn panel_and_term_rects(
@@ -256,28 +306,38 @@ fn panel_and_term_rects(
     scale: f32,
     settings_open: bool,
     rtl: bool,
+    insets: Insets,
 ) -> (bool, Option<Rect>, Rect) {
     let (title_h, tool_h) = topbar_heights(scale);
     let topbar_h = title_h + tool_h;
-    let settings_w = (340.0 * scale).min(width * 0.92);
-    let settings_overlay = width < 760.0 * scale;
+    let keybar_h = if cfg!(target_os = "android") {
+        KEYBAR_BASE_H * scale
+    } else {
+        0.0
+    };
+    let content_x = insets.left;
+    let content_w = (width - insets.left - insets.right).max(1.0);
+    let top = insets.top + topbar_h;
+    let body_h = (height - top - keybar_h - insets.bottom).max(1.0);
+    let settings_w = (340.0 * scale).min(content_w * 0.92);
+    let settings_overlay = content_w < 760.0 * scale;
     let panel = if settings_open {
-        let x = if rtl { 0.0 } else { width - settings_w };
-        Some(Rect::new(x, topbar_h, settings_w, height - topbar_h))
+        let x = content_x + if rtl { 0.0 } else { content_w - settings_w };
+        Some(Rect::new(x, top, settings_w, body_h))
     } else {
         None
     };
     let term_w = if settings_open && !settings_overlay {
-        width - settings_w
+        content_w - settings_w
     } else {
-        width
+        content_w
     };
     let term_x = if rtl && settings_open && !settings_overlay {
-        settings_w
+        content_x + settings_w
     } else {
-        0.0
+        content_x
     };
-    let term = Rect::new(term_x, topbar_h, term_w, (height - topbar_h).max(1.0));
+    let term = Rect::new(term_x, top, term_w, body_h);
     (settings_overlay, panel, term)
 }
 
@@ -301,6 +361,7 @@ fn snapped_cell_width(probe: f32, font_px: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_layout(
     renderer: &mut Renderer,
     width: f32,
@@ -309,6 +370,7 @@ pub fn compute_layout(
     config: &Config,
     settings_open: bool,
     rtl: bool,
+    insets: Insets,
 ) -> Layout {
     let (titlebar_h, toolbar_h) = topbar_heights(scale);
     let topbar_h = titlebar_h + toolbar_h;
@@ -317,11 +379,16 @@ pub fn compute_layout(
     let cell_w = snapped_cell_width(probe, font_px);
     let pad = config.padding * scale;
     let (settings_overlay, panel, term) =
-        panel_and_term_rects(width, height, scale, settings_open, rtl);
+        panel_and_term_rects(width, height, scale, settings_open, rtl, insets);
+    let mobile = cfg!(target_os = "android");
+    let keybar_h = if mobile { KEYBAR_BASE_H * scale } else { 0.0 };
+    let content_x = insets.left;
+    let content_w = (width - insets.left - insets.right).max(1.0);
     Layout {
         scale,
         width,
         height,
+        insets,
         topbar_h,
         titlebar_h,
         toolbar_h,
@@ -335,6 +402,13 @@ pub fn compute_layout(
         rtl,
         corner_radius: 12.0 * scale,
         bg_alpha: 1.0,
+        mobile,
+        keybar: Rect::new(
+            content_x,
+            height - insets.bottom - keybar_h,
+            content_w,
+            keybar_h,
+        ),
     }
 }
 
@@ -812,6 +886,15 @@ impl<'a> FrameBuilder<'a> {
         }
 
         self.ui_layer = false;
+        if self.layout.mobile {
+            self.quad(
+                0.0,
+                0.0,
+                self.layout.width,
+                self.layout.height,
+                col(self.colors.bg, self.layout.bg_alpha),
+            );
+        }
         self.draw_topbar();
         let term_rect = self.layout.term;
         let c_bg = self.colors.bg;
@@ -833,6 +916,9 @@ impl<'a> FrameBuilder<'a> {
         }
         self.ui_layer = true;
         self.draw_split_handles();
+        if self.layout.mobile {
+            self.draw_keybar();
+        }
         if let Some(panel) = self.layout.panel {
             self.draw_settings(panel);
         }
@@ -925,146 +1011,154 @@ impl<'a> FrameBuilder<'a> {
 
     fn draw_topbar(&mut self) {
         let s = self.s();
-        let w = self.layout.width;
+        let ox = self.layout.content_x();
+        let w = self.layout.content_w();
         let title_h = self.layout.titlebar_h;
-        let tool_y = title_h;
+        let top = self.layout.insets.top;
+        let tool_y = top + title_h;
         let tool_h = self.layout.toolbar_h;
         let h = self.layout.topbar_h;
         let c = self.colors;
         let rtl = self.layout.rtl;
 
-        self.ui.topbar_rect = Some(Rect::new(0.0, 0.0, w, h));
+        let mobile = self.layout.mobile;
+        self.ui.topbar_rect = Some(Rect::new(ox, top, w, h));
         // First bar: the window title bar shares the terminal page colour.
-        self.quad(0.0, 0.0, w, title_h, col(c.bg, self.layout.bg_alpha));
+        if !mobile {
+            self.quad(ox, top, w, title_h, col(c.bg, self.layout.bg_alpha));
+        }
         // Second bar: tools, settings and tabs sit on a slightly lighter strip.
         let tool_bg = if c.light {
             mix_rgb(c.bg, [255, 255, 255], 0.35)
         } else {
             mix_rgb(c.bg, [255, 255, 255], 0.075)
         };
-        self.quad(0.0, tool_y, w, tool_h, col(tool_bg, self.layout.bg_alpha));
-        self.quad(0.0, h - 1.0 * s, w, 1.0 * s, c.control_border);
+        self.quad(ox, tool_y, w, tool_h, col(tool_bg, self.layout.bg_alpha));
+        self.quad(ox, top + h - 1.0 * s, w, 1.0 * s, c.control_border);
 
         let margin = 10.0 * s;
 
         // ── Title bar: brand + window controls ──────
-        let brand_font = 12.5 * s;
-        let brand_text_w = self.measure_w("Darky", FontFamily::Ui, brand_font);
-        let logo_sz = 20.0 * s;
-        let brand_w = logo_sz + 7.0 * s + brand_text_w + 6.0 * s;
-        let brand_x = if rtl { w - margin - brand_w } else { margin };
-        let brand_y = (title_h - logo_sz) * 0.5;
-        self.scene.images.push(ImageDraw {
-            image_id: LOGO_SMALL_ID as u64,
-            x: brand_x + 2.0 * s,
-            y: brand_y,
-            w: logo_sz,
-            h: logo_sz,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            alpha: 1.0,
-            clip: [0.0, 0.0, self.layout.width, self.layout.height],
-        });
-        let btxt_x = brand_x + 2.0 * s + logo_sz + 7.0 * s;
-        let btxt_y = (title_h - brand_font * 1.35) * 0.5;
-        self.text(
-            btxt_x,
-            btxt_y,
-            brand_font,
-            col(c.fg, 0.92),
-            FontFamily::Ui,
-            "Darky",
-            true,
-            None,
-        );
+        if !mobile {
+            let brand_font = 12.5 * s;
+            let brand_text_w = self.measure_w("Darky", FontFamily::Ui, brand_font);
+            let logo_sz = 20.0 * s;
+            let brand_w = logo_sz + 7.0 * s + brand_text_w + 6.0 * s;
+            let brand_x = ox + if rtl { w - margin - brand_w } else { margin };
+            let brand_y = top + (title_h - logo_sz) * 0.5;
+            self.scene.images.push(ImageDraw {
+                image_id: LOGO_SMALL_ID as u64,
+                x: brand_x + 2.0 * s,
+                y: brand_y,
+                w: logo_sz,
+                h: logo_sz,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                alpha: 1.0,
+                clip: [0.0, 0.0, self.layout.width, self.layout.height],
+            });
+            let btxt_x = brand_x + 2.0 * s + logo_sz + 7.0 * s;
+            let btxt_y = top + (title_h - brand_font * 1.35) * 0.5;
+            self.text(
+                btxt_x,
+                btxt_y,
+                brand_font,
+                col(c.fg, 0.92),
+                FontFamily::Ui,
+                "Darky",
+                true,
+                None,
+            );
 
-        // Breeze-style circular window buttons. Breeze paints an 18-unit
-        // symbol inside a 20-unit square with a 1.01-unit pen: minimise is a
-        // downward chevron, maximise an upward chevron (a diamond when
-        // maximized) and close an X. Hover fills the 18-unit circle and knocks
-        // the glyph out in the title-bar colour; close turns Breeze red.
-        let ctrl_sz = (title_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
-        let ctrl_gap = 2.0 * s;
-        let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
-        let controls_x = if rtl {
-            margin
-        } else {
-            w - 8.0 * s - controls_w
-        };
-        let ctrl_y = (title_h - ctrl_sz) * 0.5;
-        let unit = ctrl_sz / 20.0;
-        let stroke = 1.01 * unit;
-        let maximized = self.ui.maximized;
-        let msg = self.msg();
-        let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
-        for (i, action) in actions.iter().enumerate() {
-            let bx = controls_x + i as f32 * (ctrl_sz + ctrl_gap);
-            let rect = Rect::new(bx, ctrl_y, ctrl_sz, ctrl_sz);
-            let is_close = i == 2;
-            let hovered = self.hovered(&rect);
-            let label = match i {
-                0 => msg.minimize,
-                1 if maximized => msg.restore,
-                1 => msg.maximize,
-                _ => msg.close,
-            };
-            if hovered {
-                self.tooltip_under(rect, label);
-            }
-            let (glyph, fill) = if hovered {
-                let fill = if is_close {
-                    [218.0 / 255.0, 68.0 / 255.0, 83.0 / 255.0, 1.0]
+            // Breeze-style circular window buttons. Breeze paints an 18-unit
+            // symbol inside a 20-unit square with a 1.01-unit pen: minimise is a
+            // downward chevron, maximise an upward chevron (a diamond when
+            // maximized) and close an X. Hover fills the 18-unit circle and knocks
+            // the glyph out in the title-bar colour; close turns Breeze red.
+            let ctrl_sz = (title_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
+            let ctrl_gap = 2.0 * s;
+            let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
+            let controls_x = ox
+                + if rtl {
+                    margin
                 } else {
-                    col(self.colors.fg, 1.0)
+                    w - 8.0 * s - controls_w
                 };
-                (col(self.colors.bg, 1.0), Some(fill))
-            } else {
-                (col(self.colors.fg, 0.9), None)
-            };
-            let cx = rect.center_x();
-            let cy = rect.center_y();
-            let radius = 9.0 * unit;
-            if let Some(fill) = fill {
-                self.rounded(
-                    cx - radius,
-                    cy - radius,
-                    radius * 2.0,
-                    radius * 2.0,
-                    radius,
-                    fill,
-                );
-            }
-            // Breeze's 0..18 symbol coordinates map onto the button centre.
-            let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
-            let mut seg = |a: (f32, f32), b: (f32, f32)| {
-                let (x1, y1) = pt(a.0, a.1);
-                let (x2, y2) = pt(b.0, b.1);
-                self.line(x1, y1, x2, y2, stroke, glyph);
-            };
-            match i {
-                0 => {
-                    seg((4.0, 7.0), (9.0, 12.0));
-                    seg((9.0, 12.0), (14.0, 7.0));
+            let ctrl_y = top + (title_h - ctrl_sz) * 0.5;
+            let unit = ctrl_sz / 20.0;
+            let stroke = 1.01 * unit;
+            let maximized = self.ui.maximized;
+            let msg = self.msg();
+            let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
+            for (i, action) in actions.iter().enumerate() {
+                let bx = controls_x + i as f32 * (ctrl_sz + ctrl_gap);
+                let rect = Rect::new(bx, ctrl_y, ctrl_sz, ctrl_sz);
+                let is_close = i == 2;
+                let hovered = self.hovered(&rect);
+                let label = match i {
+                    0 => msg.minimize,
+                    1 if maximized => msg.restore,
+                    1 => msg.maximize,
+                    _ => msg.close,
+                };
+                if hovered {
+                    self.tooltip_under(rect, label);
                 }
-                1 if maximized => {
-                    for (a, b) in [
-                        ((4.0, 9.0), (9.0, 4.0)),
-                        ((9.0, 4.0), (14.0, 9.0)),
-                        ((14.0, 9.0), (9.0, 14.0)),
-                        ((9.0, 14.0), (4.0, 9.0)),
-                    ] {
-                        seg(a, b);
+                let (glyph, fill) = if hovered {
+                    let fill = if is_close {
+                        [218.0 / 255.0, 68.0 / 255.0, 83.0 / 255.0, 1.0]
+                    } else {
+                        col(self.colors.fg, 1.0)
+                    };
+                    (col(self.colors.bg, 1.0), Some(fill))
+                } else {
+                    (col(self.colors.fg, 0.9), None)
+                };
+                let cx = rect.center_x();
+                let cy = rect.center_y();
+                let radius = 9.0 * unit;
+                if let Some(fill) = fill {
+                    self.rounded(
+                        cx - radius,
+                        cy - radius,
+                        radius * 2.0,
+                        radius * 2.0,
+                        radius,
+                        fill,
+                    );
+                }
+                // Breeze's 0..18 symbol coordinates map onto the button centre.
+                let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
+                let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                    let (x1, y1) = pt(a.0, a.1);
+                    let (x2, y2) = pt(b.0, b.1);
+                    self.line(x1, y1, x2, y2, stroke, glyph);
+                };
+                match i {
+                    0 => {
+                        seg((4.0, 7.0), (9.0, 12.0));
+                        seg((9.0, 12.0), (14.0, 7.0));
+                    }
+                    1 if maximized => {
+                        for (a, b) in [
+                            ((4.0, 9.0), (9.0, 4.0)),
+                            ((9.0, 4.0), (14.0, 9.0)),
+                            ((14.0, 9.0), (9.0, 14.0)),
+                            ((9.0, 14.0), (4.0, 9.0)),
+                        ] {
+                            seg(a, b);
+                        }
+                    }
+                    1 => {
+                        seg((4.0, 11.0), (9.0, 6.0));
+                        seg((9.0, 6.0), (14.0, 11.0));
+                    }
+                    _ => {
+                        seg((5.0, 5.0), (13.0, 13.0));
+                        seg((13.0, 5.0), (5.0, 13.0));
                     }
                 }
-                1 => {
-                    seg((4.0, 11.0), (9.0, 6.0));
-                    seg((9.0, 6.0), (14.0, 11.0));
-                }
-                _ => {
-                    seg((5.0, 5.0), (13.0, 13.0));
-                    seg((13.0, 5.0), (5.0, 13.0));
-                }
+                self.register(rect, action.clone(), None);
             }
-            self.register(rect, action.clone(), None);
         }
 
         // ── Toolbar: settings, new tab and tabs ─────
@@ -1072,7 +1166,7 @@ impl<'a> FrameBuilder<'a> {
         let btn_y = tool_y + (tool_h - icon_btn) * 0.5;
 
         // Settings toggle.
-        let settings_x = if rtl { margin } else { w - margin - icon_btn };
+        let settings_x = ox + if rtl { margin } else { w - margin - icon_btn };
         let settings_rect = Rect::new(settings_x, btn_y, icon_btn, icon_btn);
         let settings_hover = self.hovered(&settings_rect);
         if self.ui.settings_open {
@@ -1183,9 +1277,13 @@ impl<'a> FrameBuilder<'a> {
         let tabs_left = if rtl {
             new_x + icon_btn + 8.0 * s
         } else {
-            margin
+            ox + margin
         };
-        let tabs_right = if rtl { w - margin } else { new_x - 8.0 * s };
+        let tabs_right = if rtl {
+            ox + w - margin
+        } else {
+            new_x - 8.0 * s
+        };
         let tabs_region = Rect::new(tabs_left, tool_y, (tabs_right - tabs_left).max(0.0), tool_h);
         self.draw_tabs(tabs_region);
     }
@@ -1361,7 +1459,12 @@ impl<'a> FrameBuilder<'a> {
                     if tip_x + tip_w > self.layout.width - 6.0 * s {
                         tip_x = (self.layout.width - 6.0 * s - tip_w).max(6.0 * s);
                     }
-                    let tip = Rect::new(tip_x, self.layout.topbar_h + 6.0 * s, tip_w, tip_h);
+                    let tip = Rect::new(
+                        tip_x,
+                        self.layout.insets.top + self.layout.topbar_h + 6.0 * s,
+                        tip_w,
+                        tip_h,
+                    );
                     self.ui.tooltip_rect = Some(tip);
                     self.ui.tooltip_above = false;
                     self.ui.tooltip_text = Some((label, tip));
@@ -1439,6 +1542,92 @@ impl<'a> FrameBuilder<'a> {
             false,
             Some(clip.tuple()),
         );
+    }
+
+    /// Android bottom accessory row: sticky modifiers, arrows and clipboard.
+    fn draw_keybar(&mut self) {
+        let s = self.s();
+        let bar = self.layout.keybar;
+        if bar.h <= 0.0 {
+            return;
+        }
+        let c = self.colors;
+        let tool_bg = if c.light {
+            mix_rgb(c.bg, [255, 255, 255], 0.35)
+        } else {
+            mix_rgb(c.bg, [255, 255, 255], 0.06)
+        };
+        self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
+        self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
+
+        let keys: [(MobileKey, &str); 11] = [
+            (MobileKey::Esc, "Esc"),
+            (MobileKey::Ctrl, "Ctrl"),
+            (MobileKey::Alt, "Alt"),
+            (MobileKey::Tab, "Tab"),
+            (MobileKey::Left, "\u{2190}"),
+            (MobileKey::Up, "\u{2191}"),
+            (MobileKey::Down, "\u{2193}"),
+            (MobileKey::Right, "\u{2192}"),
+            (MobileKey::Copy, "Copy"),
+            (MobileKey::Paste, "Paste"),
+            (MobileKey::Keyboard, "Kbd"),
+        ];
+        let margin = 5.0 * s;
+        let gap = 3.0 * s;
+        let n = keys.len() as f32;
+        let bw = ((bar.w - 2.0 * margin - gap * (n - 1.0)) / n).max(1.0);
+        let bh = (bar.h - 10.0 * s).max(1.0);
+        let by = bar.y + 5.0 * s;
+        let font = 11.0 * s;
+        for (i, (key, label)) in keys.iter().enumerate() {
+            let bx = bar.x
+                + if self.layout.rtl {
+                    bar.w - margin - bw - i as f32 * (bw + gap)
+                } else {
+                    margin + i as f32 * (bw + gap)
+                };
+            let rect = Rect::new(bx, by, bw, bh);
+            let active = match key {
+                MobileKey::Ctrl => self.ui.mobile_ctrl,
+                MobileKey::Alt => self.ui.mobile_alt,
+                MobileKey::Keyboard => self.ui.mobile_keyboard,
+                _ => false,
+            };
+            let hovered = self.hovered(&rect);
+            let fill = if active {
+                self.colors.accent_bg
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            self.rounded(rect.x, rect.y, rect.w, rect.h, 7.0 * s, fill);
+            let text_color = if active {
+                col(c.accent, 1.0)
+            } else {
+                col(c.fg, 0.92)
+            };
+            let family = match key {
+                MobileKey::Left | MobileKey::Up | MobileKey::Down | MobileKey::Right => {
+                    FontFamily::Mono
+                }
+                _ => FontFamily::Ui,
+            };
+            let tw = self.measure_w(label, family, font);
+            let line_h = font * 1.35;
+            self.text(
+                rect.x + (rect.w - tw) * 0.5,
+                rect.y + (rect.h - line_h) * 0.5,
+                font,
+                text_color,
+                family,
+                label,
+                active,
+                None,
+            );
+            self.register(rect, HitAction::MobileKey(*key), None);
+        }
     }
 
     fn draw_terminal(
@@ -3761,7 +3950,8 @@ mod tests {
 
     #[test]
     fn rtl_settings_panel_does_not_overlap_terminal() {
-        let (overlay, panel, term) = panel_and_term_rects(980.0, 620.0, 1.0, true, true);
+        let (overlay, panel, term) =
+            panel_and_term_rects(980.0, 620.0, 1.0, true, true, Insets::default());
         assert!(!overlay);
         let panel = panel.expect("panel");
         assert_eq!(panel.x, 0.0);
@@ -3770,7 +3960,8 @@ mod tests {
         assert_eq!(term.right(), 980.0);
         assert!(!term.intersects(&panel));
 
-        let (_, ltr_panel, ltr_term) = panel_and_term_rects(980.0, 620.0, 1.0, true, false);
+        let (_, ltr_panel, ltr_term) =
+            panel_and_term_rects(980.0, 620.0, 1.0, true, false, Insets::default());
         let ltr_panel = ltr_panel.expect("panel");
         assert_eq!(ltr_panel.x, 640.0);
         assert_eq!(ltr_term.x, 0.0);
@@ -3778,7 +3969,8 @@ mod tests {
         assert!(!ltr_term.intersects(&ltr_panel));
 
         // Narrow windows keep the terminal full-width under the overlay panel.
-        let (overlay, panel, term) = panel_and_term_rects(640.0, 400.0, 1.0, true, true);
+        let (overlay, panel, term) =
+            panel_and_term_rects(640.0, 400.0, 1.0, true, true, Insets::default());
         assert!(overlay);
         assert_eq!(panel.expect("panel").x, 0.0);
         assert_eq!(term.x, 0.0);
@@ -3793,7 +3985,8 @@ mod tests {
         let (title_h, tool_h) = topbar_heights(1.25);
         assert_eq!((title_h, tool_h), (42.5, 50.0));
         // The terminal and settings panel start below both bars.
-        let (_, panel, term) = panel_and_term_rects(980.0, 620.0, 1.0, true, false);
+        let (_, panel, term) =
+            panel_and_term_rects(980.0, 620.0, 1.0, true, false, Insets::default());
         assert_eq!(panel.expect("panel").y, 74.0);
         assert_eq!(term.y, 74.0);
         assert_eq!(term.h, 620.0 - 74.0);

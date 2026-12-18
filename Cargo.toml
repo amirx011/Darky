@@ -13,3 +13,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# glyphon 0.12's WGSL marks its position output `@invariant`, which naga 30
+# translates to an illegal `invariant gl_FragCoord;` in OpenGL ES fragment
+# shaders (Android). The local copy drops that optional attribute.
+[patch.crates-io]
+glyphon = { path = "vendor/glyphon" }

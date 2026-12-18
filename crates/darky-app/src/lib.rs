@@ -1,0 +1,6144 @@
+//! Darky — native GPU terminal app (winit + wgpu + darky-term).
+
+#[cfg(target_os = "android")]
+mod android;
+mod appearance;
+mod i18n;
+mod integrations;
+mod ui;
+
+#[cfg(not(target_os = "android"))]
+use arboard::Clipboard;
+
+#[cfg(target_os = "android")]
+struct Clipboard;
+
+#[cfg(target_os = "android")]
+impl Clipboard {
+    fn new() -> Result<Self, String> {
+        Ok(Self)
+    }
+    fn set_text(&mut self, text: String) -> Result<(), String> {
+        android::clipboard_store(&text);
+        Ok(())
+    }
+    fn get_text(&mut self) -> Result<String, String> {
+        android::clipboard_load().ok_or_else(|| "clipboard unavailable".to_string())
+    }
+}
+use darky_core::config as app_config;
+use darky_core::pty::{PtyEvent, PtyManager};
+use darky_render::theme::{is_valid_mode, resolve_theme, COLOR_THEMES};
+use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
+use darky_term::terminal::{
+    KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END,
+    KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT,
+    KITTY_KEY_LEFT, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP, KITTY_KEY_RIGHT, KITTY_KEY_TAB,
+    KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
+};
+use darky_term::{
+    CursorShape, Image, KeyEventType, KeyInput, MouseEncoding, MouseMode, Rgb, Terminal,
+};
+use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use ui::{
+    compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
+    MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplashInfo,
+    SplitHandleUi, UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
+};
+use winit::application::ApplicationHandler;
+use winit::cursor::{Cursor as WindowCursor, CursorIcon};
+use winit::data_transfer::TypeHint;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use winit::event::{
+    ButtonSource, ElementState, FingerId, Ime, KeyEvent, MouseButton, MouseScrollDelta,
+    PointerSource, WindowEvent,
+};
+use winit::event_loop::{
+    ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy,
+};
+use winit::icon::{Icon, RgbaIcon};
+use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{ResizeDirection, Window, WindowAttributes, WindowId};
+
+const SCROLLBACK_LINES: usize = 10_000;
+
+/// Text selection. `anchor`/`head` are `(row, col)` with rows in absolute
+/// `Terminal::scrolled_lines` coordinates, so they survive scrolling and
+/// scrollback trimming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+}
+
+impl Selection {
+    pub fn normalized(self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+pub struct TabInfo<'a> {
+    pub title: &'a str,
+    pub cwd: &'a str,
+}
+
+type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
+type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
+type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
+
+/// Pixels scrolled per wheel notch in the settings panel.
+const SETTINGS_WHEEL_STEP: f32 = 96.0;
+
+/// Next scroll offset for the settings panel. Kept pure so the speed and
+/// clamping rules are covered by unit tests.
+fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) -> f32 {
+    (current - delta_lines * SETTINGS_WHEEL_STEP * scale).clamp(0.0, max.max(0.0))
+}
+
+struct Tab {
+    id: usize,
+    /// Tab strip group this pane belongs to (split panes share a group).
+    group: usize,
+    terminal: Terminal,
+    pty: Option<u32>,
+    exited: bool,
+    title: String,
+    cwd: String,
+    selection: Option<Selection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitAxis {
+    Columns,
+    Rows,
+}
+
+#[derive(Clone, Debug)]
+enum SplitNode {
+    Leaf {
+        tab: usize,
+    },
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    fn contains(&self, tab: usize) -> bool {
+        match self {
+            SplitNode::Leaf { tab: t } => *t == tab,
+            SplitNode::Split { first, second, .. } => first.contains(tab) || second.contains(tab),
+        }
+    }
+
+    fn collect(
+        &self,
+        area: Rect,
+        gap: f32,
+        rects: &mut Vec<(usize, Rect)>,
+        handles: &mut Vec<SplitHandleUi>,
+        path: Vec<bool>,
+    ) {
+        match self {
+            SplitNode::Leaf { tab } => rects.push((*tab, area)),
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let ratio = ratio.clamp(0.1, 0.9);
+                let (a, b, divider) = match axis {
+                    SplitAxis::Columns => {
+                        let first_w = ((area.w - gap) * ratio).max(1.0);
+                        let second_w = (area.w - gap - first_w).max(1.0);
+                        (
+                            Rect::new(area.x, area.y, first_w, area.h),
+                            Rect::new(area.x + first_w + gap, area.y, second_w, area.h),
+                            Rect::new(area.x + first_w, area.y, gap, area.h),
+                        )
+                    }
+                    SplitAxis::Rows => {
+                        let first_h = ((area.h - gap) * ratio).max(1.0);
+                        let second_h = (area.h - gap - first_h).max(1.0);
+                        (
+                            Rect::new(area.x, area.y, area.w, first_h),
+                            Rect::new(area.x, area.y + first_h + gap, area.w, second_h),
+                            Rect::new(area.x, area.y + first_h, area.w, gap),
+                        )
+                    }
+                };
+                handles.push(SplitHandleUi {
+                    path: path.clone(),
+                    columns: *axis == SplitAxis::Columns,
+                    area,
+                    rect: divider,
+                });
+                let mut first_path = path.clone();
+                first_path.push(false);
+                first.collect(a, gap, rects, handles, first_path);
+                let mut second_path = path;
+                second_path.push(true);
+                second.collect(b, gap, rects, handles, second_path);
+            }
+        }
+    }
+
+    fn replace_leaf(&mut self, tab: usize, replacement: SplitNode) -> bool {
+        match self {
+            SplitNode::Leaf { tab: t } => {
+                if *t == tab {
+                    *self = replacement;
+                    true
+                } else {
+                    false
+                }
+            }
+            SplitNode::Split { first, second, .. } => {
+                first.replace_leaf(tab, replacement.clone())
+                    || second.replace_leaf(tab, replacement)
+            }
+        }
+    }
+
+    fn remove_tab(self, tab: usize) -> Option<SplitNode> {
+        match self {
+            SplitNode::Leaf { tab: t } => {
+                if t == tab {
+                    None
+                } else {
+                    Some(SplitNode::Leaf { tab: t })
+                }
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match (first.remove_tab(tab), second.remove_tab(tab)) {
+                (Some(a), Some(b)) => Some(SplitNode::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn set_ratio(&mut self, path: &[bool], ratio: f32) {
+        let Some((&head, tail)) = path.split_first() else {
+            if let SplitNode::Split { ratio: r, .. } = self {
+                *r = ratio.clamp(0.1, 0.9);
+            }
+            return;
+        };
+        if let SplitNode::Split { first, second, .. } = self {
+            if head {
+                second.set_ratio(tail, ratio);
+            } else {
+                first.set_ratio(tail, ratio);
+            }
+        }
+    }
+
+    fn leaf_tabs(&self, out: &mut Vec<usize>) {
+        match self {
+            SplitNode::Leaf { tab } => out.push(*tab),
+            SplitNode::Split { first, second, .. } => {
+                first.leaf_tabs(out);
+                second.leaf_tabs(out);
+            }
+        }
+    }
+
+    fn to_json(&self, tab_ids: &[usize]) -> serde_json::Value {
+        match self {
+            SplitNode::Leaf { tab } => {
+                let index = tab_ids.iter().position(|id| id == tab).unwrap_or(0);
+                serde_json::json!({ "leaf": index })
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => serde_json::json!({
+                "axis": if *axis == SplitAxis::Columns { "columns" } else { "rows" },
+                "ratio": ratio,
+                "first": first.to_json(tab_ids),
+                "second": second.to_json(tab_ids),
+            }),
+        }
+    }
+
+    fn from_json(value: &serde_json::Value, tab_ids: &[usize]) -> Option<SplitNode> {
+        let obj = value.as_object()?;
+        if let Some(index) = obj.get("leaf").and_then(|v| v.as_u64()) {
+            let tab = *tab_ids.get(index as usize)?;
+            return Some(SplitNode::Leaf { tab });
+        }
+        let axis = match obj.get("axis").and_then(|v| v.as_str())? {
+            "columns" => SplitAxis::Columns,
+            "rows" => SplitAxis::Rows,
+            _ => return None,
+        };
+        let ratio = obj.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+        let first = Box::new(SplitNode::from_json(obj.get("first")?, tab_ids)?);
+        let second = Box::new(SplitNode::from_json(obj.get("second")?, tab_ids)?);
+        Some(SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        })
+    }
+}
+
+struct PendingGroup<'a> {
+    cwds: Vec<Option<String>>,
+    active: usize,
+    split: Option<&'a serde_json::Value>,
+}
+
+#[derive(Clone)]
+struct SplitDrag {
+    path: Vec<bool>,
+    axis: SplitAxis,
+    area: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct PaletteCmd {
+    id: &'static str,
+    label: &'static str,
+}
+
+struct Gpu {
+    _instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    transparent: bool,
+}
+
+struct SplashState {
+    start: Instant,
+    dismiss_at: Option<Instant>,
+    alpha_at_dismiss: f32,
+}
+
+impl SplashState {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            dismiss_at: None,
+            alpha_at_dismiss: 1.0,
+        }
+    }
+
+    fn alpha(&self, now: Instant) -> Option<f32> {
+        if let Some(dismiss) = self.dismiss_at {
+            let t = now.saturating_duration_since(dismiss).as_secs_f32();
+            let alpha = self.alpha_at_dismiss * (1.0 - t / 0.28);
+            if alpha <= 0.0 {
+                None
+            } else {
+                Some(alpha.clamp(0.0, 1.0))
+            }
+        } else {
+            let t = now.saturating_duration_since(self.start).as_secs_f32();
+            if t >= 2.2 {
+                return None;
+            }
+            let enter = (t / 0.22).clamp(0.0, 1.0);
+            let exit = ((2.2 - t) / 0.30).clamp(0.0, 1.0);
+            Some(enter.min(exit))
+        }
+    }
+}
+
+struct App {
+    proxy: EventLoopProxy,
+    presets: PresetFile,
+    config: Config,
+    /// Latest desktop colour-scheme preference; `None` means unknown (dark).
+    system_light: Option<bool>,
+    appearance: appearance::SystemAppearance,
+    lang: Lang,
+    ui: UiState,
+    measure: MeasureCache,
+    scene: Scene,
+    pty: Arc<PtyManager>,
+    pty_events: PtyQueue,
+    shell_install_slot: ShellInstallSlot,
+    starship_install_slot: StarshipInstallSlot,
+    starship_installing: bool,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: usize,
+    window: Option<Arc<dyn Window>>,
+    window_id: Option<WindowId>,
+    gpu: Option<Gpu>,
+    renderer: Option<Renderer>,
+    logos: Vec<Image>,
+    splash: Option<SplashState>,
+    clipboard: Option<Clipboard>,
+    modifiers: ModifiersState,
+    save_deadline: Option<Instant>,
+    save_dirty: bool,
+    sync_started: Option<Instant>,
+    next_cwd_poll: Instant,
+    last_input: Instant,
+    last_drawn_blink_phase: bool,
+    selection_drag: bool,
+    mouse_button_down: Option<u8>,
+    last_mouse_cell: Option<(usize, usize)>,
+    last_click: Option<(Instant, (usize, usize), u8)>,
+    last_topbar_click: Option<Instant>,
+    last_cols: usize,
+    last_rows: usize,
+    last_cell_px: (u32, u32),
+    /// System-bar bottom inset observed while the IME was hidden (Android).
+    #[cfg(target_os = "android")]
+    ime_base_bottom: Option<f32>,
+    /// Fractional rows left over from touchpad / smooth wheel scrolling.
+    scroll_remainder: f32,
+    config_stamp: Option<(SystemTime, u64)>,
+    next_config_poll: Instant,
+    // Stage 3 state: panes, search, palette, paste guard.
+    split_trees: BTreeMap<usize, SplitNode>,
+    next_group_id: usize,
+    group_focus: BTreeMap<usize, usize>,
+    split_drag: Option<SplitDrag>,
+    last_panes: Vec<(usize, Rect)>,
+    last_handles: Vec<SplitHandleUi>,
+    last_term_area: Rect,
+    last_pad: f32,
+    search_open: bool,
+    search_query: String,
+    search_case: bool,
+    search_regex: bool,
+    search_matches: Vec<SearchMatch>,
+    search_current: usize,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    palette_filtered: Vec<PaletteCmd>,
+    pending_paste: Option<String>,
+    dnd_fetch: Option<AsyncRequestSerial>,
+    drop_state: DropState,
+    /// Active single-finger touch gesture (Android).
+    touch: Option<TouchGesture>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchMode {
+    Tap,
+    Scroll,
+    Select,
+}
+
+#[derive(Clone, Debug)]
+struct TouchGesture {
+    finger: FingerId,
+    start: (f32, f32),
+    last: (f32, f32),
+    moved: bool,
+    mode: TouchMode,
+    cell: Option<(usize, usize)>,
+    anchor: Option<(usize, usize)>,
+    /// Drag started on a scrollable settings/panel surface rather than the terminal.
+    panel: bool,
+}
+
+/// Pending drag-and-drop payload. Data prefetched on `DragEntered` stays
+/// pending until `DragDropped`; a data transfer that arrives after the drop
+/// is delivered immediately.
+#[derive(Default)]
+struct DropState {
+    pending: Option<Vec<String>>,
+    dropped: bool,
+}
+
+impl DropState {
+    fn enter(&mut self) {
+        self.pending = None;
+        self.dropped = false;
+    }
+
+    fn drop_pending(&mut self) -> Option<Vec<String>> {
+        self.dropped = true;
+        self.pending.take()
+    }
+
+    fn leave(&mut self) {
+        self.pending = None;
+        self.dropped = false;
+    }
+
+    fn data(&mut self, paths: Vec<String>) -> Option<Vec<String>> {
+        if self.dropped {
+            Some(paths)
+        } else {
+            self.pending = Some(paths);
+            None
+        }
+    }
+}
+
+fn new_tab_size(
+    active: Option<(usize, usize)>,
+    last_cols: usize,
+    last_rows: usize,
+) -> (usize, usize) {
+    let (cols, rows) = active.unwrap_or((last_cols, last_rows));
+    (cols.max(2), rows.max(2))
+}
+
+fn split_pane_size(cols: usize, rows: usize, axis: SplitAxis) -> (usize, usize) {
+    let cols = cols.max(4);
+    let rows = rows.max(4);
+    match axis {
+        SplitAxis::Columns => ((cols / 2).max(2), rows),
+        SplitAxis::Rows => (cols, (rows / 2).max(2)),
+    }
+}
+
+fn config_stamp() -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(app_config::config_path()).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn effective_mono(config: &Config) -> String {
+    let name = config.font_family.trim();
+    if name.is_empty() {
+        "monospace".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn cursor_shape_from_config(style: &str) -> CursorShape {
+    match style {
+        "bar" => CursorShape::Bar,
+        "underline" => CursorShape::Underline,
+        _ => CursorShape::Block,
+    }
+}
+
+fn theme_rgb(hex: &str) -> Rgb {
+    hex_to_rgb(hex)
+}
+
+fn directory_title(path: &str) -> String {
+    let clean = path.trim_end_matches(['/', '\\']);
+    if clean.is_empty() {
+        return "/".to_string();
+    }
+    clean
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string()
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[0], px[0], px[1]])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+fn logo_image(id: u32, bytes: &[u8]) -> Option<Image> {
+    let (width, height, pixels) = decode_png_rgba(bytes)?;
+    Some(Image {
+        id,
+        width,
+        height,
+        generation: 0,
+        pixels,
+    })
+}
+
+fn window_icon() -> Option<Icon> {
+    let (width, height, rgba) =
+        decode_png_rgba(include_bytes!("../../../assets/icons/128x128.png"))?;
+    let icon: Icon = RgbaIcon::new(rgba, width, height).ok()?.into();
+    Some(icon)
+}
+
+impl App {
+    fn new(proxy: EventLoopProxy) -> Self {
+        let presets = presets();
+        let raw = app_config::load_config();
+        let config = raw
+            .as_deref()
+            .map(|raw| Config::from_json(raw, &presets))
+            .unwrap_or_else(|| Config::defaults(&presets));
+        let system_light = appearance::detect_system_light();
+        let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
+        let lang = detect_lang();
+        let now = Instant::now();
+        let config_stamp = config_stamp();
+
+        let splash = if config.show_splash {
+            Some(SplashState::new(now))
+        } else {
+            None
+        };
+        let save_dirty = false;
+
+        let ui = UiState::default();
+
+        let mut logos = Vec::new();
+        if let Some(img) = logo_image(
+            LOGO_SMALL_ID,
+            include_bytes!("../../../assets/icons/128x128.png"),
+        ) {
+            logos.push(img);
+        }
+        if let Some(img) = logo_image(
+            LOGO_BIG_ID,
+            include_bytes!("../../../assets/icons/512x512.png"),
+        ) {
+            logos.push(img);
+        }
+
+        Self {
+            proxy,
+            presets,
+            config,
+            system_light,
+            appearance,
+            lang,
+            ui,
+            measure: MeasureCache::default(),
+            scene: Scene::new(),
+            pty: Arc::new(PtyManager::new()),
+            pty_events: Arc::new(Mutex::new(VecDeque::new())),
+            shell_install_slot: Arc::new(Mutex::new(None)),
+            starship_install_slot: Arc::new(Mutex::new(None)),
+            starship_installing: false,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 0,
+            window: None,
+            window_id: None,
+            gpu: None,
+            renderer: None,
+            logos,
+            splash,
+            clipboard: Clipboard::new().ok(),
+            modifiers: ModifiersState::empty(),
+            save_deadline: if save_dirty {
+                Some(now + Duration::from_millis(150))
+            } else {
+                None
+            },
+            save_dirty,
+            sync_started: None,
+            next_cwd_poll: now + Duration::from_millis(450),
+            last_input: now,
+            last_drawn_blink_phase: true,
+            selection_drag: false,
+            mouse_button_down: None,
+            last_mouse_cell: None,
+            last_click: None,
+            last_topbar_click: None,
+            last_cols: 80,
+            last_rows: 24,
+            last_cell_px: (8, 16),
+            #[cfg(target_os = "android")]
+            ime_base_bottom: None,
+            scroll_remainder: 0.0,
+            config_stamp,
+            next_config_poll: now + Duration::from_millis(500),
+            split_trees: BTreeMap::new(),
+            next_group_id: 1,
+            group_focus: BTreeMap::new(),
+            split_drag: None,
+            last_panes: Vec::new(),
+            last_handles: Vec::new(),
+            last_term_area: Rect::new(0.0, 0.0, 1.0, 1.0),
+            last_pad: 0.0,
+            search_open: false,
+            search_query: String::new(),
+            search_case: false,
+            search_regex: false,
+            search_matches: Vec::new(),
+            search_current: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_filtered: Vec::new(),
+            pending_paste: None,
+            dnd_fetch: None,
+            drop_state: DropState::default(),
+            touch: None,
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn schedule_save(&mut self) {
+        self.save_dirty = true;
+        self.save_deadline = Some(Instant::now() + Duration::from_millis(250));
+    }
+
+    fn flush_save(&mut self) {
+        if !self.save_dirty {
+            return;
+        }
+        self.save_dirty = false;
+        self.save_deadline = None;
+        let existing = app_config::load_config();
+        let json = self.config.to_json_merged(existing.as_deref());
+        if let Err(err) = app_config::save_config(&json) {
+            eprintln!("darky: could not save config: {err}");
+        }
+        self.config_stamp = config_stamp();
+    }
+
+    /// Pick up edits to `config.json` (manual or from `darky-theme`) without
+    /// restarting the app.
+    fn poll_config(&mut self, now: Instant) -> bool {
+        if now < self.next_config_poll {
+            return false;
+        }
+        self.next_config_poll = now + Duration::from_millis(500);
+        if self.save_dirty {
+            return false;
+        }
+        let stamp = config_stamp();
+        if stamp == self.config_stamp {
+            return false;
+        }
+        self.config_stamp = stamp;
+        let Some(raw) = app_config::load_config() else {
+            return false;
+        };
+        self.config = Config::from_json(&raw, &self.presets);
+        self.apply_config();
+        true
+    }
+
+    fn blink_on(&self, now: Instant) -> bool {
+        let term_blink = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.cursor_blink)
+            .unwrap_or(true);
+        if !self.config.cursor_blink || !term_blink {
+            return true;
+        }
+        let elapsed = now.saturating_duration_since(self.last_input).as_millis() as u64;
+        (elapsed / 530).is_multiple_of(2)
+    }
+
+    fn clipboard_store(&mut self, text: String) {
+        if self.clipboard.is_none() {
+            self.clipboard = Clipboard::new().ok();
+        }
+        if let Some(clipboard) = &mut self.clipboard {
+            if let Err(err) = clipboard.set_text(text) {
+                eprintln!("darky: clipboard write failed: {err}");
+            }
+        }
+    }
+
+    fn clipboard_fetch(&mut self) -> Option<String> {
+        if self.clipboard.is_none() {
+            self.clipboard = Clipboard::new().ok();
+        }
+        self.clipboard.as_mut().and_then(|cb| cb.get_text().ok())
+    }
+
+    fn apply_config(&mut self) {
+        let mono = effective_mono(&self.config);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.mono_family = mono;
+        }
+        let theme = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        )
+        .cloned();
+        if let Some(theme) = theme {
+            let fg = theme_rgb(&theme.foreground);
+            let bg = theme_rgb(&theme.background);
+            let cursor = theme_rgb(&theme.cursor);
+            let mut palette = [bg; 16];
+            for (i, color) in theme.palette.iter().take(16).enumerate() {
+                palette[i] = theme_rgb(color);
+            }
+            let shape = cursor_shape_from_config(&self.config.cursor_style);
+            for tab in &mut self.tabs {
+                tab.terminal
+                    .set_theme_colors(fg, bg, cursor, palette, theme.light);
+                tab.terminal.cursor_shape = shape;
+                tab.terminal.default_cursor_shape = shape;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn add_tab(&mut self) {
+        let (cols, rows) = new_tab_size(
+            self.tabs
+                .get(self.active)
+                .map(|tab| (tab.terminal.cols, tab.terminal.rows)),
+            self.last_cols,
+            self.last_rows,
+        );
+        let group = self.next_group_id;
+        self.next_group_id += 1;
+        if self.add_tab_at(None, cols, rows, group, true).is_some() {
+            self.save_session();
+            self.request_redraw();
+        }
+    }
+
+    /// Create a pane positioned at `cwd` (or the initial directory) with its
+    /// own PTY inside `group`. When `select` is false the caller decides
+    /// which pane is active.
+    fn add_tab_at(
+        &mut self,
+        cwd: Option<&str>,
+        cols: usize,
+        rows: usize,
+        group: usize,
+        select: bool,
+    ) -> Option<usize> {
+        self.next_tab_id += 1;
+        let tab_id = self.next_tab_id;
+        let initial_cwd = PtyManager::initial_cwd(cwd);
+        let title = directory_title(&initial_cwd);
+        let mut terminal = Terminal::new(cols, rows, SCROLLBACK_LINES);
+        terminal.cwd = Some(initial_cwd.clone());
+        terminal.cell_px = self.last_cell_px;
+        terminal.screen_px = (
+            (cols as f32 * self.last_cell_px.0 as f32).round() as u32,
+            (rows as f32 * self.last_cell_px.1 as f32).round() as u32,
+        );
+        let (pixel_w, pixel_h) = terminal.screen_px;
+
+        let shell = {
+            let value = self.config.shell.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+
+        let light_theme = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        )
+        .is_some_and(|t| t.light);
+        let queued = Arc::clone(&self.pty_events);
+        let proxy = self.proxy.clone();
+        let pty_id = match self.pty.spawn(
+            shell,
+            Some(initial_cwd.clone()),
+            cols as u16,
+            rows as u16,
+            pixel_w.min(u16::MAX as u32) as u16,
+            pixel_h.min(u16::MAX as u32) as u16,
+            light_theme,
+            move |event| {
+                if let Ok(mut queue) = queued.lock() {
+                    queue.push_back((tab_id, event));
+                }
+                // Back-pressure: let the kernel buffer fill so the child slows down.
+                while queued.lock().map(|q| q.len() > 256).unwrap_or(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                proxy.wake_up();
+            },
+        ) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                let message = format!(
+                    "\r\n\x1b[31m{}{}\x1b[0m\r\n",
+                    messages(self.lang).could_not_start_shell,
+                    err
+                );
+                terminal.feed(message.as_bytes());
+                None
+            }
+        };
+        // A spawn failure is shown as an in-terminal error and keeps the tab
+        // open; only a real shell exit event marks the tab exited (close-on-exit).
+        let exited = false;
+
+        let tab = Tab {
+            id: tab_id,
+            group,
+            terminal,
+            pty: pty_id,
+            exited,
+            title,
+            cwd: initial_cwd,
+            selection: None,
+        };
+        self.tabs.push(tab);
+        let index = self.tabs.len() - 1;
+        if select {
+            self.active = index;
+        }
+        self.group_focus.entry(group).or_insert(tab_id);
+        if select {
+            self.group_focus.insert(group, tab_id);
+        }
+        self.apply_config();
+        Some(index)
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(index);
+        let tab_id = tab.id;
+        let group = tab.group;
+        if let Some(id) = tab.pty {
+            let _ = self.pty.close(id);
+        }
+        let group_remaining: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group == group)
+            .map(|t| t.id)
+            .collect();
+        if let Some(tree) = self.split_trees.remove(&group) {
+            match tree.remove_tab(tab_id) {
+                Some(node @ SplitNode::Split { .. }) if group_remaining.len() > 1 => {
+                    self.split_trees.insert(group, node);
+                }
+                _ => {}
+            }
+        }
+        if group_remaining.is_empty() {
+            self.group_focus.remove(&group);
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.flush_save();
+            self.save_session();
+            return;
+        }
+        if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
+            let remembered = self
+                .group_focus
+                .get(&group)
+                .copied()
+                .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+            self.active = remembered
+                .or_else(|| self.tabs.iter().position(|t| t.group == group))
+                .unwrap_or(index.min(self.tabs.len() - 1));
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.group_focus.insert(tab.group, tab.id);
+        }
+        self.selection_drag = false;
+        self.split_drag = None;
+        if self.search_open {
+            self.recompute_search();
+        }
+        self.save_session();
+        self.request_redraw();
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            let group = self.tabs[index].group;
+            let id = self.tabs[index].id;
+            self.group_focus.insert(group, id);
+            if self.active != index {
+                self.active = index;
+                self.selection_drag = false;
+                self.mouse_button_down = None;
+                self.last_input = Instant::now();
+                if self.search_open {
+                    self.recompute_search();
+                }
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Group ids in the order their first pane was opened.
+    fn group_ids(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            if !out.contains(&tab.group) {
+                out.push(tab.group);
+            }
+        }
+        out
+    }
+
+    fn active_group(&self) -> Option<usize> {
+        self.tabs.get(self.active).map(|tab| tab.group)
+    }
+
+    fn group_rep_index(&self, groups: &[usize], group_pos: usize) -> Option<usize> {
+        let group = *groups.get(group_pos)?;
+        if self.active_group() == Some(group) {
+            return Some(self.active);
+        }
+        let remembered = self.group_focus.get(&group).copied().and_then(|id| {
+            self.tabs
+                .iter()
+                .position(|t| t.id == id && t.group == group)
+        });
+        remembered.or_else(|| self.tabs.iter().position(|t| t.group == group))
+    }
+
+    fn select_group(&mut self, group_pos: usize) {
+        let groups = self.group_ids();
+        let Some(index) = self.group_rep_index(&groups, group_pos) else {
+            return;
+        };
+        if index != self.active {
+            self.select_tab(index);
+        }
+    }
+
+    fn close_group_at(&mut self, group_pos: usize) {
+        let groups = self.group_ids();
+        let Some(group) = groups.get(group_pos).copied() else {
+            return;
+        };
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, tab)| tab.group == group)
+            .map(|(index, _)| index)
+            .collect();
+        for index in indices {
+            self.close_tab(index);
+        }
+    }
+
+    fn send_active(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let pty = Arc::clone(&self.pty);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(id) = tab.pty {
+                if let Err(err) = pty.write_bytes(id, data) {
+                    eprintln!("darky: write failed: {err}");
+                }
+            }
+        }
+    }
+
+    fn process_tab_effects(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let responses = tab.terminal.take_responses();
+        let clipboard_requests = tab.terminal.take_clipboard_requests();
+        let _bell = tab.terminal.take_bell();
+        if !responses.is_empty() {
+            if let Some(pid) = tab.pty {
+                let _ = self.pty.write_bytes(pid, &responses);
+            }
+        }
+        if let Some(cwd) = tab.terminal.cwd.take() {
+            if !cwd.is_empty() && cwd != tab.cwd {
+                tab.cwd = cwd;
+                tab.title = directory_title(&tab.cwd);
+            }
+        }
+        for text in osc52_texts(clipboard_requests, self.config.allow_osc52) {
+            self.clipboard_store(text);
+        }
+    }
+
+    fn drain_pty_events(&mut self) {
+        let events: Vec<(usize, PtyEvent)> = match self.pty_events.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let lang = self.lang;
+        for (tab_id, event) in events {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                continue;
+            };
+            match event {
+                PtyEvent::Data { data } => {
+                    let term = &mut self.tabs[index].terminal;
+                    let (offset_before, pushed_before) = (term.scroll_offset, term.scrolled_lines);
+                    term.feed(&data);
+                    restore_scroll_after_feed(term, offset_before, pushed_before);
+                    self.process_tab_effects(index);
+                }
+                PtyEvent::Exit { code } => {
+                    let code =
+                        code.or_else(|| self.tabs[index].pty.and_then(|id| self.pty.exit_code(id)));
+                    let suffix = match code {
+                        Some(code) => format!(" ({})", fmt_num(lang, &code.to_string())),
+                        None => String::new(),
+                    };
+                    let message = format!(
+                        "\r\n\x1b[2m[{}{}]\x1b[0m\r\n",
+                        messages(lang).process_exited,
+                        suffix
+                    );
+                    let pty_id = {
+                        let tab = &mut self.tabs[index];
+                        tab.exited = true;
+                        tab.terminal.feed(message.as_bytes());
+                        tab.pty.take()
+                    };
+                    if let Some(id) = pty_id {
+                        let _ = self.pty.close(id);
+                    }
+                    self.process_tab_effects(index);
+                }
+                PtyEvent::Error { message } => {
+                    let text = format!("\r\n\x1b[31m{}\x1b[0m\r\n", message);
+                    self.tabs[index].terminal.feed(text.as_bytes());
+                    self.process_tab_effects(index);
+                }
+            }
+        }
+        if self.config.close_on_exit {
+            let mut closed = false;
+            for index in (0..self.tabs.len()).rev() {
+                if self.tabs[index].exited {
+                    self.close_tab(index);
+                    closed = true;
+                }
+            }
+            if closed {
+                self.request_redraw();
+                return;
+            }
+        }
+        self.last_input = now;
+        let holding = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.terminal.synchronized_output);
+        if holding {
+            let started = *self.sync_started.get_or_insert(now);
+            if now.saturating_duration_since(started) > Duration::from_millis(150) {
+                self.request_redraw();
+            }
+        } else {
+            self.sync_started = None;
+            self.request_redraw();
+        }
+    }
+
+    fn poll_cwds(&mut self) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if let Some(pty_id) = tab.pty {
+                if let Ok(cwd) = self.pty.cwd(pty_id) {
+                    if !cwd.is_empty() && cwd != tab.cwd {
+                        tab.cwd = cwd;
+                        tab.title = directory_title(&tab.cwd);
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(cwd) = tab.terminal.cwd.take() {
+                if !cwd.is_empty() && cwd != tab.cwd {
+                    tab.cwd = cwd;
+                    tab.title = directory_title(&tab.cwd);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn compute_pane_rects(&mut self, term_area: Rect, scale: f32) -> Vec<(usize, Rect)> {
+        let gap = 2.0 * scale;
+        if let Some(active_tab) = self.tabs.get(self.active) {
+            if let Some(tree) = self.split_trees.get(&active_tab.group) {
+                if tree.contains(active_tab.id) {
+                    let mut rects = Vec::new();
+                    let mut handles = Vec::new();
+                    tree.collect(term_area, gap, &mut rects, &mut handles, Vec::new());
+                    self.last_handles = handles;
+                    return rects;
+                }
+            }
+        }
+        self.last_handles.clear();
+        self.tabs
+            .get(self.active)
+            .map(|tab| vec![(tab.id, term_area)])
+            .unwrap_or_default()
+    }
+
+    fn resize_panes(
+        &mut self,
+        panes: &[(usize, Rect)],
+        layout: &Layout,
+    ) -> Option<(Rect, usize, usize)> {
+        let cell_w = layout.cell_w.max(1.0);
+        let cell_h = layout.cell_h.max(1.0);
+        let pad = layout.pad;
+        let cell_px = (
+            layout.cell_w.round().max(1.0) as u32,
+            layout.cell_h.round().max(1.0) as u32,
+        );
+        let mut active_geom = None;
+        for &(tab_id, rect) in panes {
+            let cols = (((rect.w - 2.0 * pad).max(cell_w)) / cell_w)
+                .floor()
+                .max(1.0) as usize;
+            let rows = (((rect.h - 2.0 * pad).max(cell_h)) / cell_h)
+                .floor()
+                .max(1.0) as usize;
+            let screen_px = (
+                (cols as f32 * cell_w).round() as u32,
+                (rows as f32 * cell_h).round() as u32,
+            );
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                continue;
+            };
+            let tab = &mut self.tabs[index];
+            let dims_changed = tab.terminal.cols != cols || tab.terminal.rows != rows;
+            let px_changed = tab.terminal.screen_px != screen_px || tab.terminal.cell_px != cell_px;
+            tab.terminal.cell_px = cell_px;
+            tab.terminal.screen_px = screen_px;
+            if dims_changed {
+                tab.terminal.resize(cols, rows);
+            }
+            let pty_id = if dims_changed || px_changed {
+                tab.pty
+            } else {
+                None
+            };
+            if let Some(pty_id) = pty_id {
+                let _ = self.pty.resize(
+                    pty_id,
+                    cols as u16,
+                    rows as u16,
+                    screen_px.0.min(u16::MAX as u32) as u16,
+                    screen_px.1.min(u16::MAX as u32) as u16,
+                );
+            }
+            if index == self.active {
+                active_geom = Some((rect, cols, rows));
+            }
+        }
+        active_geom
+    }
+
+    fn selection_text(&self, tab: &Tab) -> Option<String> {
+        selection_text_for(&tab.terminal, tab.selection)
+    }
+
+    fn copy_selection(&mut self) {
+        let text = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| self.selection_text(tab));
+        if let Some(text) = text {
+            self.clipboard_store(text);
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.selection = None;
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn paste_into_terminal(&mut self) {
+        let Some(text) = self.clipboard_fetch() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.bracketed_paste);
+        if self.config.confirm_paste && is_unsafe_paste(&text, bracketed) {
+            self.pending_paste = Some(text);
+            self.request_redraw();
+            return;
+        }
+        self.paste_text(&text);
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        let normalized = normalize_paste(text);
+        let bracketed = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.bracketed_paste);
+        let mut bytes = Vec::new();
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[200~");
+        }
+        bytes.extend_from_slice(normalized.as_bytes());
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[201~");
+        }
+        self.send_active(&bytes);
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        self.request_redraw();
+    }
+
+    fn confirm_paste(&mut self) {
+        if let Some(text) = self.pending_paste.take() {
+            self.paste_text(&text);
+        }
+        self.request_redraw();
+    }
+
+    fn cancel_paste(&mut self) {
+        self.pending_paste = None;
+        self.request_redraw();
+    }
+
+    fn action_pressed(&self, action: &str, binding: &str) -> bool {
+        if binding.is_empty() {
+            return false;
+        }
+        let Some(value) = self.config.keybindings.get(action) else {
+            return false;
+        };
+        let configured = normalize_shortcut(value);
+        if configured == binding {
+            return true;
+        }
+        // Ctrl++ is typed as Ctrl+Shift+= on most layouts; treat it as the
+        // same zoom shortcut as Ctrl+=.
+        action == "zoom_in" && canonical_plus(&configured) == canonical_plus(binding)
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        let next = size.round().clamp(10.0, 22.0);
+        if (self.config.font_size - next).abs() > f32::EPSILON {
+            self.config.font_size = next;
+            self.apply_config();
+            self.schedule_save();
+        }
+    }
+
+    fn zoom_font(&mut self, delta: f32) {
+        self.set_font_size(self.config.font_size + delta);
+    }
+
+    fn drop_paths(&mut self, paths: Vec<String>) {
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| !path.is_empty() && !path.contains('\0'))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        for path in paths {
+            text.push_str(&shell_quote_path(std::path::Path::new(&path)));
+            text.push(' ');
+        }
+        self.paste_text(&text);
+    }
+
+    fn clear_scrollback(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.terminal.feed(b"\x1b[3J");
+            tab.terminal.scroll_offset = 0;
+            tab.selection = None;
+        }
+        if self.search_open {
+            self.recompute_search();
+        }
+        self.request_redraw();
+    }
+
+    fn recompute_search(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_current = 0;
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        self.search_matches = search_terminal(
+            &tab.terminal,
+            &self.search_query,
+            self.search_case,
+            self.search_regex,
+        );
+        // Start at the most recent match (closest to the prompt).
+        self.search_current = self.search_matches.len().saturating_sub(1);
+        if !self.search_matches.is_empty() {
+            self.jump_to_search_match();
+        }
+    }
+
+    fn jump_to_search_match(&mut self) {
+        let Some(m) = self
+            .search_matches
+            .get(self.search_current)
+            .copied()
+            .or_else(|| self.search_matches.first().copied())
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let term = &mut tab.terminal;
+            if term.alt_active() {
+                term.scroll_offset = 0;
+            } else {
+                let rows = term.rows.max(1) as u64;
+                let want_top = m.abs_row.saturating_sub(rows / 2);
+                let offset = term.scrolled_lines.saturating_sub(want_top);
+                let offset = (offset as usize).min(term.max_scroll_offset());
+                term.scroll_offset = offset;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let n = self.search_matches.len();
+        self.search_current = if forward {
+            (self.search_current + 1) % n
+        } else {
+            (self.search_current + n - 1) % n
+        };
+        self.jump_to_search_match();
+    }
+
+    fn toggle_search(&mut self) {
+        self.search_open = !self.search_open;
+        self.palette_open = false;
+        self.pending_paste = None;
+        if !self.search_open {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.search_current = 0;
+        }
+        self.request_redraw();
+    }
+
+    fn handle_search_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let mods = self.modifiers;
+        let binding = shortcut_name(event, mods);
+        if self.action_pressed("search", &binding) {
+            self.toggle_search();
+            return;
+        }
+        if self.action_pressed("palette", &binding) {
+            self.search_open = false;
+            self.open_palette();
+            return;
+        }
+        if mods.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.search_query.push_str(&filtered);
+                    self.recompute_search();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.toggle_search();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.step_search(!mods.shift_key());
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.search_query.pop().is_some() {
+                    self.recompute_search();
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if mods.control_key() && pk == Some(KeyCode::KeyF) {
+            self.search_case = !self.search_case;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        if mods.alt_key() && pk == Some(KeyCode::KeyR) {
+            self.search_regex = !self.search_regex;
+            self.recompute_search();
+            self.request_redraw();
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.search_query.push_str(&filtered);
+            self.recompute_search();
+            self.request_redraw();
+        }
+    }
+
+    const PALETTE_COMMANDS: [PaletteCmd; 22] = [
+        PaletteCmd {
+            id: "new_tab",
+            label: "New tab",
+        },
+        PaletteCmd {
+            id: "close_pane",
+            label: "Close tab or pane",
+        },
+        PaletteCmd {
+            id: "split_right",
+            label: "Split pane right",
+        },
+        PaletteCmd {
+            id: "split_down",
+            label: "Split pane down",
+        },
+        PaletteCmd {
+            id: "search",
+            label: "Search scrollback",
+        },
+        PaletteCmd {
+            id: "palette",
+            label: "Open command palette",
+        },
+        PaletteCmd {
+            id: "settings",
+            label: "Open settings",
+        },
+        PaletteCmd {
+            id: "clear",
+            label: "Clear scrollback",
+        },
+        PaletteCmd {
+            id: "theme_next",
+            label: "Next theme",
+        },
+        PaletteCmd {
+            id: "theme_prev",
+            label: "Previous theme",
+        },
+        PaletteCmd {
+            id: "zoom_in",
+            label: "Increase font size",
+        },
+        PaletteCmd {
+            id: "zoom_out",
+            label: "Decrease font size",
+        },
+        PaletteCmd {
+            id: "zoom_reset",
+            label: "Reset font size",
+        },
+        PaletteCmd {
+            id: "font_next",
+            label: "Next font family",
+        },
+        PaletteCmd {
+            id: "paste",
+            label: "Paste clipboard",
+        },
+        PaletteCmd {
+            id: "copy",
+            label: "Copy selection",
+        },
+        PaletteCmd {
+            id: "focus_left",
+            label: "Focus pane left",
+        },
+        PaletteCmd {
+            id: "focus_right",
+            label: "Focus pane right",
+        },
+        PaletteCmd {
+            id: "focus_up",
+            label: "Focus pane up",
+        },
+        PaletteCmd {
+            id: "focus_down",
+            label: "Focus pane down",
+        },
+        PaletteCmd {
+            id: "prompt_prev",
+            label: "Jump to previous prompt",
+        },
+        PaletteCmd {
+            id: "prompt_next",
+            label: "Jump to next prompt",
+        },
+    ];
+
+    fn refresh_palette(&mut self) {
+        let needle = self.palette_query.to_lowercase();
+        let lang = self.lang;
+        self.palette_filtered = Self::PALETTE_COMMANDS
+            .iter()
+            .copied()
+            .map(|mut cmd| {
+                if let Some(label) = i18n::palette_label(lang, cmd.id) {
+                    cmd.label = label;
+                }
+                cmd
+            })
+            .filter(|cmd| {
+                needle.is_empty()
+                    || cmd.label.to_lowercase().contains(&needle)
+                    || cmd.id.contains(&needle)
+            })
+            .collect();
+        if self.palette_filtered.is_empty() {
+            self.palette_selected = 0;
+        } else {
+            self.palette_selected = self.palette_selected.min(self.palette_filtered.len() - 1);
+        }
+    }
+
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.search_open = false;
+        self.pending_paste = None;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.refresh_palette();
+        self.request_redraw();
+    }
+
+    fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.request_redraw();
+    }
+
+    fn handle_palette_key(&mut self, event: &KeyEvent) {
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+        let binding = shortcut_name(event, self.modifiers);
+        if self.action_pressed("palette", &binding) {
+            self.close_palette();
+            return;
+        }
+        if self.action_pressed("search", &binding) {
+            self.close_palette();
+            self.toggle_search();
+            return;
+        }
+        if self.modifiers.control_key() && pk == Some(KeyCode::KeyV) {
+            if let Some(text) = self.clipboard_fetch() {
+                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !filtered.is_empty() {
+                    self.palette_query.push_str(&filtered);
+                    self.palette_selected = 0;
+                    self.refresh_palette();
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_palette();
+                return;
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(cmd) = self.palette_filtered.get(self.palette_selected).copied() {
+                    self.close_palette();
+                    self.execute_palette(cmd.id);
+                }
+                return;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if self.palette_query.pop().is_some() {
+                    self.palette_selected = 0;
+                    self.refresh_palette();
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                let n = self.palette_filtered.len();
+                if n > 0 {
+                    self.palette_selected = (self.palette_selected + n - 1) % n;
+                }
+                self.request_redraw();
+                return;
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                let n = self.palette_filtered.len();
+                if n > 0 {
+                    self.palette_selected = (self.palette_selected + 1) % n;
+                }
+                self.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+        if pk == Some(KeyCode::KeyN) && self.modifiers.control_key() {
+            let n = self.palette_filtered.len();
+            if n > 0 {
+                self.palette_selected = (self.palette_selected + 1) % n;
+                self.request_redraw();
+            }
+            return;
+        }
+        if pk == Some(KeyCode::KeyP) && self.modifiers.control_key() {
+            let n = self.palette_filtered.len();
+            if n > 0 {
+                self.palette_selected = (self.palette_selected + n - 1) % n;
+                self.request_redraw();
+            }
+            return;
+        }
+        let Some(text) = &event.text else {
+            return;
+        };
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !filtered.is_empty() {
+            self.palette_query.push_str(&filtered);
+            self.palette_selected = 0;
+            self.refresh_palette();
+            self.request_redraw();
+        }
+    }
+
+    fn execute_palette(&mut self, id: &str) {
+        match id {
+            "new_tab" => self.add_tab(),
+            "close_pane" => {
+                if self.tabs.len() > 1
+                    || self
+                        .active_group()
+                        .is_some_and(|g| self.split_trees.contains_key(&g))
+                {
+                    self.close_tab(self.active);
+                }
+            }
+            "split_right" => self.split_pane(SplitAxis::Columns),
+            "split_down" => self.split_pane(SplitAxis::Rows),
+            "search" => self.toggle_search(),
+            "palette" => self.open_palette(),
+            "settings" => self.toggle_settings(),
+            "clear" => self.clear_scrollback(),
+            "theme_next" => self.cycle_theme(1),
+            "theme_prev" => self.cycle_theme(-1),
+            "zoom_in" => self.zoom_font(1.0),
+            "zoom_out" => self.zoom_font(-1.0),
+            "zoom_reset" => self.set_font_size(self.presets.defaults.font_size),
+            "font_next" => {
+                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                let current = self.config.font_family.as_str();
+                let next = match FONTS.iter().position(|f| *f == current) {
+                    Some(i) => FONTS[(i + 1) % FONTS.len()],
+                    None => "JetBrainsMono Nerd Font",
+                };
+                self.config.font_family = next.to_string();
+                self.apply_config();
+                self.schedule_save();
+            }
+            "paste" => self.paste_into_terminal(),
+            "copy" => self.copy_selection(),
+            "focus_left" => self.focus_pane_dir(-1, 0),
+            "focus_right" => self.focus_pane_dir(1, 0),
+            "focus_up" => self.focus_pane_dir(0, -1),
+            "focus_down" => self.focus_pane_dir(0, 1),
+            "prompt_prev" => self.jump_prompt(-1),
+            "prompt_next" => self.jump_prompt(1),
+            _ => {}
+        }
+        self.request_redraw();
+    }
+
+    fn cycle_theme(&mut self, dir: i32) {
+        if COLOR_THEMES.is_empty() {
+            return;
+        }
+        let current = COLOR_THEMES
+            .iter()
+            .position(|t| *t == self.config.theme)
+            .unwrap_or(0) as i32;
+        let next = (current + dir).rem_euclid(COLOR_THEMES.len() as i32) as usize;
+        self.config.theme = COLOR_THEMES[next].to_string();
+        self.apply_config();
+        self.schedule_save();
+    }
+
+    fn split_pane(&mut self, axis: SplitAxis) {
+        let Some(active_tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let active_id = active_tab.id;
+        let group = active_tab.group;
+        let cwd = active_tab.cwd.clone();
+        let (cols, rows) =
+            split_pane_size(active_tab.terminal.cols, active_tab.terminal.rows, axis);
+        let cwd_opt = if std::path::Path::new(&cwd).is_dir() {
+            Some(cwd)
+        } else {
+            None
+        };
+        // Create a new pane in the same tab group with the same directory.
+        let Some(new_index) =
+            self.add_tab_at(cwd_opt.as_deref(), cols.max(2), rows.max(2), group, false)
+        else {
+            return;
+        };
+        let new_id = self.tabs[new_index].id;
+        let replacement = SplitNode::Split {
+            axis,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf { tab: active_id }),
+            second: Box::new(SplitNode::Leaf { tab: new_id }),
+        };
+        match self.split_trees.get_mut(&group) {
+            Some(tree) if tree.contains(active_id) => {
+                tree.replace_leaf(active_id, replacement);
+            }
+            _ => {
+                self.split_trees.insert(group, replacement);
+            }
+        }
+        self.active = new_index;
+        self.group_focus.insert(group, new_id);
+        self.save_session();
+        self.request_redraw();
+    }
+
+    fn focus_pane_dir(&mut self, dx: i32, dy: i32) {
+        if self.last_panes.len() < 2 {
+            return;
+        }
+        let Some(&(active_id, active_rect)) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| self.last_panes.iter().find(|(id, _)| *id == tab.id))
+        else {
+            return;
+        };
+        let (acx, acy) = (active_rect.center_x(), active_rect.center_y());
+        let mut best: Option<(usize, f32)> = None;
+        for &(tab_id, rect) in &self.last_panes {
+            if tab_id == active_id {
+                continue;
+            }
+            let (cx, cy) = (rect.center_x(), rect.center_y());
+            let ok = match (dx, dy) {
+                (1, 0) => cx > acx + 4.0 && (cy - acy).abs() < rect.h * 0.75,
+                (-1, 0) => cx < acx - 4.0 && (cy - acy).abs() < rect.h * 0.75,
+                (0, 1) => cy > acy + 4.0 && (cx - acx).abs() < rect.w * 0.75,
+                (0, -1) => cy < acy - 4.0 && (cx - acx).abs() < rect.w * 0.75,
+                _ => false,
+            };
+            if ok {
+                let dist = (cx - acx).abs() + (cy - acy).abs();
+                if best.is_none_or(|(_, d)| dist < d) {
+                    best = Some((tab_id, dist));
+                }
+            }
+        }
+        if let Some((tab_id, _)) = best {
+            if let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) {
+                self.select_tab(index);
+            }
+        }
+    }
+
+    fn jump_prompt(&mut self, dir: i32) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let term = &mut tab.terminal;
+        if term.alt_active() {
+            return;
+        }
+        let top_abs = term
+            .scrolled_lines
+            .saturating_sub(term.scroll_offset as u64);
+        let markers = &term.prompt_markers;
+        let target = if dir < 0 {
+            markers.iter().copied().filter(|&m| m < top_abs).max()
+        } else {
+            markers.iter().copied().filter(|&m| m > top_abs).min()
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let offset = term.scrolled_lines.saturating_sub(target) as usize;
+        term.scroll_offset = offset.min(term.max_scroll_offset());
+        self.request_redraw();
+    }
+
+    fn select_command_output_at(&mut self, x: f32, y: f32) -> bool {
+        let Some((view_row, col)) = self.grid_cell(x, y) else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        let clicked = tab.terminal.absolute_row(view_row) as i64;
+        let Some((start, end)) = command_output_range(tab.terminal.shell_marks(), clicked) else {
+            return false;
+        };
+        let max_col = tab.terminal.cols.saturating_sub(1);
+        tab.selection = Some(Selection {
+            anchor: (start as usize, 0),
+            head: (end.saturating_sub(1) as usize, max_col),
+        });
+        let _ = col;
+        self.request_redraw();
+        true
+    }
+
+    fn save_session(&self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let groups = self.group_ids();
+        let active_group = self
+            .active_group()
+            .and_then(|g| groups.iter().position(|x| *x == g))
+            .unwrap_or(0);
+        let mut out_groups = Vec::new();
+        for &group in &groups {
+            let pane_indices: Vec<usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.group == group)
+                .map(|(index, _)| index)
+                .collect();
+            if pane_indices.is_empty() {
+                continue;
+            }
+            let tab_ids: Vec<usize> = pane_indices.iter().map(|&i| self.tabs[i].id).collect();
+            let panes: Vec<serde_json::Value> = pane_indices
+                .iter()
+                .map(|&i| serde_json::json!({ "cwd": self.tabs[i].cwd, "title": self.tabs[i].title }))
+                .collect();
+            let active_id = self.group_focus.get(&group).copied().unwrap_or(tab_ids[0]);
+            let active_pane = tab_ids.iter().position(|id| *id == active_id).unwrap_or(0);
+            let split = self
+                .split_trees
+                .get(&group)
+                .map(|tree| tree.to_json(&tab_ids));
+            out_groups.push(serde_json::json!({
+                "active": active_pane,
+                "panes": panes,
+                "split": split,
+            }));
+        }
+        let data = serde_json::json!({
+            "version": 2,
+            "activeGroup": active_group,
+            "groups": out_groups,
+        });
+        if let Err(err) = app_config::save_session(&data.to_string()) {
+            eprintln!("darky: could not save session: {err}");
+        }
+    }
+
+    /// Restore saved tab groups and their split panes before the first tab
+    /// is created.
+    fn restore_session(&mut self) -> bool {
+        if !self.config.restore_session {
+            return false;
+        }
+        let Some(raw) = app_config::load_session() else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(saved_groups) = value.get("groups").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        // Validate everything up front so a corrupt snapshot never leaves a
+        // half-restored session behind.
+        let mut specs: Vec<PendingGroup<'_>> = Vec::new();
+        let mut total_panes = 0usize;
+        for saved in saved_groups {
+            let Some(panes) = saved.get("panes").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if panes.is_empty() {
+                continue;
+            }
+            let cwds: Vec<Option<String>> = panes
+                .iter()
+                .map(|pane| {
+                    pane.get("cwd")
+                        .and_then(|v| v.as_str())
+                        .filter(|p| std::path::Path::new(p).is_dir())
+                        .map(str::to_string)
+                })
+                .collect();
+            total_panes += cwds.len();
+            if total_panes > 32 {
+                return false;
+            }
+            let active = saved.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let split = saved.get("split").filter(|v| !v.is_null());
+            specs.push(PendingGroup {
+                cwds,
+                active,
+                split,
+            });
+        }
+        if total_panes == 0 {
+            return false;
+        }
+        let wanted_active_group = value
+            .get("activeGroup")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let mut selected: Option<usize> = None;
+        for (group_pos, group_spec) in specs.into_iter().enumerate() {
+            let PendingGroup {
+                cwds,
+                active: saved_active,
+                split,
+            } = group_spec;
+            let group = self.next_group_id;
+            self.next_group_id += 1;
+            let mut tab_ids = Vec::new();
+            for cwd in &cwds {
+                self.add_tab_at(
+                    cwd.as_deref(),
+                    self.last_cols.max(2),
+                    self.last_rows.max(2),
+                    group,
+                    false,
+                );
+                if let Some(tab) = self.tabs.last() {
+                    tab_ids.push(tab.id);
+                }
+            }
+            if tab_ids.is_empty() {
+                continue;
+            }
+            if tab_ids.len() > 1 {
+                let parsed = split
+                    .and_then(|value| SplitNode::from_json(value, &tab_ids))
+                    .filter(|tree| {
+                        let mut leaves = Vec::new();
+                        tree.leaf_tabs(&mut leaves);
+                        leaves.sort_unstable();
+                        let mut expected = tab_ids.clone();
+                        expected.sort_unstable();
+                        leaves == expected && matches!(tree, SplitNode::Split { .. })
+                    });
+                let tree = parsed.unwrap_or_else(|| {
+                    let mut tree = SplitNode::Leaf { tab: tab_ids[0] };
+                    for &id in &tab_ids[1..] {
+                        tree = SplitNode::Split {
+                            axis: SplitAxis::Columns,
+                            ratio: 0.5,
+                            first: Box::new(tree),
+                            second: Box::new(SplitNode::Leaf { tab: id }),
+                        };
+                    }
+                    tree
+                });
+                self.split_trees.insert(group, tree);
+            }
+            let local_active = saved_active.min(tab_ids.len() - 1);
+            self.group_focus.insert(group, tab_ids[local_active]);
+            if group_pos == wanted_active_group {
+                if let Some(index) = self
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == tab_ids[local_active])
+                {
+                    selected = Some(index);
+                }
+            }
+        }
+        if self.tabs.is_empty() {
+            return false;
+        }
+        self.active = selected.unwrap_or(0).min(self.tabs.len().saturating_sub(1));
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.group_focus.insert(tab.group, tab.id);
+        }
+        true
+    }
+
+    fn toggle_settings(&mut self) {
+        self.ui.settings_open = !self.ui.settings_open;
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.shell_pending = None;
+        self.ui.settings_scroll = 0.0;
+        self.ui.settings_notice = None;
+        self.ui.drag_slider = None;
+        self.request_redraw();
+    }
+
+    fn close_settings(&mut self) {
+        self.ui.settings_open = false;
+        self.ui.theme_menu_open = false;
+        self.ui.starship_menu_open = false;
+        self.ui.shell_pending = None;
+        self.ui.settings_scroll = 0.0;
+        self.ui.settings_notice = None;
+        self.ui.drag_slider = None;
+        self.request_redraw();
+    }
+
+    fn select_shell(&mut self, id: &str) {
+        let msg = messages(self.lang);
+        if id == "system" {
+            self.config.shell.clear();
+            self.ui.shell_pending = None;
+            self.ui.settings_notice = Some((fmt_arg(msg.shell_selected, msg.shell_system), false));
+            self.schedule_save();
+            self.request_redraw();
+            return;
+        }
+        match integrations::find_shell(id) {
+            Some(path) => {
+                self.config.shell = path.to_string_lossy().into_owned();
+                self.ui.shell_pending = None;
+                self.ui.settings_notice = Some((
+                    fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
+                    false,
+                ));
+                if integrations::find_starship().is_some() {
+                    let _ = integrations::enable_starship_prompt(&self.config.shell);
+                }
+                self.schedule_save();
+            }
+            None => {
+                // Never install without explicit permission: show the prompt.
+                self.ui.shell_pending = Some(id.to_string());
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn confirm_shell_install(&mut self) {
+        let Some(shell) = self.ui.shell_pending.take() else {
+            return;
+        };
+        self.ui.shell_installing = Some(shell.clone());
+        self.ui.settings_notice = None;
+        let slot = Arc::clone(&self.shell_install_slot);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = integrations::install_shell(&shell);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((shell, outcome));
+            }
+            proxy.wake_up();
+        });
+        self.request_redraw();
+    }
+
+    fn poll_shell_install(&mut self) {
+        let result = self
+            .shell_install_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some((shell, outcome)) = result else {
+            return;
+        };
+        self.ui.shell_installing = None;
+        let msg = messages(self.lang);
+        let display = integrations::shell_display_name(&shell);
+        match outcome {
+            Ok(path) => {
+                self.config.shell = path.to_string_lossy().into_owned();
+                self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
+                if integrations::find_starship().is_some() {
+                    let _ = integrations::enable_starship_prompt(&self.config.shell);
+                }
+                self.schedule_save();
+            }
+            Err(err) => {
+                let prefix = fmt_arg(msg.shell_install_failed, display);
+                self.ui.settings_notice = Some((format!("{prefix}{err}"), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn pick_starship_theme(&mut self, palette: &str) {
+        let msg = messages(self.lang);
+        let path = integrations::starship_config_path();
+        match integrations::apply_starship_palette(&path, palette) {
+            Ok(()) => {
+                self.config.starship_theme = palette.to_string();
+                let short = integrations::palette_short(palette);
+                let label = self
+                    .presets
+                    .themes
+                    .get(short)
+                    .map(|theme| i18n::theme_label(self.lang, short, &theme.name))
+                    .unwrap_or_else(|| palette.to_string());
+                if integrations::find_starship().is_some() {
+                    match integrations::enable_starship_prompt(&self.config.shell) {
+                        Ok(_) => {
+                            self.ui.settings_notice =
+                                Some((fmt_arg(msg.starship_saved, &label), false));
+                        }
+                        Err(err) => {
+                            self.ui.settings_notice =
+                                Some((format!("{}{err}", msg.starship_init_failed), true));
+                        }
+                    }
+                } else {
+                    self.start_starship_install();
+                }
+                self.schedule_save();
+            }
+            Err(err) => {
+                self.ui.settings_notice = Some((format!("{}{err}", msg.starship_failed), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn start_starship_install(&mut self) {
+        if self.starship_installing {
+            return;
+        }
+        self.starship_installing = true;
+        self.ui.settings_notice =
+            Some((messages(self.lang).starship_installing.to_string(), false));
+        let slot = Arc::clone(&self.starship_install_slot);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = integrations::install_starship_local();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(outcome);
+            }
+            proxy.wake_up();
+        });
+        self.request_redraw();
+    }
+
+    fn poll_starship_install(&mut self) {
+        let result = self
+            .starship_install_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(outcome) = result else {
+            return;
+        };
+        self.starship_installing = false;
+        let msg = messages(self.lang);
+        match outcome {
+            Ok(_) => match integrations::enable_starship_prompt(&self.config.shell) {
+                Ok(_) => {
+                    self.ui.settings_notice = Some((msg.starship_installed.to_string(), false));
+                }
+                Err(err) => {
+                    self.ui.settings_notice =
+                        Some((format!("{}{err}", msg.starship_init_failed), true));
+                }
+            },
+            Err(err) => {
+                self.ui.settings_notice =
+                    Some((format!("{}{err}", msg.starship_install_failed), true));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn update_slider(&mut self, kind: SliderKind, rect: Rect, x: f32) {
+        let t = if rect.w > 0.0 {
+            ((x - rect.x) / rect.w).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (min, max) = kind.range();
+        let raw = min + (max - min) * t;
+        match kind {
+            SliderKind::Opacity => {
+                let value = ((raw * 100.0).round() / 100.0).clamp(0.6, 1.0);
+                self.config.opacity = value;
+                self.config.preset = self
+                    .presets
+                    .looks
+                    .iter()
+                    .find(|(_, look)| (look.opacity - value).abs() < 0.005)
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| "custom".to_string());
+            }
+            SliderKind::FontSize => {
+                self.config.font_size = raw.round().clamp(10.0, 22.0);
+            }
+            SliderKind::LineHeight => {
+                self.config.line_height = ((raw * 100.0).round() / 100.0).clamp(1.0, 1.6);
+            }
+            SliderKind::Padding => {
+                self.config.padding = raw.round().clamp(0.0, 28.0);
+            }
+        }
+        self.apply_config();
+        self.schedule_save();
+    }
+
+    fn handle_hit(&mut self, hit: HitBox, _x: f32, _y: f32, event_loop: &dyn ActiveEventLoop) {
+        let keep_menu = matches!(
+            hit.action,
+            HitAction::ThemeMenuToggle
+                | HitAction::Theme(_)
+                | HitAction::StarshipMenuToggle
+                | HitAction::StarshipPick(_)
+        );
+        if !keep_menu {
+            self.ui.theme_menu_open = false;
+            self.ui.starship_menu_open = false;
+        }
+        match hit.action {
+            HitAction::PaletteItem(index) => {
+                if self.palette_open {
+                    if let Some(cmd) = self.palette_filtered.get(index).copied() {
+                        self.close_palette();
+                        self.execute_palette(cmd.id);
+                    }
+                }
+            }
+            HitAction::PasteConfirm => self.confirm_paste(),
+            HitAction::PasteCancel => self.cancel_paste(),
+            HitAction::SearchBar => {}
+            HitAction::SearchCase => {
+                self.search_case = !self.search_case;
+                self.recompute_search();
+                self.request_redraw();
+            }
+            HitAction::SearchRegex => {
+                self.search_regex = !self.search_regex;
+                self.recompute_search();
+                self.request_redraw();
+            }
+            HitAction::NewTab => {
+                self.add_tab();
+                self.request_redraw();
+            }
+            HitAction::CloseTab(index) => {
+                self.close_group_at(index);
+                if self.tabs.is_empty() {
+                    event_loop.exit();
+                }
+            }
+            HitAction::SelectTab(index) => self.select_group(index),
+            HitAction::SettingsToggle => self.toggle_settings(),
+            HitAction::SettingsClose => self.close_settings(),
+            HitAction::WinMin => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            HitAction::WinMax => {
+                if let Some(window) = &self.window {
+                    window.set_maximized(!window.is_maximized());
+                }
+            }
+            HitAction::WinClose => {
+                self.flush_save();
+                self.save_session();
+                event_loop.exit();
+            }
+            HitAction::ThemeMenuToggle => {
+                self.ui.theme_menu_open = !self.ui.theme_menu_open;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            HitAction::StarshipMenuToggle => {
+                self.ui.starship_menu_open = !self.ui.starship_menu_open;
+                self.ui.theme_menu_open = false;
+                self.request_redraw();
+            }
+            HitAction::Theme(id) => {
+                if COLOR_THEMES.contains(&id.as_str()) {
+                    self.config.theme = id;
+                    self.ui.theme_menu_open = false;
+                    self.apply_config();
+                    self.schedule_save();
+                }
+            }
+            HitAction::Mode(id) => {
+                if is_valid_mode(&id) {
+                    self.config.mode = id;
+                    self.ui.theme_menu_open = false;
+                    self.ui.starship_menu_open = false;
+                    self.apply_config();
+                    self.schedule_save();
+                }
+            }
+            HitAction::OpenLink(url) => open_url(&url),
+            HitAction::StarshipPick(palette) => {
+                self.ui.starship_menu_open = false;
+                self.pick_starship_theme(&palette);
+            }
+            HitAction::Look(id) => {
+                if let Some(look) = self.presets.looks.get(&id) {
+                    self.config.preset = id;
+                    self.config.opacity = look.opacity;
+                    self.apply_config();
+                    self.schedule_save();
+                }
+            }
+            HitAction::Slider(kind) => {
+                self.ui.drag_slider = Some(kind);
+                self.update_slider(kind, hit.rect, _x);
+            }
+            HitAction::FontFamily => {
+                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                let current = self.config.font_family.as_str();
+                let next = match FONTS.iter().position(|f| *f == current) {
+                    Some(i) => FONTS[(i + 1) % FONTS.len()],
+                    None => "JetBrainsMono Nerd Font",
+                };
+                self.config.font_family = next.to_string();
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::ShellSelect(id) => self.select_shell(&id),
+            HitAction::ShellInstallConfirm => self.confirm_shell_install(),
+            HitAction::ShellInstallCancel => {
+                self.ui.shell_pending = None;
+                self.request_redraw();
+            }
+            HitAction::Noop => {}
+            HitAction::SplashToggle => {
+                self.config.show_splash = !self.config.show_splash;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::Reset => {
+                let defaults = Config::defaults(&self.presets);
+                self.config = defaults;
+                // Reset also restores the legacy Starship palette on disk.
+                let _ = integrations::apply_starship_palette(
+                    &integrations::starship_config_path(),
+                    &self.config.starship_theme,
+                );
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.ui.settings_notice = None;
+                self.ui.settings_scroll = 0.0;
+                self.apply_config();
+                self.schedule_save();
+            }
+            HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
+        }
+    }
+
+    fn set_soft_keyboard(&mut self, show: bool) {
+        #[cfg(target_os = "android")]
+        {
+            if let Some(window) = &self.window {
+                let result = if show {
+                    let caps = winit::window::ImeCapabilities::new()
+                        .with_hint_and_purpose()
+                        .with_cursor_area();
+                    let data = winit::window::ImeRequestData::default()
+                        .with_hint_and_purpose(
+                            winit::window::ImeHint::NONE,
+                            winit::window::ImePurpose::Normal,
+                        )
+                        .with_cursor_area(
+                            winit::dpi::LogicalPosition::new(0.0, 0.0).into(),
+                            winit::dpi::LogicalSize::new(0.0, 0.0).into(),
+                        );
+                    let request = winit::window::ImeRequest::Enable(
+                        winit::window::ImeEnableRequest::new(caps, data).unwrap(),
+                    );
+                    let result = window.request_ime_update(request);
+                    if result.is_err() {
+                        // Android hid the keyboard on its own (system Back);
+                        // winit still thinks IME is enabled, so ask directly.
+                        crate::android::show_soft_keyboard();
+                    }
+                    result
+                } else {
+                    let result = window.request_ime_update(winit::window::ImeRequest::Disable);
+                    crate::android::hide_soft_keyboard();
+                    result
+                };
+                log::info!(
+                    "soft keyboard show={show} result={result:?} document={:?}",
+                    crate::android::content_rect()
+                );
+            }
+            self.ui.mobile_keyboard = show;
+            self.request_redraw();
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = show;
+    }
+
+    fn handle_mobile_key(&mut self, key: MobileKey, event_loop: &dyn ActiveEventLoop) {
+        match key {
+            MobileKey::Ctrl => {
+                self.ui.mobile_ctrl = !self.ui.mobile_ctrl;
+                self.request_redraw();
+            }
+            MobileKey::Alt => {
+                self.ui.mobile_alt = !self.ui.mobile_alt;
+                self.request_redraw();
+            }
+            MobileKey::Copy => self.copy_selection(),
+            MobileKey::Paste => self.paste_into_terminal(),
+            MobileKey::Keyboard => {
+                let show = !self.ui.mobile_keyboard;
+                self.set_soft_keyboard(show);
+            }
+            MobileKey::Esc
+            | MobileKey::Tab
+            | MobileKey::Left
+            | MobileKey::Up
+            | MobileKey::Down
+            | MobileKey::Right => {
+                let code = match key {
+                    MobileKey::Esc => KITTY_KEY_ESCAPE,
+                    MobileKey::Tab => KITTY_KEY_TAB,
+                    MobileKey::Left => KITTY_KEY_LEFT,
+                    MobileKey::Up => KITTY_KEY_UP,
+                    MobileKey::Down => KITTY_KEY_DOWN,
+                    MobileKey::Right => KITTY_KEY_RIGHT,
+                    _ => unreachable!(),
+                };
+                let text = match key {
+                    MobileKey::Esc => Some("\x1b".to_string()),
+                    MobileKey::Tab => Some("\t".to_string()),
+                    _ => None,
+                };
+                let mut mods = 0u8;
+                if self.ui.mobile_ctrl {
+                    mods |= KITTY_MOD_CTRL;
+                }
+                if self.ui.mobile_alt {
+                    mods |= KITTY_MOD_ALT;
+                }
+                let input = KeyInput {
+                    code,
+                    shifted: None,
+                    base_layout: None,
+                    text,
+                    mods,
+                    event_type: KeyEventType::Press,
+                    keypad: false,
+                };
+                let bytes = {
+                    let Some(tab) = self.tabs.get(self.active) else {
+                        return;
+                    };
+                    tab.terminal.encode_key(&input)
+                };
+                self.ui.mobile_ctrl = false;
+                self.ui.mobile_alt = false;
+                if !bytes.is_empty() {
+                    self.last_input = Instant::now();
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        tab.selection = None;
+                    }
+                    self.send_active(&bytes);
+                    self.request_redraw();
+                } else {
+                    let _ = event_loop;
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn dismiss_splash(&mut self, now: Instant) {
+        if let Some(splash) = &mut self.splash {
+            if splash.dismiss_at.is_none() {
+                if let Some(alpha) = splash.alpha(now) {
+                    splash.dismiss_at = Some(now);
+                    splash.alpha_at_dismiss = alpha;
+                }
+            }
+        }
+    }
+
+    fn handle_shortcut(&mut self, event: &KeyEvent, event_loop: &dyn ActiveEventLoop) -> bool {
+        let mods = self.modifiers;
+        let ctrl = mods.control_key();
+        let shift = mods.shift_key();
+        let alt = mods.alt_key();
+        let pk = match event.physical_key {
+            PhysicalKey::Code(code) => Some(code),
+            PhysicalKey::Unidentified(_) => None,
+        };
+
+        if ctrl && !alt && !mods.meta_key() && pk == Some(KeyCode::Tab) && !self.tabs.is_empty() {
+            let groups = self.group_ids();
+            let n = groups.len();
+            let current = self
+                .active_group()
+                .and_then(|g| groups.iter().position(|x| *x == g))
+                .unwrap_or(0);
+            let next = if shift {
+                (current + n - 1) % n
+            } else {
+                (current + 1) % n
+            };
+            self.select_group(next);
+            return true;
+        }
+
+        if shift && !ctrl && !alt && !mods.meta_key() {
+            let dir: isize = match pk {
+                Some(KeyCode::PageUp) => 1,
+                Some(KeyCode::PageDown) => -1,
+                _ => 0,
+            };
+            if dir != 0 {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    if !tab.terminal.alt_active() {
+                        let page = tab.terminal.rows.saturating_sub(1).max(1) as isize;
+                        let max = tab.terminal.max_scroll_offset() as isize;
+                        let next = (tab.terminal.scroll_offset as isize + dir * page).clamp(0, max);
+                        tab.terminal.scroll_offset = next as usize;
+                    }
+                }
+                self.request_redraw();
+                return true;
+            }
+        }
+
+        let binding = shortcut_name(event, mods);
+        if binding.is_empty() {
+            return false;
+        }
+
+        if self.action_pressed("new_tab", &binding) {
+            self.add_tab();
+            return true;
+        }
+        if self.action_pressed("close_tab", &binding) {
+            self.close_tab(self.active);
+            if self.tabs.is_empty() {
+                event_loop.exit();
+            }
+            return true;
+        }
+        if self.action_pressed("copy", &binding) {
+            self.copy_selection();
+            return true;
+        }
+        if self.action_pressed("paste", &binding) {
+            self.paste_into_terminal();
+            return true;
+        }
+        if self.action_pressed("search", &binding) {
+            self.toggle_search();
+            return true;
+        }
+        if self.action_pressed("palette", &binding) {
+            self.open_palette();
+            return true;
+        }
+        if self.action_pressed("split_right", &binding) {
+            self.split_pane(SplitAxis::Columns);
+            return true;
+        }
+        if self.action_pressed("split_down", &binding) {
+            self.split_pane(SplitAxis::Rows);
+            return true;
+        }
+        if self.action_pressed("settings", &binding) {
+            self.toggle_settings();
+            return true;
+        }
+        if self.action_pressed("clear_scrollback", &binding) {
+            self.clear_scrollback();
+            return true;
+        }
+        if self.action_pressed("zoom_in", &binding) {
+            self.zoom_font(1.0);
+            return true;
+        }
+        if self.action_pressed("zoom_out", &binding) {
+            self.zoom_font(-1.0);
+            return true;
+        }
+        if self.action_pressed("zoom_reset", &binding) {
+            self.set_font_size(self.presets.defaults.font_size);
+            return true;
+        }
+        if self.action_pressed("focus_left", &binding) {
+            self.focus_pane_dir(-1, 0);
+            return true;
+        }
+        if self.action_pressed("focus_right", &binding) {
+            self.focus_pane_dir(1, 0);
+            return true;
+        }
+        if self.action_pressed("focus_up", &binding) {
+            self.focus_pane_dir(0, -1);
+            return true;
+        }
+        if self.action_pressed("focus_down", &binding) {
+            self.focus_pane_dir(0, 1);
+            return true;
+        }
+        if self.action_pressed("prompt_prev", &binding) {
+            self.jump_prompt(-1);
+            return true;
+        }
+        if self.action_pressed("prompt_next", &binding) {
+            self.jump_prompt(1);
+            return true;
+        }
+        false
+    }
+
+    fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
+        if event.state == ElementState::Pressed && self.splash.is_some() {
+            self.dismiss_splash(Instant::now());
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
+        {
+            if self.ui.mobile_keyboard {
+                self.set_soft_keyboard(false);
+            } else {
+                self.flush_save();
+                self.save_session();
+                crate::android::move_task_to_back();
+            }
+            return;
+        }
+        if self.ui.shell_pending.is_some() {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.ui.shell_pending = None;
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.ui.shell_installing.is_some() {
+            return;
+        }
+        if self.ui.theme_menu_open || self.ui.starship_menu_open {
+            if event.state == ElementState::Pressed
+                && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.pending_paste.is_some() {
+            if event.state == ElementState::Pressed {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.confirm_paste(),
+                    Key::Named(NamedKey::Escape) => self.cancel_paste(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if self.palette_open {
+            if event.state == ElementState::Pressed {
+                self.handle_palette_key(&event);
+            }
+            return;
+        }
+        if self.search_open {
+            if event.state == ElementState::Pressed {
+                self.handle_search_key(&event);
+            }
+            return;
+        }
+        if event.state == ElementState::Pressed && self.handle_shortcut(&event, event_loop) {
+            return;
+        }
+        let kitty_flags = match self.tabs.get(self.active) {
+            Some(tab) => tab.terminal.kitty_keyboard_flags(),
+            None => return,
+        };
+        let kitty_active = kitty_flags != 0;
+        if event.state == ElementState::Released && (kitty_flags & KITTY_KB_REPORT_EVENTS) == 0 {
+            return;
+        }
+        let mut effective_mods = self.modifiers;
+        if self.ui.mobile_ctrl {
+            effective_mods |= ModifiersState::CONTROL;
+        }
+        if self.ui.mobile_alt {
+            effective_mods |= ModifiersState::ALT;
+        }
+        let input = build_key_input(&event, effective_mods, kitty_active);
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            if !kitty_active
+                && input.code == KITTY_KEY_TAB
+                && self.modifiers.shift_key()
+                && !self.modifiers.control_key()
+                && !self.modifiers.alt_key()
+            {
+                vec![0x1b, b'[', b'Z']
+            } else {
+                tab.terminal.encode_key(&input)
+            }
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        if event.state.is_pressed() {
+            self.last_input = Instant::now();
+            if self.ui.mobile_ctrl || self.ui.mobile_alt {
+                self.ui.mobile_ctrl = false;
+                self.ui.mobile_alt = false;
+            }
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.selection = None;
+            }
+        }
+        self.send_active(&bytes);
+        self.request_redraw();
+    }
+
+    fn handle_ime_commit(&mut self, text: &str) {
+        self.ui.preedit.clear();
+        if self.splash.is_some() {
+            self.dismiss_splash(Instant::now());
+            return;
+        }
+        if self.ui.shell_pending.is_some()
+            || self.ui.shell_installing.is_some()
+            || self.ui.theme_menu_open
+            || self.ui.starship_menu_open
+            || self.pending_paste.is_some()
+        {
+            return;
+        }
+        if self.palette_open {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.palette_query.push_str(&filtered);
+                self.palette_selected = 0;
+                self.refresh_palette();
+                self.request_redraw();
+            }
+            return;
+        }
+        if self.search_open {
+            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !filtered.is_empty() {
+                self.search_query.push_str(&filtered);
+                self.recompute_search();
+                self.request_redraw();
+            }
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.last_input = Instant::now();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = None;
+        }
+        // Soft keyboards usually deliver characters as key events, but some
+        // (gesture typing, clipboard suggestions) send an IME commit instead.
+        // Honor the mobile Ctrl/Alt latches either way.
+        if self.ui.mobile_ctrl || self.ui.mobile_alt {
+            let ctrl = self.ui.mobile_ctrl;
+            let alt = self.ui.mobile_alt;
+            self.ui.mobile_ctrl = false;
+            self.ui.mobile_alt = false;
+            let mut chars = text.chars();
+            let mut bytes = Vec::new();
+            if let Some(first) = chars.next() {
+                if alt {
+                    bytes.push(0x1b);
+                }
+                if ctrl {
+                    match first {
+                        'a'..='z' => bytes.push((first as u8) & 0x1f),
+                        'A'..='Z' => bytes.push((first as u8) & 0x1f),
+                        '@' | ' ' => bytes.push(0x00),
+                        '[' => bytes.push(0x1b),
+                        '\\' => bytes.push(0x1c),
+                        ']' => bytes.push(0x1d),
+                        '^' => bytes.push(0x1e),
+                        '_' => bytes.push(0x1f),
+                        '?' => bytes.push(0x7f),
+                        other => {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                } else {
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(first.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            for ch in chars {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            self.send_active(&bytes);
+        } else {
+            self.send_active(text.as_bytes());
+        }
+        self.request_redraw();
+    }
+
+    fn grid_cell(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        if !grid.clip.contains(x, y) {
+            return None;
+        }
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((row, col))
+    }
+
+    fn mouse_report_cell(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        if !grid.clip.contains(x, y) {
+            return None;
+        }
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((col, row))
+    }
+
+    fn mouse_report_cell_clamped(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((col, row))
+    }
+
+    fn send_mouse_report(&mut self, button: u8, kind: MouseReport, col: usize, row: usize) {
+        let bytes = {
+            let Some(tab) = self.tabs.get(self.active) else {
+                return;
+            };
+            encode_mouse(&tab.terminal, button, kind, col, row, self.modifiers)
+        };
+        if let Some(bytes) = bytes {
+            self.send_active(&bytes);
+            self.last_input = Instant::now();
+        }
+    }
+
+    fn pointer_in_terminal(&self, x: f32, y: f32) -> bool {
+        self.ui.term_rect.is_some_and(|rect| rect.contains(x, y))
+            && self.ui.grid.is_some_and(|grid| grid.clip.contains(x, y))
+    }
+
+    fn resize_direction(&self, x: f32, y: f32) -> Option<ResizeDirection> {
+        if cfg!(target_os = "android") {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        if window.is_maximized() {
+            return None;
+        }
+        let size = window.surface_size();
+        let (w, h) = (size.width as f32, size.height as f32);
+        let e = 6.0 * window.scale_factor() as f32;
+        let (l, r, t, b) = (x < e, x > w - e, y < e, y > h - e);
+        Some(match (l, r, t, b) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
+    fn handle_pointer_button(
+        &mut self,
+        state: ElementState,
+        position: PhysicalPosition<f64>,
+        source: ButtonSource,
+        event_loop: &dyn ActiveEventLoop,
+    ) {
+        let x = position.x as f32;
+        let y = position.y as f32;
+        let now = Instant::now();
+        let touch_finger = match source {
+            ButtonSource::Touch { finger_id, .. } => Some(finger_id),
+            // Synthetic touches from adb / instrumentation arrive with an
+            // unknown tool type; Android never forwards real mice through
+            // this event source, so treat it as a primary finger.
+            #[cfg(target_os = "android")]
+            ButtonSource::Unknown(_) => Some(FingerId::from_raw(0)),
+            _ => None,
+        };
+        let button = source.mouse_button().or({
+            #[cfg(target_os = "android")]
+            if touch_finger.is_some() {
+                Some(MouseButton::Left)
+            } else {
+                None
+            }
+            #[cfg(not(target_os = "android"))]
+            None
+        });
+
+        if state == ElementState::Pressed && self.splash.is_some() {
+            self.dismiss_splash(now);
+            return;
+        }
+
+        if let Some(finger_id) = touch_finger {
+            if self.handle_touch_button(state, finger_id, x, y, event_loop) {
+                return;
+            }
+        }
+
+        match state {
+            ElementState::Pressed => {
+                if self.pending_paste.is_some() {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        match hit.action {
+                            HitAction::PasteConfirm => self.confirm_paste(),
+                            HitAction::PasteCancel => self.cancel_paste(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if self.palette_open {
+                    if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                        if matches!(hit.action, HitAction::PaletteItem(_)) {
+                            self.handle_hit(hit, x, y, event_loop);
+                        } else {
+                            self.close_palette();
+                        }
+                    } else {
+                        self.close_palette();
+                    }
+                    return;
+                }
+                if button == Some(MouseButton::Left) {
+                    if let Some(dir) = self.resize_direction(x, y) {
+                        if let Some(window) = &self.window {
+                            let _ = window.drag_resize_window(dir);
+                        }
+                        return;
+                    }
+                }
+                if let Some(hit) = self.ui.hit_at(x, y).cloned() {
+                    match (button, &hit.action) {
+                        (Some(MouseButton::Left), _) => self.handle_hit(hit, x, y, event_loop),
+                        (Some(MouseButton::Middle), HitAction::SelectTab(i)) => {
+                            let i = *i;
+                            self.close_group_at(i);
+                            if self.tabs.is_empty() {
+                                event_loop.exit();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                if button == Some(MouseButton::Left)
+                    && self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y))
+                {
+                    let double = self.last_topbar_click.is_some_and(|t| {
+                        now.saturating_duration_since(t) < Duration::from_millis(400)
+                    });
+                    if double {
+                        if let Some(window) = &self.window {
+                            window.set_maximized(!window.is_maximized());
+                        }
+                        self.last_topbar_click = None;
+                    } else {
+                        self.last_topbar_click = Some(now);
+                        if let Some(window) = &self.window {
+                            let _ = window.drag_window();
+                        }
+                    }
+                    return;
+                }
+                if button == Some(MouseButton::Left) {
+                    if let Some(handle) = self.split_handle_at(x, y) {
+                        self.split_drag = Some(SplitDrag {
+                            path: handle.path,
+                            axis: if handle.columns {
+                                SplitAxis::Columns
+                            } else {
+                                SplitAxis::Rows
+                            },
+                            area: handle.area,
+                        });
+                        self.apply_split_drag(x, y);
+                        return;
+                    }
+                }
+                if self.focus_pane_at(x, y) {
+                    return;
+                }
+                if self.pointer_in_terminal(x, y) {
+                    self.last_input = now;
+                    if button == Some(MouseButton::Left) && self.modifiers.control_key() {
+                        if self.modifiers.shift_key() {
+                            if self.select_command_output_at(x, y) {
+                                return;
+                            }
+                        } else if let Some(url) = self.link_at(x, y) {
+                            open_url(&url);
+                            return;
+                        }
+                    }
+                    let mouse_mode = self
+                        .tabs
+                        .get(self.active)
+                        .map(|tab| tab.terminal.mouse_mode);
+                    let bypass = self.modifiers.shift_key();
+                    if let (Some(mode), Some((col, row))) =
+                        (mouse_mode, self.mouse_report_cell(x, y))
+                    {
+                        if mode != MouseMode::Off && !bypass {
+                            if let Some(button_code) = mouse_button_code(button) {
+                                self.mouse_button_down = Some(button_code);
+                                self.send_mouse_report(button_code, MouseReport::Press, col, row);
+                            }
+                            let _ = &mode;
+                            return;
+                        }
+                    }
+                    if gesture_starts_selection(button) {
+                        if let Some((row, col)) = self.grid_cell(x, y) {
+                            let count = match self.last_click {
+                                Some((at, cell, n))
+                                    if now.saturating_duration_since(at)
+                                        < Duration::from_millis(400)
+                                        && cell == (row, col) =>
+                                {
+                                    n.saturating_add(1).min(3)
+                                }
+                                _ => 1,
+                            };
+                            self.last_click = Some((now, (row, col), count));
+                            if let Some(tab) = self.tabs.get_mut(self.active) {
+                                let abs = tab.terminal.absolute_row(row);
+                                let (anchor, head) = if self.modifiers.shift_key() {
+                                    (
+                                        tab.selection.map(|sel| sel.anchor).unwrap_or((abs, col)),
+                                        (abs, col),
+                                    )
+                                } else if count >= 2 {
+                                    let line = tab
+                                        .terminal
+                                        .view_line(row, tab.terminal.scroll_offset)
+                                        .cloned();
+                                    let Some(line) = line else {
+                                        return;
+                                    };
+                                    if count >= 3 {
+                                        ((abs, 0), (abs, line.cells.len().saturating_sub(1)))
+                                    } else {
+                                        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                                        let clicked =
+                                            line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
+                                        if !is_word(clicked) {
+                                            ((abs, col), (abs, col))
+                                        } else {
+                                            let mut start = col;
+                                            while start > 0
+                                                && line
+                                                    .cells
+                                                    .get(start - 1)
+                                                    .is_some_and(|c| is_word(c.ch))
+                                            {
+                                                start -= 1;
+                                            }
+                                            let mut end = col;
+                                            while line
+                                                .cells
+                                                .get(end + 1)
+                                                .is_some_and(|c| is_word(c.ch))
+                                            {
+                                                end += 1;
+                                            }
+                                            ((abs, start), (abs, end))
+                                        }
+                                    }
+                                } else {
+                                    ((abs, col), (abs, col))
+                                };
+                                tab.selection = Some(Selection { anchor, head });
+                            }
+                            self.selection_drag = true;
+                            self.request_redraw();
+                        }
+                    }
+                }
+            }
+            ElementState::Released => {
+                if self.split_drag.take().is_some() {
+                    self.save_session();
+                    self.request_redraw();
+                    return;
+                }
+                if self.ui.drag_slider.take().is_some() {
+                    self.request_redraw();
+                }
+                if self.selection_drag && button == Some(MouseButton::Left) {
+                    self.selection_drag = false;
+                    let empty = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.selection.is_some_and(|sel| sel.anchor == sel.head));
+                    if empty {
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            tab.selection = None;
+                        }
+                    }
+                    self.request_redraw();
+                }
+                if let Some(button_code) = self.mouse_button_down.take() {
+                    if button == mouse_button_from_code(button_code) {
+                        if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
+                            self.send_mouse_report(button_code, MouseReport::Release, col, row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let (row, col) = self.grid_cell(x, y)?;
+        let tab = self.tabs.get(self.active)?;
+        if let Some(url) = url_at_view_cell(&tab.terminal, row, col) {
+            return Some(url);
+        }
+        let cell = tab
+            .terminal
+            .view_line(row, tab.terminal.scroll_offset)?
+            .cells
+            .get(col)?;
+        let id = cell.hyperlink?;
+        tab.terminal.hyperlinks.get(&id).cloned()
+    }
+
+    fn split_handle_at(&self, x: f32, y: f32) -> Option<SplitHandleUi> {
+        let tol = 4.0 * self.ui_scale();
+        self.last_handles.iter().find_map(|handle| {
+            let r = handle.rect;
+            let inside = if handle.columns {
+                x >= r.x - tol && x <= r.right() + tol && y >= r.y && y <= r.bottom()
+            } else {
+                y >= r.y - tol && y <= r.bottom() + tol && x >= r.x && x <= r.right()
+            };
+            inside.then(|| handle.clone())
+        })
+    }
+
+    fn apply_split_drag(&mut self, x: f32, y: f32) {
+        let Some(drag) = self.split_drag.clone() else {
+            return;
+        };
+        let gap = 2.0 * self.ui_scale();
+        let ratio = match drag.axis {
+            SplitAxis::Columns => (x - drag.area.x - gap * 0.5) / (drag.area.w - gap).max(1.0),
+            SplitAxis::Rows => (y - drag.area.y - gap * 0.5) / (drag.area.h - gap).max(1.0),
+        };
+        if let Some(group) = self.active_group() {
+            if let Some(tree) = self.split_trees.get_mut(&group) {
+                tree.set_ratio(&drag.path, ratio);
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn focus_pane_at(&mut self, x: f32, y: f32) -> bool {
+        if self.last_panes.len() < 2 {
+            return false;
+        }
+        let Some((tab_id, _)) = self
+            .last_panes
+            .iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .copied()
+        else {
+            return false;
+        };
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if index == self.active {
+            return false;
+        }
+        self.select_tab(index);
+        true
+    }
+
+    /// Handle a finger touching the terminal viewport. Returns `true` when the
+    /// touch was consumed as a terminal gesture; widget hits fall through to
+    /// the regular click handler.
+    fn handle_touch_button(
+        &mut self,
+        state: ElementState,
+        finger_id: FingerId,
+        x: f32,
+        y: f32,
+        _event_loop: &dyn ActiveEventLoop,
+    ) -> bool {
+        if self.pending_paste.is_some() || self.palette_open {
+            return false;
+        }
+        match state {
+            ElementState::Pressed => {
+                // A drag on an empty part of a panel (settings) scrolls it;
+                // taps on registered controls fall through to normal clicks.
+                if self.ui.settings_open
+                    && self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                    && self.ui.hit_at(x, y).is_none()
+                {
+                    self.touch = Some(TouchGesture {
+                        finger: finger_id,
+                        start: (x, y),
+                        last: (x, y),
+                        moved: false,
+                        mode: TouchMode::Tap,
+                        cell: None,
+                        anchor: None,
+                        panel: true,
+                    });
+                    return true;
+                }
+                if self.ui.hit_at(x, y).is_some()
+                    || self.ui.topbar_rect.is_some_and(|r| r.contains(x, y))
+                    || self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
+                {
+                    return false;
+                }
+                if !self.pointer_in_terminal(x, y) {
+                    return false;
+                }
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                let mouse_mode = self
+                    .tabs
+                    .get(self.active)
+                    .map(|tab| tab.terminal.mouse_mode);
+                if mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
+                    && !self.modifiers.shift_key()
+                {
+                    return false;
+                }
+                self.focus_pane_at(x, y);
+                let cell = self.grid_cell(x, y);
+                let anchor = cell.and_then(|(row, col)| {
+                    self.tabs
+                        .get(self.active)
+                        .map(|tab| (tab.terminal.absolute_row(row), col))
+                });
+                self.touch = Some(TouchGesture {
+                    finger: finger_id,
+                    start: (x, y),
+                    last: (x, y),
+                    moved: false,
+                    mode: TouchMode::Tap,
+                    cell,
+                    anchor,
+                    panel: false,
+                });
+                true
+            }
+            ElementState::Released => {
+                let Some(touch) = self.touch.take() else {
+                    return false;
+                };
+                if touch.finger != finger_id {
+                    self.touch = Some(touch);
+                    return false;
+                }
+                if !touch.moved {
+                    if !touch.panel {
+                        self.handle_touch_tap(touch.cell, Instant::now());
+                    }
+                } else {
+                    let empty = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.selection.is_some_and(|sel| sel.anchor == sel.head));
+                    if empty {
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            tab.selection = None;
+                        }
+                    }
+                    self.request_redraw();
+                }
+                true
+            }
+        }
+    }
+
+    fn handle_touch_tap(&mut self, cell: Option<(usize, usize)>, now: Instant) {
+        if !self.ui.mobile_keyboard {
+            self.set_soft_keyboard(true);
+        }
+        let Some((row, col)) = cell else {
+            return;
+        };
+        let count = match self.last_click {
+            Some((at, clicked, n))
+                if now.saturating_duration_since(at) < Duration::from_millis(400)
+                    && clicked == (row, col) =>
+            {
+                n.saturating_add(1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, (row, col), count));
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let abs = tab.terminal.absolute_row(row);
+        if count < 2 {
+            tab.selection = None;
+        } else if count >= 3 {
+            let end = tab
+                .terminal
+                .view_line(row, tab.terminal.scroll_offset)
+                .map(|line| line.cells.len().saturating_sub(1))
+                .unwrap_or(0);
+            tab.selection = Some(Selection {
+                anchor: (abs, 0),
+                head: (abs, end),
+            });
+        } else {
+            let line = tab
+                .terminal
+                .view_line(row, tab.terminal.scroll_offset)
+                .cloned();
+            let Some(line) = line else {
+                return;
+            };
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let clicked = line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
+            if !is_word(clicked) {
+                tab.selection = Some(Selection {
+                    anchor: (abs, col),
+                    head: (abs, col),
+                });
+            } else {
+                let mut start = col;
+                while start > 0 && line.cells.get(start - 1).is_some_and(|c| is_word(c.ch)) {
+                    start -= 1;
+                }
+                let mut end = col;
+                while line.cells.get(end + 1).is_some_and(|c| is_word(c.ch)) {
+                    end += 1;
+                }
+                tab.selection = Some(Selection {
+                    anchor: (abs, start),
+                    head: (abs, end),
+                });
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn handle_touch_moved(&mut self, finger_id: FingerId, x: f32, y: f32) {
+        let slop = 8.0 * self.ui_scale();
+        let Some(touch) = self.touch.as_mut() else {
+            return;
+        };
+        if touch.finger != finger_id {
+            return;
+        }
+        let dx = x - touch.start.0;
+        let dy = y - touch.start.1;
+        if !touch.moved {
+            if dx.abs() < slop && dy.abs() < slop {
+                return;
+            }
+            touch.moved = true;
+            touch.mode = if touch.panel || dy.abs() >= dx.abs() {
+                TouchMode::Scroll
+            } else {
+                TouchMode::Select
+            };
+        }
+        let delta_y = y - touch.last.1;
+        touch.last = (x, y);
+        let mode = touch.mode;
+        let anchor = touch.anchor;
+        let panel = touch.panel;
+        let start = touch.start;
+        match mode {
+            TouchMode::Scroll => {
+                if delta_y != 0.0 {
+                    let (wx, wy) = if panel { start } else { (x, y) };
+                    self.handle_wheel(
+                        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta_y as f64)),
+                        wx,
+                        wy,
+                    );
+                }
+            }
+            TouchMode::Select => {
+                let Some(anchor) = anchor else {
+                    return;
+                };
+                let head = self.grid_cell(x, y).and_then(|(row, col)| {
+                    self.tabs
+                        .get(self.active)
+                        .map(|tab| (tab.terminal.absolute_row(row), col))
+                });
+                let Some(head) = head else {
+                    return;
+                };
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.selection = Some(Selection { anchor, head });
+                }
+                self.request_redraw();
+            }
+            TouchMode::Tap => {}
+        }
+    }
+
+    fn handle_pointer_moved(&mut self, x: f32, y: f32) {
+        if self.split_drag.is_some() {
+            self.apply_split_drag(x, y);
+        }
+        if let Some(window) = &self.window {
+            let over_link = self.modifiers.control_key() && self.link_at(x, y).is_some();
+            let over_handle = self.split_handle_at(x, y).map(|handle| {
+                if handle.columns {
+                    CursorIcon::ColResize
+                } else {
+                    CursorIcon::RowResize
+                }
+            });
+            let icon = if over_link {
+                CursorIcon::Pointer
+            } else if let Some(icon) = over_handle {
+                icon
+            } else {
+                self.resize_direction(x, y)
+                    .map(CursorIcon::from)
+                    .unwrap_or(CursorIcon::Default)
+            };
+            window.set_cursor(WindowCursor::Icon(icon));
+        }
+        let old_hover = self.ui.hover;
+        self.ui.hover = Some((x, y));
+        let mut redraw = old_hover != Some((x, y));
+
+        if self.split_drag.is_some() {
+            return;
+        }
+
+        if let Some(kind) = self.ui.drag_slider {
+            let rect = self.ui.hits.iter().rev().find_map(|hit| match &hit.action {
+                HitAction::Slider(k) if *k == kind => Some(hit.rect),
+                _ => None,
+            });
+            if let Some(rect) = rect {
+                self.update_slider(kind, rect, x);
+            }
+            return;
+        }
+
+        if self.selection_drag {
+            if let Some((row, col)) = self.grid_cell(x, y) {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let abs = tab.terminal.absolute_row(row);
+                    if let Some(selection) = &mut tab.selection {
+                        if selection.head != (abs, col) {
+                            selection.head = (abs, col);
+                            redraw = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mouse_mode = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.mouse_mode);
+        let bypass = self.modifiers.shift_key();
+        if let (Some(mode), Some((col, row))) = (mouse_mode, self.mouse_report_cell(x, y)) {
+            if mode != MouseMode::Off
+                && !bypass
+                && self.last_mouse_cell != Some((col, row))
+                && (self.mouse_button_down.is_some() || mode == MouseMode::Move)
+            {
+                self.last_mouse_cell = Some((col, row));
+                if let Some(button_code) = self.mouse_button_down {
+                    if matches!(mode, MouseMode::Drag | MouseMode::Move) {
+                        self.send_mouse_report(button_code, MouseReport::Motion, col, row);
+                    }
+                } else if mode == MouseMode::Move {
+                    self.send_mouse_report(3, MouseReport::Motion, col, row);
+                }
+            }
+        }
+
+        if redraw {
+            self.request_redraw();
+        }
+    }
+
+    fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
+        if self.splash.is_some() {
+            return;
+        }
+        if self.pending_paste.is_some()
+            || self.palette_open
+            || self.ui.shell_pending.is_some()
+            || self.ui.shell_installing.is_some()
+        {
+            return;
+        }
+        if self.modifiers.control_key() {
+            let lines = wheel_lines(delta);
+            if lines > 0.0 {
+                self.zoom_font(1.0);
+            } else if lines < 0.0 {
+                self.zoom_font(-1.0);
+            }
+            return;
+        }
+        if self.ui.settings_open {
+            if let Some(panel) = self.ui.panel_rect {
+                if panel.contains(x, y) {
+                    let dy = wheel_lines(delta);
+                    if dy != 0.0 {
+                        let next = settings_scroll_target(
+                            self.ui.settings_scroll,
+                            dy,
+                            self.ui_scale(),
+                            self.ui.max_settings_scroll,
+                        );
+                        if (next - self.ui.settings_scroll).abs() > 0.01 {
+                            self.ui.settings_scroll = next;
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        let in_any_pane = self.last_panes.iter().any(|(_, rect)| rect.contains(x, y));
+        if !in_any_pane && !self.pointer_in_terminal(x, y) {
+            return;
+        }
+        if self.focus_pane_at(x, y) {
+            // Focus follows the wheel; the next frame refreshes the active grid.
+        }
+        let lines = wheel_lines(delta);
+        let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32);
+        if lines == 0.0 && rows == 0.0 {
+            return;
+        }
+        let mouse_mode = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.terminal.mouse_mode);
+        if mouse_mode.is_some_and(|mode| mode != MouseMode::Off) && !self.modifiers.shift_key() {
+            if let Some((col, row)) = self.mouse_report_cell(x, y) {
+                let button = if rows > 0.0 { 64 } else { 65 };
+                self.send_mouse_report(button, MouseReport::Press, col, row);
+            }
+            return;
+        }
+        if let Some((true, app_keys)) = self
+            .tabs
+            .get(self.active)
+            .map(|t| (t.terminal.alt_active(), t.terminal.app_cursor_keys))
+        {
+            // No scrollback on the alternate screen: let the app see arrow keys.
+            let key: &[u8] = match (rows > 0.0, app_keys) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let count = rows.abs().ceil().clamp(1.0, 5.0) as usize;
+            let data: Vec<u8> = key
+                .iter()
+                .copied()
+                .cycle()
+                .take(key.len() * count)
+                .collect();
+            self.send_active(&data);
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let max_scroll = tab.terminal.max_scroll_offset();
+            let (next, remainder) = apply_scroll_rows(
+                tab.terminal.scroll_offset,
+                max_scroll,
+                self.scroll_remainder,
+                rows,
+            );
+            self.scroll_remainder = remainder;
+            if next != tab.terminal.scroll_offset {
+                tab.terminal.scroll_offset = next;
+                self.last_input = Instant::now();
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn ui_scale(&self) -> f32 {
+        self.window
+            .as_ref()
+            .map(|window| window.scale_factor() as f32)
+            .unwrap_or(1.0)
+    }
+
+    /// Reconcile the mobile keyboard flag with the real IME inset so that
+    /// system Back (which hides the keyboard without notifying the app) keeps
+    /// taps and the Kbd button in sync.
+    #[cfg(target_os = "android")]
+    fn sync_keyboard_state(&mut self, bottom: f32) {
+        let Some(base) = self.ime_base_bottom else {
+            self.ime_base_bottom = Some(bottom);
+            return;
+        };
+        let visible = bottom > base + 64.0;
+        if self.ui.mobile_keyboard != visible {
+            self.ui.mobile_keyboard = visible;
+            self.request_redraw();
+        }
+        if !visible && (bottom - base).abs() > 1.0 {
+            // Navigation-bar inset changed while the keyboard was hidden.
+            self.ime_base_bottom = Some(bottom);
+        }
+    }
+
+    fn surface_insets(&self, width: u32, height: u32) -> Insets {
+        #[cfg(target_os = "android")]
+        {
+            if let Some((left, top, right, bottom)) = crate::android::content_insets(width, height)
+            {
+                return Insets {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+            }
+        }
+        let _ = (width, height);
+        Insets::default()
+    }
+
+    fn draw(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.surface_size();
+        if size.width == 0 || size.height == 0 || self.gpu.is_none() || self.renderer.is_none() {
+            return;
+        }
+        {
+            let gpu = self.gpu.as_mut().unwrap();
+            if gpu.config.width != size.width || gpu.config.height != size.height {
+                let (cfg, transparent) = configure_surface(
+                    &gpu.surface,
+                    &gpu.adapter,
+                    &gpu.device,
+                    size.width,
+                    size.height,
+                );
+                gpu.config = cfg;
+                gpu.transparent = transparent;
+            }
+        }
+        let scale = window.scale_factor() as f32;
+        let now = Instant::now();
+        if self.splash.is_some() && self.splash.as_ref().unwrap().alpha(now).is_none() {
+            self.splash = None;
+        }
+        let rtl = i18n::is_rtl(self.lang);
+        let insets = self.surface_insets(size.width, size.height);
+        #[cfg(target_os = "android")]
+        self.sync_keyboard_state(insets.bottom);
+        let mut layout = {
+            let renderer = self.renderer.as_mut().unwrap();
+            compute_layout(
+                renderer,
+                size.width as f32,
+                size.height as f32,
+                scale,
+                &self.config,
+                self.ui.settings_open,
+                rtl,
+                insets,
+            )
+        };
+        layout.corner_radius = if window.is_maximized() {
+            0.0
+        } else {
+            12.0 * scale
+        };
+        layout.bg_alpha = if self.gpu.as_ref().is_some_and(|g| g.transparent) {
+            self.config.opacity.clamp(0.6, 1.0)
+        } else {
+            1.0
+        };
+        let term_area = layout.term;
+        let pane_rects = self.compute_pane_rects(term_area, scale);
+        self.last_panes = pane_rects.clone();
+        self.last_term_area = term_area;
+        self.last_pad = layout.pad;
+        let active_geom = self.resize_panes(&pane_rects, &layout);
+        if let Some((rect, cols, rows)) = active_geom {
+            self.last_cols = cols;
+            self.last_rows = rows;
+            if let Some(tab) = self.tabs.get(self.active) {
+                let (cx, cy) = tab.terminal.cursor_position();
+                let pad = layout.pad;
+                let x = rect.x + pad + cx as f32 * layout.cell_w;
+                let y = rect.y + pad + cy as f32 * layout.cell_h;
+                #[allow(deprecated)]
+                window.set_ime_cursor_area(
+                    Position::Physical(PhysicalPosition::new(x.round() as i32, y.round() as i32)),
+                    Size::Physical(PhysicalSize::new(
+                        layout.cell_w.round().max(1.0) as u32,
+                        layout.cell_h.round().max(1.0) as u32,
+                    )),
+                );
+            }
+        }
+        let corner_radius = layout.corner_radius;
+        let new_cell_px = (
+            layout.cell_w.round().max(1.0) as u32,
+            layout.cell_h.round().max(1.0) as u32,
+        );
+        self.last_cell_px = new_cell_px;
+
+        let blink_on = self.blink_on(now);
+        self.last_drawn_blink_phase = blink_on;
+
+        let splash_info = self.splash.as_ref().and_then(|splash| {
+            splash.alpha(now).map(|alpha| {
+                let size = 112.0 * scale;
+                let cx = layout.width * 0.5;
+                let cy = layout.height * 0.5 - 56.0 * scale;
+                SplashInfo {
+                    logo: Rect::new(cx - size * 0.5, cy - size * 0.5, size, size),
+                    alpha,
+                }
+            })
+        });
+
+        self.scene.clear();
+        let groups = self.group_ids();
+        let rep_indices: Vec<usize> = (0..groups.len())
+            .filter_map(|group_pos| self.group_rep_index(&groups, group_pos))
+            .collect();
+        let active_entry = self
+            .active_group()
+            .and_then(|group| groups.iter().position(|g| *g == group))
+            .unwrap_or(0);
+        self.ui.maximized = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_maximized());
+        let tabs_info: Vec<TabInfo> = rep_indices
+            .iter()
+            .filter_map(|&index| {
+                let tab = self.tabs.get(index)?;
+                Some(TabInfo {
+                    title: tab.title.as_str(),
+                    cwd: tab.cwd.as_str(),
+                })
+            })
+            .collect();
+        let theme_ref = resolve_theme(
+            &self.presets,
+            &self.config.theme,
+            &self.config.mode,
+            self.system_light,
+        );
+        let Some(theme_ref) = theme_ref else {
+            return;
+        };
+        let search_overlay = if self.search_open {
+            Some(SearchOverlay {
+                query: self.search_query.clone(),
+                case_sensitive: self.search_case,
+                regex: self.search_regex,
+                count: self.search_matches.len(),
+                current: self.search_current,
+            })
+        } else {
+            None
+        };
+        let palette_overlay = if self.palette_open {
+            Some(PaletteOverlay {
+                query: self.palette_query.clone(),
+                items: self
+                    .palette_filtered
+                    .iter()
+                    .map(|cmd| cmd.label.to_string())
+                    .collect(),
+                selected: self.palette_selected,
+            })
+        } else {
+            None
+        };
+        let overlays = FrameOverlays {
+            search: search_overlay,
+            palette: palette_overlay,
+            paste_confirm: self.pending_paste.is_some(),
+            search_matches: &self.search_matches,
+            search_current: if self.search_matches.is_empty() {
+                None
+            } else {
+                Some(self.search_current)
+            },
+            split_handles: &self.last_handles,
+        };
+        let panes: Vec<PaneView> = self
+            .last_panes
+            .iter()
+            .filter_map(|&(tab_id, rect)| {
+                let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+                let tab = &self.tabs[index];
+                Some(PaneView {
+                    tab_id,
+                    term: &tab.terminal,
+                    rect,
+                    selection: view_selection(&tab.terminal, tab.selection),
+                    focused: index == self.active,
+                })
+            })
+            .collect();
+        {
+            let builder = FrameBuilder::new(
+                self.renderer.as_mut().unwrap(),
+                &mut self.scene,
+                &mut self.measure,
+                layout,
+                self.lang,
+                &self.config,
+                &self.presets,
+                theme_ref,
+                &mut self.ui,
+                &tabs_info,
+                active_entry,
+                &panes,
+                blink_on,
+                splash_info,
+                overlays,
+            );
+            builder.build();
+        }
+
+        let mut images: Vec<(u64, &Image)> =
+            self.logos.iter().map(|img| (img.id as u64, img)).collect();
+        for &(tab_id, _) in &self.last_panes {
+            if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
+                for (id, img) in &tab.terminal.graphics.images {
+                    let key = ((tab_id as u64) << 32) | (*id as u64);
+                    images.push((key, img));
+                }
+            }
+        }
+        let bg = theme_rgb(&theme_ref.background);
+        let background = [
+            bg[0] as f32 / 255.0,
+            bg[1] as f32 / 255.0,
+            bg[2] as f32 / 255.0,
+        ];
+        let opacity = self.config.opacity;
+
+        let gpu = self.gpu.as_mut().unwrap();
+        let renderer = self.renderer.as_mut().unwrap();
+        let frame = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let (cfg, transparent) = configure_surface(
+                    &gpu.surface,
+                    &gpu.adapter,
+                    &gpu.device,
+                    gpu.config.width.max(1),
+                    gpu.config.height.max(1),
+                );
+                gpu.config = cfg;
+                gpu.transparent = transparent;
+                window.request_redraw();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                eprintln!("darky: surface texture validation error");
+                return;
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        window.pre_present_notify();
+        renderer.draw(
+            &gpu.device,
+            &gpu.queue,
+            &view,
+            gpu.config.width,
+            gpu.config.height,
+            &self.scene,
+            &images,
+            background,
+            opacity,
+            corner_radius,
+            gpu.transparent,
+        );
+        gpu.queue.present(frame);
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.flush_save();
+        if !self.tabs.is_empty() {
+            self.save_session();
+        }
+        self.pty.close_all();
+    }
+}
+
+impl ApplicationHandler for App {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let mut attributes = WindowAttributes::default()
+            .with_title("Darky")
+            .with_surface_size(LogicalSize::new(980.0, 620.0))
+            .with_min_surface_size(LogicalSize::new(640.0, 400.0))
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_transparent(true);
+        if cfg!(not(target_os = "android")) {
+            if let Some(icon) = window_icon() {
+                attributes = attributes.with_window_icon(Some(icon));
+            }
+        }
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => window,
+            Err(err) => {
+                eprintln!("darky: could not create window: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let window: Arc<dyn Window> = Arc::from(window);
+        let window_id = window.id();
+        let display_handle = event_loop.owned_display_handle();
+        let mut instance_descriptor =
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle));
+        // wgpu creates one surface per enabled backend. On Android the Vulkan
+        // Android-surface handle connects the native window to the Vulkan API,
+        // which then makes EGL fail with "already connected" when presenting
+        // through GLES. Present via GLES, which every Android device has.
+        #[cfg(target_os = "android")]
+        {
+            instance_descriptor.backends = wgpu::Backends::GL;
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = &mut instance_descriptor;
+        let instance = wgpu::Instance::new(instance_descriptor);
+        let surface = match instance.create_surface(Arc::clone(&window)) {
+            Ok(surface) => surface,
+            Err(err) => {
+                eprintln!("darky: could not create surface: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let adapter =
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })) {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    eprintln!("darky: no compatible GPU adapter: {err}");
+                    event_loop.exit();
+                    return;
+                }
+            };
+        // Android phones commonly expose a GLES adapter whose per-stage
+        // storage-buffer limit is below wgpu's full desktop defaults; the
+        // renderer only needs uniform buffers and 2D textures.
+        #[cfg(target_os = "android")]
+        let required_limits = wgpu::Limits::downlevel_defaults()
+            .using_resolution(adapter.limits())
+            .using_alignment(adapter.limits());
+        #[cfg(not(target_os = "android"))]
+        let required_limits = wgpu::Limits::default();
+        let (device, queue) =
+            match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("darky device"),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                ..Default::default()
+            })) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("darky: could not create GPU device: {err}");
+                    event_loop.exit();
+                    return;
+                }
+            };
+        let size = window.surface_size();
+        let (config, transparent) = configure_surface(
+            &surface,
+            &adapter,
+            &device,
+            size.width.max(1),
+            size.height.max(1),
+        );
+        let mut renderer = Renderer::new(&device, &queue, config.format);
+        renderer.mono_family = effective_mono(&self.config);
+
+        self.window_id = Some(window_id);
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.gpu = Some(Gpu {
+            _instance: instance,
+            surface,
+            adapter,
+            device,
+            queue,
+            config,
+            transparent,
+        });
+
+        // Ask the platform IME to deliver composed text (Persian, CJK, dead keys).
+        // Android starts with the soft keyboard hidden and shows it on tap.
+        if cfg!(not(target_os = "android")) {
+            #[allow(deprecated)]
+            if let Some(window) = &self.window {
+                window.set_ime_allowed(true);
+            }
+        }
+
+        self.apply_config();
+        // Size the first terminal to the real surface before spawning a shell
+        // so the child never sees a startup SIGWINCH/clear-prompt race.
+        if let Some(window) = self.window.as_ref() {
+            let size = window.surface_size();
+            if size.width > 0 && size.height > 0 {
+                let scale = window.scale_factor() as f32;
+                let rtl = i18n::is_rtl(self.lang);
+                let insets = self.surface_insets(size.width, size.height);
+                let layout = {
+                    let renderer = self.renderer.as_mut().unwrap();
+                    compute_layout(
+                        renderer,
+                        size.width as f32,
+                        size.height as f32,
+                        scale,
+                        &self.config,
+                        self.ui.settings_open,
+                        rtl,
+                        insets,
+                    )
+                };
+                let cell_w = layout.cell_w.max(1.0);
+                let cell_h = layout.cell_h.max(1.0);
+                let pad = layout.pad;
+                let term = layout.term;
+                self.last_cols = (((term.w - 2.0 * pad).max(cell_w)) / cell_w)
+                    .floor()
+                    .max(1.0) as usize;
+                self.last_rows = (((term.h - 2.0 * pad).max(cell_h)) / cell_h)
+                    .floor()
+                    .max(1.0) as usize;
+                self.last_cell_px = (
+                    layout.cell_w.round().max(1.0) as u32,
+                    layout.cell_h.round().max(1.0) as u32,
+                );
+                self.last_pad = layout.pad;
+            }
+        }
+        if self.tabs.is_empty() && !self.restore_session() {
+            self.add_tab();
+        }
+        self.next_cwd_poll = Instant::now() + Duration::from_millis(450);
+        self.request_redraw();
+    }
+
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.drain_pty_events();
+        self.poll_shell_install();
+        self.poll_starship_install();
+        if self.config.close_on_exit && self.tabs.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.window_id != Some(window_id) {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                self.flush_save();
+                self.save_session();
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::SurfaceResized(_) => self.request_redraw(),
+            WindowEvent::ScaleFactorChanged { .. } => self.request_redraw(),
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    if self.poll_cwds() {
+                        self.request_redraw();
+                    }
+                    let report = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.terminal.focus_reporting);
+                    if report {
+                        self.send_active(b"\x1b[I");
+                    }
+                } else if self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|tab| tab.terminal.focus_reporting)
+                {
+                    self.send_active(b"\x1b[O");
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                if let Some((x, y)) = self.ui.hover {
+                    self.handle_pointer_moved(x, y);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.handle_key(event, event_loop),
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                self.ui.preedit.clear();
+                self.handle_ime_commit(&text);
+                self.request_redraw();
+            }
+            WindowEvent::Ime(Ime::Preedit(text, _)) => {
+                if self.ui.preedit != text {
+                    self.ui.preedit = text;
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                if self.ui.mobile_keyboard {
+                    self.ui.mobile_keyboard = false;
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Ime(_) => {}
+            WindowEvent::PointerMoved {
+                position, source, ..
+            } => match source {
+                PointerSource::Touch { finger_id, .. } => {
+                    if self.touch.is_some() {
+                        self.handle_touch_moved(finger_id, position.x as f32, position.y as f32);
+                    } else {
+                        self.handle_pointer_moved(position.x as f32, position.y as f32);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                PointerSource::Unknown => {
+                    if self.touch.is_some() {
+                        self.handle_touch_moved(
+                            FingerId::from_raw(0),
+                            position.x as f32,
+                            position.y as f32,
+                        );
+                    } else {
+                        self.handle_pointer_moved(position.x as f32, position.y as f32);
+                    }
+                }
+                _ => self.handle_pointer_moved(position.x as f32, position.y as f32),
+            },
+            WindowEvent::PointerEntered { position, kind, .. } => {
+                if !matches!(kind, winit::event::PointerKind::Touch(_)) {
+                    self.handle_pointer_moved(position.x as f32, position.y as f32);
+                }
+            }
+            WindowEvent::PointerLeft { kind, .. } => {
+                let is_touch = matches!(kind, winit::event::PointerKind::Touch(_))
+                    || (cfg!(target_os = "android")
+                        && matches!(kind, winit::event::PointerKind::Unknown));
+                if is_touch {
+                    self.touch = None;
+                }
+                if self.ui.hover.take().is_some() {
+                    self.request_redraw();
+                }
+                self.selection_drag = false;
+            }
+            WindowEvent::PointerButton {
+                state,
+                position,
+                button,
+                ..
+            } => self.handle_pointer_button(state, position, button, event_loop),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = self.ui.hover.unwrap_or((0.0, 0.0));
+                self.handle_wheel(delta, x, y);
+            }
+            WindowEvent::DragEntered { id, .. } => {
+                self.drop_state.enter();
+                let Ok(transfer) = event_loop.data_transfer(id) else {
+                    return;
+                };
+                let wanted = if transfer.has_type(&TypeHint::UriList) {
+                    Some(TypeHint::UriList)
+                } else if transfer.has_type(&TypeHint::Plaintext) {
+                    Some(TypeHint::Plaintext)
+                } else {
+                    None
+                };
+                if let Some(type_) = wanted {
+                    let _ = event_loop.set_valid_dnd_actions(id, &[DndAction::Copy]);
+                    self.dnd_fetch = event_loop.fetch_data_transfer(id, &type_).ok();
+                } else {
+                    let _ = event_loop.set_valid_dnd_actions(id, &[]);
+                    self.dnd_fetch = None;
+                }
+            }
+            WindowEvent::DragDropped { .. } => {
+                if let Some(paths) = self.drop_state.drop_pending() {
+                    self.drop_paths(paths);
+                }
+            }
+            WindowEvent::DragLeft { .. } => {
+                self.dnd_fetch = None;
+                self.drop_state.leave();
+            }
+            WindowEvent::DataTransferReceived { serial, value, .. } => {
+                if self.dnd_fetch != Some(serial) {
+                    return;
+                }
+                self.dnd_fetch = None;
+                let paths = match value.type_().hint() {
+                    Some(TypeHint::UriList) => match value.try_as_uris() {
+                        Ok(uris) => uris
+                            .iter()
+                            .filter_map(|uri| file_uri_to_path(uri))
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    },
+                    Some(TypeHint::Plaintext) => match value.try_as_string() {
+                        Ok(text) => text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| looks_like_drop_path(line))
+                            .map(str::to_string)
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                if let Some(paths) = self.drop_state.data(paths) {
+                    self.drop_paths(paths);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.poll_shell_install();
+        self.poll_starship_install();
+        if let Some(system_light) = self.appearance.poll() {
+            if system_light != self.system_light {
+                self.system_light = system_light;
+                if self.config.mode == "system" {
+                    self.apply_config();
+                } else {
+                    self.request_redraw();
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut wake = now + Duration::from_secs(2);
+
+        if !self.tabs.is_empty() && now >= self.next_cwd_poll {
+            if self.poll_cwds() {
+                self.request_redraw();
+            }
+            self.next_cwd_poll = now + Duration::from_millis(450);
+        }
+        if !self.tabs.is_empty() {
+            wake = wake.min(self.next_cwd_poll);
+        }
+
+        if let Some(deadline) = self.save_deadline {
+            if now >= deadline {
+                self.flush_save();
+            } else {
+                wake = wake.min(deadline);
+            }
+        }
+
+        if self.save_deadline.is_none() && now >= self.next_config_poll && self.poll_config(now) {
+            self.request_redraw();
+        }
+        wake = wake.min(self.next_config_poll);
+
+        if self.splash.is_some() {
+            if self.splash.as_ref().unwrap().alpha(now).is_none() {
+                self.splash = None;
+                self.request_redraw();
+            } else {
+                self.request_redraw();
+                wake = wake.min(now + Duration::from_millis(16));
+            }
+        }
+
+        if let Some(started) = self.sync_started {
+            let deadline = started + Duration::from_millis(150);
+            if now >= deadline {
+                self.sync_started = None;
+                self.request_redraw();
+            } else {
+                wake = wake.min(deadline);
+            }
+        }
+
+        if self.config.cursor_blink && !self.tabs.is_empty() {
+            let phase = self.blink_on(now);
+            if phase != self.last_drawn_blink_phase {
+                self.request_redraw();
+            }
+            let term_blink = self
+                .tabs
+                .get(self.active)
+                .map(|tab| tab.terminal.cursor_blink)
+                .unwrap_or(true);
+            if term_blink {
+                let elapsed = now.saturating_duration_since(self.last_input).as_millis() as u64;
+                let next_ms = (elapsed / 530 + 1) * 530;
+                wake = wake.min(self.last_input + Duration::from_millis(next_ms));
+            }
+        }
+
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseReport {
+    Press,
+    Release,
+    Motion,
+}
+
+fn mouse_button_code(button: Option<MouseButton>) -> Option<u8> {
+    match button {
+        Some(MouseButton::Left) => Some(0),
+        Some(MouseButton::Middle) => Some(1),
+        Some(MouseButton::Right) => Some(2),
+        _ => None,
+    }
+}
+
+/// Text selection and top-bar dragging are strictly left-button gestures;
+/// right- and middle-clicks must never arm `selection_drag`.
+fn gesture_starts_selection(button: Option<MouseButton>) -> bool {
+    button == Some(MouseButton::Left)
+}
+
+fn mouse_button_from_code(code: u8) -> Option<MouseButton> {
+    match code {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Middle),
+        2 => Some(MouseButton::Right),
+        _ => None,
+    }
+}
+
+fn encode_mouse(
+    term: &Terminal,
+    button: u8,
+    kind: MouseReport,
+    col: usize,
+    row: usize,
+    mods: ModifiersState,
+) -> Option<Vec<u8>> {
+    let mut cb = button;
+    let mut release_legacy = false;
+    match kind {
+        MouseReport::Motion => cb += 32,
+        MouseReport::Release => {
+            if term.mouse_encoding != MouseEncoding::Sgr {
+                release_legacy = true;
+            }
+        }
+        MouseReport::Press => {}
+    }
+    if release_legacy {
+        cb = 3;
+    }
+    if mods.shift_key() {
+        cb += 4;
+    }
+    if mods.alt_key() {
+        cb += 8;
+    }
+    if mods.control_key() {
+        cb += 16;
+    }
+    let x = (col as u32 + 1).min(2047) as usize;
+    let y = (row as u32 + 1).min(2047) as usize;
+    match term.mouse_encoding {
+        MouseEncoding::Sgr => {
+            let suffix = if kind == MouseReport::Release {
+                'm'
+            } else {
+                'M'
+            };
+            Some(format!("\x1b[<{cb};{x};{y}{suffix}").into_bytes())
+        }
+        MouseEncoding::Urxvt => {
+            let value = 32 + cb as u32;
+            Some(format!("\x1b[{value};{x};{y}M").into_bytes())
+        }
+        MouseEncoding::X10 => {
+            let mut out = vec![0x1b, b'[', b'M'];
+            out.push(32u8.saturating_add(cb));
+            out.push((32 + x).min(255) as u8);
+            out.push((32 + y).min(255) as u8);
+            Some(out)
+        }
+        MouseEncoding::Utf8 => {
+            let mut out = vec![0x1b, b'[', b'M'];
+            for value in [32 + cb as u32, 32 + x as u32, 32 + y as u32] {
+                if let Some(ch) = char::from_u32(value.min(0x10FFFF)) {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+fn wheel_lines(delta: MouseScrollDelta) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(pos) => {
+            let y = pos.y as f32;
+            if y.abs() < 1.0 {
+                0.0
+            } else {
+                y / 48.0
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+/// Rows per wheel notch, in the same sign convention as winit: positive
+/// values mean the content moves down (revealing older scrollback).
+const WHEEL_ROWS_PER_LINE: f32 = 3.0;
+
+/// Convert a wheel/touchpad scroll delta into fractional scrollback rows.
+fn wheel_scroll_rows(delta: MouseScrollDelta, cell_h: f32) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y * WHEEL_ROWS_PER_LINE,
+        MouseScrollDelta::PixelDelta(pos) => {
+            let h = if cell_h.is_finite() && cell_h > 0.0 {
+                cell_h
+            } else {
+                16.0
+            };
+            pos.y as f32 / h
+        }
+        _ => 0.0,
+    }
+}
+
+/// Apply a fractional row delta to the integer scroll offset, carrying the
+/// remainder into the next event so touchpad scrolling never gets rounded
+/// away to zero.
+fn apply_scroll_rows(current: usize, max: usize, remainder: f32, delta_rows: f32) -> (usize, f32) {
+    if !delta_rows.is_finite() {
+        return (current, 0.0);
+    }
+    let remainder = if remainder.is_finite() {
+        remainder
+    } else {
+        0.0
+    };
+    let total = remainder + delta_rows;
+    let whole = total.trunc();
+    let target = current as f32 + whole;
+    if target < 0.0 {
+        (0, 0.0)
+    } else if target > max as f32 {
+        (max, 0.0)
+    } else {
+        (target as usize, total - whole)
+    }
+}
+
+fn physical_base_char(code: KeyCode) -> Option<char> {
+    use KeyCode::*;
+    Some(match code {
+        KeyA => 'a',
+        KeyB => 'b',
+        KeyC => 'c',
+        KeyD => 'd',
+        KeyE => 'e',
+        KeyF => 'f',
+        KeyG => 'g',
+        KeyH => 'h',
+        KeyI => 'i',
+        KeyJ => 'j',
+        KeyK => 'k',
+        KeyL => 'l',
+        KeyM => 'm',
+        KeyN => 'n',
+        KeyO => 'o',
+        KeyP => 'p',
+        KeyQ => 'q',
+        KeyR => 'r',
+        KeyS => 's',
+        KeyT => 't',
+        KeyU => 'u',
+        KeyV => 'v',
+        KeyW => 'w',
+        KeyX => 'x',
+        KeyY => 'y',
+        KeyZ => 'z',
+        Digit0 => '0',
+        Digit1 => '1',
+        Digit2 => '2',
+        Digit3 => '3',
+        Digit4 => '4',
+        Digit5 => '5',
+        Digit6 => '6',
+        Digit7 => '7',
+        Digit8 => '8',
+        Digit9 => '9',
+        Backquote => '`',
+        Minus => '-',
+        Equal => '=',
+        BracketLeft => '[',
+        BracketRight => ']',
+        Backslash => '\\',
+        Semicolon => ';',
+        Quote => '\'',
+        Comma => ',',
+        Period => '.',
+        Slash => '/',
+        IntlBackslash => '\\',
+        Space => ' ',
+        _ => return None,
+    })
+}
+
+fn numpad_kitty_code(code: KeyCode) -> Option<u32> {
+    use KeyCode::*;
+    Some(match code {
+        Numpad0 => 57399,
+        Numpad1 => 57400,
+        Numpad2 => 57401,
+        Numpad3 => 57402,
+        Numpad4 => 57403,
+        Numpad5 => 57404,
+        Numpad6 => 57405,
+        Numpad7 => 57406,
+        Numpad8 => 57407,
+        Numpad9 => 57408,
+        NumpadDecimal => 57409,
+        NumpadDivide => 57410,
+        NumpadMultiply => 57411,
+        NumpadSubtract => 57412,
+        NumpadAdd => 57413,
+        NumpadEnter => 57414,
+        NumpadEqual => 57415,
+        NumpadComma => 57416,
+        _ => return None,
+    })
+}
+
+fn named_to_kitty(key: NamedKey) -> Option<u32> {
+    Some(match key {
+        NamedKey::Escape => KITTY_KEY_ESCAPE,
+        NamedKey::Enter => KITTY_KEY_ENTER,
+        NamedKey::Tab => KITTY_KEY_TAB,
+        NamedKey::Backspace => KITTY_KEY_BACKSPACE,
+        NamedKey::Insert => KITTY_KEY_INSERT,
+        NamedKey::Delete => KITTY_KEY_DELETE,
+        NamedKey::ArrowLeft => KITTY_KEY_LEFT,
+        NamedKey::ArrowRight => KITTY_KEY_RIGHT,
+        NamedKey::ArrowUp => KITTY_KEY_UP,
+        NamedKey::ArrowDown => KITTY_KEY_DOWN,
+        NamedKey::PageUp => KITTY_KEY_PAGE_UP,
+        NamedKey::PageDown => KITTY_KEY_PAGE_DOWN,
+        NamedKey::Home => KITTY_KEY_HOME,
+        NamedKey::End => KITTY_KEY_END,
+        NamedKey::F1 => KITTY_KEY_F1,
+        NamedKey::F2 => KITTY_KEY_F1 + 1,
+        NamedKey::F3 => KITTY_KEY_F1 + 2,
+        NamedKey::F4 => KITTY_KEY_F1 + 3,
+        NamedKey::F5 => KITTY_KEY_F1 + 4,
+        NamedKey::F6 => KITTY_KEY_F1 + 5,
+        NamedKey::F7 => KITTY_KEY_F1 + 6,
+        NamedKey::F8 => KITTY_KEY_F1 + 7,
+        NamedKey::F9 => KITTY_KEY_F1 + 8,
+        NamedKey::F10 => KITTY_KEY_F1 + 9,
+        NamedKey::F11 => KITTY_KEY_F1 + 10,
+        NamedKey::F12 => KITTY_KEY_F1 + 11,
+        NamedKey::F13 => KITTY_KEY_F1 + 12,
+        NamedKey::F14 => KITTY_KEY_F1 + 13,
+        NamedKey::F15 => KITTY_KEY_F1 + 14,
+        NamedKey::F16 => KITTY_KEY_F1 + 15,
+        NamedKey::F17 => KITTY_KEY_F1 + 16,
+        NamedKey::F18 => KITTY_KEY_F1 + 17,
+        NamedKey::F19 => KITTY_KEY_F1 + 18,
+        NamedKey::F20 => KITTY_KEY_F1 + 19,
+        NamedKey::F21 => KITTY_KEY_F1 + 20,
+        NamedKey::F22 => KITTY_KEY_F1 + 21,
+        NamedKey::F23 => KITTY_KEY_F1 + 22,
+        NamedKey::F24 => KITTY_KEY_F1 + 23,
+        NamedKey::F25 => KITTY_KEY_F1 + 24,
+        NamedKey::F26 => KITTY_KEY_F1 + 25,
+        NamedKey::F27 => KITTY_KEY_F1 + 26,
+        NamedKey::F28 => KITTY_KEY_F1 + 27,
+        NamedKey::F29 => KITTY_KEY_F1 + 28,
+        NamedKey::F30 => KITTY_KEY_F1 + 29,
+        NamedKey::F31 => KITTY_KEY_F1 + 30,
+        NamedKey::F32 => KITTY_KEY_F1 + 31,
+        NamedKey::F33 => KITTY_KEY_F1 + 32,
+        NamedKey::F34 => KITTY_KEY_F1 + 33,
+        NamedKey::F35 => KITTY_KEY_F1 + 34,
+        _ => return None,
+    })
+}
+
+fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -> KeyInput {
+    let shift = mods.shift_key();
+    let ctrl = mods.control_key();
+    let alt = mods.alt_key();
+    let meta = mods.meta_key();
+    let mut kitty_mods = 0u8;
+    if shift {
+        kitty_mods |= KITTY_MOD_SHIFT;
+    }
+    if alt {
+        kitty_mods |= KITTY_MOD_ALT;
+    }
+    if ctrl {
+        kitty_mods |= KITTY_MOD_CTRL;
+    }
+    if meta {
+        kitty_mods |= KITTY_MOD_SUPER;
+    }
+
+    let pk = match event.physical_key {
+        PhysicalKey::Code(code) => Some(code),
+        PhysicalKey::Unidentified(_) => None,
+    };
+    let keypad = event.location == KeyLocation::Numpad;
+    let unmod_char = match &event.key_without_modifiers {
+        Key::Character(s) => s.chars().next(),
+        _ => None,
+    };
+    let logical_named = match &event.logical_key {
+        Key::Named(named) => Some(*named),
+        // Android's KeyCharacterMap reports Enter/Tab/Escape/Backspace as
+        // control characters, so winit surfaces them as `Character("\n")`
+        // instead of named keys. Recover the named key from the physical code.
+        Key::Character(s) if s.chars().all(|c| c.is_control()) => match pk {
+            Some(KeyCode::Enter) | Some(KeyCode::NumpadEnter) => Some(NamedKey::Enter),
+            Some(KeyCode::Tab) => Some(NamedKey::Tab),
+            Some(KeyCode::Backspace) => Some(NamedKey::Backspace),
+            Some(KeyCode::Escape) => Some(NamedKey::Escape),
+            Some(KeyCode::Delete) => Some(NamedKey::Delete),
+            _ => None,
+        },
+        _ => None,
+    };
+    let event_text = event.text.as_ref().map(|s| s.to_string());
+
+    let mut code = None;
+    let mut shifted = None;
+    let mut base_layout = None;
+
+    if kitty_active && keypad {
+        if let Some(kp) = pk.and_then(numpad_kitty_code) {
+            code = Some(kp);
+        }
+    }
+    if code.is_none() {
+        if let Some(ch) = unmod_char {
+            let lower = ch.to_lowercase().next().unwrap_or(ch);
+            code = Some(lower as u32);
+            if shift {
+                if let Some(text_char) = event_text.as_ref().and_then(|t| t.chars().next()) {
+                    if text_char as u32 != lower as u32 && !text_char.is_control() {
+                        shifted = Some(text_char as u32);
+                    }
+                }
+            }
+            if let Some(base_char) = pk.and_then(physical_base_char) {
+                if base_char as u32 != lower as u32 {
+                    base_layout = Some(base_char as u32);
+                }
+            }
+        } else if let Some(named_code) = logical_named.and_then(named_to_kitty) {
+            code = Some(named_code);
+        } else if let Some(ch) = event_text.as_ref().and_then(|t| t.chars().next()) {
+            if !ch.is_control() {
+                code = Some(ch as u32);
+            }
+        }
+    }
+    let code = code.unwrap_or(0);
+
+    let text = if kitty_active {
+        if !ctrl
+            && !meta
+            && !matches!(
+                logical_named,
+                Some(NamedKey::Enter)
+                    | Some(NamedKey::Tab)
+                    | Some(NamedKey::Escape)
+                    | Some(NamedKey::Backspace)
+            )
+        {
+            let printable = event_text
+                .as_ref()
+                .map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>())
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    unmod_char
+                        .filter(|ch| !ch.is_control())
+                        .map(|ch| ch.to_string())
+                });
+            printable
+        } else {
+            None
+        }
+    } else {
+        let mut legacy_text: Option<String> = None;
+        match logical_named {
+            Some(NamedKey::Escape) => legacy_text = Some("\x1b".to_string()),
+            Some(NamedKey::Enter) => legacy_text = Some("\r".to_string()),
+            Some(NamedKey::Tab) => legacy_text = Some("\t".to_string()),
+            Some(NamedKey::Backspace) => legacy_text = Some("\x7f".to_string()),
+            _ => {}
+        }
+        if legacy_text.is_none() {
+            legacy_text = event_text
+                .as_ref()
+                .map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>())
+                .filter(|t| !t.is_empty());
+        }
+        if legacy_text.is_none() {
+            if let Some(ch) = unmod_char {
+                if !ch.is_control() {
+                    legacy_text = Some(ch.to_string());
+                }
+            }
+        }
+        if ctrl {
+            if let Some(ch) = unmod_char {
+                if ch.is_ascii_alphabetic() {
+                    legacy_text = Some(ch.to_ascii_lowercase().to_string());
+                }
+            }
+        }
+        legacy_text
+    };
+
+    let event_type = if event.state == ElementState::Released {
+        KeyEventType::Release
+    } else if event.repeat {
+        KeyEventType::Repeat
+    } else {
+        KeyEventType::Press
+    };
+
+    KeyInput {
+        code,
+        shifted,
+        base_layout,
+        text,
+        mods: kitty_mods,
+        event_type,
+        keypad,
+    }
+}
+
+fn osc52_texts(requests: Vec<Vec<u8>>, allow: bool) -> Vec<String> {
+    if !allow {
+        return Vec::new();
+    }
+    requests
+        .into_iter()
+        .filter_map(|data| String::from_utf8(data).ok())
+        .collect()
+}
+
+fn selection_text_for(term: &Terminal, selection: Option<Selection>) -> Option<String> {
+    let selection = selection?.normalized();
+    let ((r0, c0), (r1, c1)) = selection;
+    let mut out = String::new();
+    for abs_row in r0..=r1 {
+        let Some(line) = term.absolute_line(abs_row) else {
+            continue;
+        };
+        let mut start_col = if abs_row == r0 { c0 } else { 0 };
+        if start_col > 0
+            && line
+                .cells
+                .get(start_col)
+                .is_some_and(darky_term::Cell::is_spacer)
+        {
+            start_col -= 1;
+        }
+        if line.cells.is_empty() {
+            if abs_row < r1 && !line.wrapped {
+                out.push('\n');
+            }
+            continue;
+        }
+        let end = if abs_row == r1 {
+            c1.min(line.cells.len().saturating_sub(1))
+        } else {
+            line.cells.len().saturating_sub(1)
+        };
+        let mut row_text = String::new();
+        for col in start_col..=end {
+            if let Some(cell) = line.cells.get(col) {
+                if cell.is_spacer() {
+                    continue;
+                }
+                row_text.push_str(&cell.text());
+            }
+        }
+        let trimmed = row_text.trim_end_matches(' ');
+        out.push_str(trimmed);
+        if abs_row < r1 && !line.wrapped {
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn restore_scroll_after_feed(term: &mut Terminal, offset_before: usize, pushed_before: u64) {
+    if offset_before == 0 {
+        return;
+    }
+    if term.scrolled_lines < pushed_before || term.scroll_offset == 0 {
+        term.scroll_offset = 0;
+    } else {
+        let pushed = (term.scrolled_lines - pushed_before) as usize;
+        term.scroll_offset = (offset_before + pushed).min(term.max_scroll_offset());
+    }
+}
+
+fn view_selection(term: &Terminal, selection: Option<Selection>) -> Option<Selection> {
+    let sel = selection?.normalized();
+    let rows = term.rows;
+    let top = term
+        .scrolled_lines
+        .saturating_sub(term.scroll_offset as u64);
+    let bottom = top.saturating_add(rows.saturating_sub(1) as u64);
+    let start = sel.0 .0 as u64;
+    let end = sel.1 .0 as u64;
+    if end < top || start > bottom {
+        return None;
+    }
+    let (anchor_row, anchor_col) = if start < top {
+        (0, 0)
+    } else {
+        (term.viewport_row(sel.0 .0)?, sel.0 .1)
+    };
+    let (head_row, head_col) = if end > bottom {
+        (rows.saturating_sub(1), term.cols.saturating_sub(1))
+    } else {
+        (term.viewport_row(sel.1 .0)?, sel.1 .1)
+    };
+    Some(Selection {
+        anchor: (anchor_row, anchor_col),
+        head: (head_row, head_col),
+    })
+}
+
+fn canonical_plus(binding: &str) -> String {
+    if binding.ends_with("+=") && binding.contains("shift+") {
+        binding.replace("shift+", "")
+    } else {
+        binding.to_string()
+    }
+}
+
+/// Given OSC 133 marks and a clicked absolute line, return the half-open
+/// line range of the output belonging to the command under the cursor.
+fn command_output_range(marks: &[(char, u64)], clicked: i64) -> Option<(u64, u64)> {
+    let mut blocks: Vec<(u64, u64)> = Vec::new();
+    let mut open: Option<u64> = None;
+    for &(kind, line) in marks {
+        if kind == 'C' {
+            open = Some(line);
+        } else if kind == 'D' {
+            if let Some(start) = open.take() {
+                if line > start {
+                    blocks.push((start, line));
+                }
+            }
+        }
+    }
+    // Clicking inside a command's output selects exactly that block.
+    if let Some(&(start, end)) = blocks
+        .iter()
+        .find(|(start, end)| clicked >= *start as i64 && clicked < *end as i64)
+    {
+        return Some((start, end));
+    }
+    // Clicking on a prompt line selects the output of the command that follows
+    // that prompt, never the previous command's output as well.
+    let on_prompt = marks
+        .iter()
+        .any(|&(kind, line)| matches!(kind, 'A' | 'B') && line as i64 == clicked);
+    if on_prompt {
+        return blocks
+            .into_iter()
+            .find(|(start, _)| *start as i64 >= clicked);
+    }
+    None
+}
+
+fn search_terminal(
+    term: &Terminal,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> Vec<SearchMatch> {
+    let mut matches = Vec::new();
+    if query.is_empty() {
+        return matches;
+    }
+    let pattern = if use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let Ok(re) = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(256 * 1024)
+        .build()
+    else {
+        return matches;
+    };
+    for (abs_row, line) in term.searchable_lines().into_iter().rev() {
+        let mut text = String::new();
+        let mut owners: Vec<usize> = Vec::new();
+        for (col, cell) in line.cells.iter().enumerate() {
+            if cell.is_spacer() {
+                continue;
+            }
+            let before = text.len();
+            text.push(cell.ch);
+            if let Some(extra) = &cell.extra {
+                text.push_str(extra);
+            }
+            let added = text[before..].chars().count();
+            for _ in 0..added {
+                owners.push(col);
+            }
+        }
+        let line_matches: Vec<_> = re.find_iter(&text).collect();
+        for m in line_matches.into_iter().rev() {
+            if m.end() <= m.start() || m.start() >= text.len() {
+                continue;
+            }
+            let start_char = text[..m.start()].chars().count();
+            let end_char = text[..m.end()].chars().count();
+            let Some(&start) = owners.get(start_char) else {
+                continue;
+            };
+            let end = owners
+                .get(end_char.saturating_sub(1))
+                .map(|col| col + 1)
+                .unwrap_or(start + 1);
+            matches.push(SearchMatch {
+                abs_row,
+                start,
+                end: end.max(start + 1),
+            });
+            if matches.len() >= 500 {
+                matches.reverse();
+                return matches;
+            }
+        }
+    }
+    matches.reverse();
+    matches
+}
+
+/// Find a plain URL touching the given viewport cell, including URLs that
+/// were soft-wrapped over several rows.
+fn url_at_view_cell(term: &Terminal, view_row: usize, view_col: usize) -> Option<String> {
+    if view_row >= term.rows || view_col >= term.cols {
+        return None;
+    }
+    let scroll = term.scroll_offset;
+    let mut first = view_row;
+    while first > 0 {
+        let prev = term.view_line(first - 1, scroll)?;
+        if !prev.wrapped {
+            break;
+        }
+        first -= 1;
+    }
+    let mut text = String::new();
+    let mut cells: Vec<(usize, usize)> = Vec::new();
+    let mut row = first;
+    loop {
+        let line = term.view_line(row, scroll)?;
+        for (col, cell) in line.cells.iter().enumerate() {
+            if cell.is_spacer() {
+                continue;
+            }
+            let before = text.len();
+            text.push(cell.ch);
+            if let Some(extra) = &cell.extra {
+                text.push_str(extra);
+            }
+            let added = text[before..].chars().count();
+            for _ in 0..added {
+                cells.push((row, col));
+            }
+        }
+        if !line.wrapped || row + 1 >= term.rows {
+            break;
+        }
+        row += 1;
+    }
+    for (start, end, url) in find_urls(&text) {
+        let start_char = text[..start].chars().count();
+        let end_char = text[..end].chars().count();
+        let hit = cells
+            .get(start_char..end_char)
+            .is_some_and(|slice| slice.contains(&(view_row, view_col)));
+        if hit {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn normalize_shortcut(raw: &str) -> String {
+    let replaced = raw.trim().replace("++", "+plus");
+    let mut modifiers: Vec<&str> = Vec::new();
+    let mut key = String::new();
+    for part in replaced.split('+') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.push("ctrl"),
+            "alt" | "option" => modifiers.push("alt"),
+            "shift" => modifiers.push("shift"),
+            "super" | "meta" | "win" | "cmd" => modifiers.push("super"),
+            _ => {
+                key = match token.to_ascii_lowercase().as_str() {
+                    "plus" => "=".to_string(),
+                    "minus" => "-".to_string(),
+                    "esc" => "escape".to_string(),
+                    "return" => "enter".to_string(),
+                    "del" => "delete".to_string(),
+                    "spacebar" => "space".to_string(),
+                    other => other.to_string(),
+                };
+            }
+        }
+    }
+    modifiers.sort_by_key(|m| match *m {
+        "ctrl" => 0,
+        "alt" => 1,
+        "shift" => 2,
+        _ => 3,
+    });
+    modifiers.dedup();
+    if key.is_empty() {
+        return String::new();
+    }
+    if modifiers.is_empty() {
+        key
+    } else {
+        format!("{}+{}", modifiers.join("+"), key)
+    }
+}
+
+fn event_key_label(event: &KeyEvent) -> String {
+    match event.physical_key {
+        PhysicalKey::Code(code) => {
+            let label = match code {
+                KeyCode::KeyA => "a",
+                KeyCode::KeyB => "b",
+                KeyCode::KeyC => "c",
+                KeyCode::KeyD => "d",
+                KeyCode::KeyE => "e",
+                KeyCode::KeyF => "f",
+                KeyCode::KeyG => "g",
+                KeyCode::KeyH => "h",
+                KeyCode::KeyI => "i",
+                KeyCode::KeyJ => "j",
+                KeyCode::KeyK => "k",
+                KeyCode::KeyL => "l",
+                KeyCode::KeyM => "m",
+                KeyCode::KeyN => "n",
+                KeyCode::KeyO => "o",
+                KeyCode::KeyP => "p",
+                KeyCode::KeyQ => "q",
+                KeyCode::KeyR => "r",
+                KeyCode::KeyS => "s",
+                KeyCode::KeyT => "t",
+                KeyCode::KeyU => "u",
+                KeyCode::KeyV => "v",
+                KeyCode::KeyW => "w",
+                KeyCode::KeyX => "x",
+                KeyCode::KeyY => "y",
+                KeyCode::KeyZ => "z",
+                KeyCode::Digit0 => "0",
+                KeyCode::Digit1 => "1",
+                KeyCode::Digit2 => "2",
+                KeyCode::Digit3 => "3",
+                KeyCode::Digit4 => "4",
+                KeyCode::Digit5 => "5",
+                KeyCode::Digit6 => "6",
+                KeyCode::Digit7 => "7",
+                KeyCode::Digit8 => "8",
+                KeyCode::Digit9 => "9",
+                KeyCode::Comma => ",",
+                KeyCode::Period => ".",
+                KeyCode::Minus => "-",
+                KeyCode::Equal => "=",
+                KeyCode::Slash => "/",
+                KeyCode::Backslash => "\\",
+                KeyCode::Space => "space",
+                KeyCode::Tab => "tab",
+                KeyCode::Enter => "enter",
+                KeyCode::Escape => "escape",
+                KeyCode::ArrowLeft => "left",
+                KeyCode::ArrowRight => "right",
+                KeyCode::ArrowUp => "up",
+                KeyCode::ArrowDown => "down",
+                KeyCode::PageUp => "pageup",
+                KeyCode::PageDown => "pagedown",
+                KeyCode::Home => "home",
+                KeyCode::End => "end",
+                KeyCode::Delete => "delete",
+                KeyCode::Backspace => "backspace",
+                KeyCode::NumpadAdd => "=",
+                KeyCode::NumpadSubtract => "-",
+                KeyCode::Numpad0 => "0",
+                other => return format!("{other:?}").to_ascii_lowercase(),
+            };
+            label.to_string()
+        }
+        PhysicalKey::Unidentified(_) => String::new(),
+    }
+}
+
+fn shortcut_name(event: &KeyEvent, mods: ModifiersState) -> String {
+    let key = event_key_label(event);
+    if key.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if mods.control_key() {
+        parts.push("ctrl");
+    }
+    if mods.alt_key() {
+        parts.push("alt");
+    }
+    if mods.shift_key() {
+        parts.push("shift");
+    }
+    if mods.meta_key() {
+        parts.push("super");
+    }
+    if parts.is_empty() {
+        key
+    } else {
+        format!("{}+{}", parts.join("+"), key)
+    }
+}
+
+/// Quote a dropped path for the shell, using ANSI-C `$'...'` quoting when
+/// control characters are present so raw Ctrl/ESC/CR bytes can never reach
+/// the PTY.
+fn shell_quote_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if text.chars().any(|c| c.is_control()) {
+        let mut out = String::from("$'");
+        for ch in text.chars() {
+            match ch {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).as_bytes() {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Decode a `file://` URI (or a plain filesystem path) into a local path.
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    if uri.is_empty() {
+        return None;
+    }
+    let raw = if let Some(rest) = uri.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        if !rest.starts_with('/') {
+            return None;
+        }
+        rest
+    } else if uri.starts_with('/') || uri.starts_with("./") || uri.starts_with("../") {
+        uri
+    } else {
+        return None;
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(value) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = String::from_utf8(out).ok()?;
+    (!path.is_empty()).then_some(path)
+}
+
+fn looks_like_drop_path(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.contains('\0') {
+        return false;
+    }
+    (line.starts_with('/') || line.starts_with("./") || line.starts_with("../"))
+        && std::path::Path::new(line).exists()
+}
+
+/// Multi-line or destructive text pasted while bracketed paste is off needs
+/// explicit confirmation before it is sent to the shell.
+fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
+    if bracketed {
+        return false;
+    }
+    if text.contains('\n') || text.contains('\r') {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    // Split shell separators into their own tokens so `;sudo` and `x|sh`
+    // cannot hide dangerous commands from the token checks below.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in lower.chars() {
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else if matches!(ch, ';' | '|' | '&' | '(' | ')' | '`' | '<' | '>') {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let normalized: Vec<&str> = tokens
+        .iter()
+        .map(|token| token.rsplit('/').next().unwrap_or(token))
+        .collect();
+    let padded = format!(" {} ", normalized.join(" "));
+    const DANGEROUS: &[&str] = &[
+        " sudo ",
+        " doas ",
+        " pkexec ",
+        " rm -rf ",
+        " rm -fr ",
+        " rm -r -f ",
+        " shutdown ",
+        " reboot ",
+        " mkfs",
+        " dd if=",
+        " chmod -r 777 ",
+        ":(){",
+    ];
+    let compact = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if DANGEROUS
+        .iter()
+        .any(|pattern| padded.contains(pattern) || compact.contains(pattern))
+    {
+        return true;
+    }
+    // Piping downloaded or generated content straight into a shell.
+    tokens.windows(2).any(|pair| {
+        pair[0] == "|"
+            && matches!(
+                pair[1].rsplit('/').next().unwrap_or(""),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+            )
+    })
+}
+
+/// Find plain URLs in a logical line and return byte ranges.
+fn find_urls(text: &str) -> Vec<(usize, usize, String)> {
+    const PREFIXES: [&str; 5] = ["https://", "http://", "file://", "mailto:", "www."];
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < text.len() {
+        let Some((start, prefix)) = PREFIXES
+            .iter()
+            .filter_map(|prefix| text[index..].find(prefix).map(|rel| (index + rel, *prefix)))
+            .min_by_key(|(start, _)| *start)
+        else {
+            break;
+        };
+        let mut end = text.len();
+        for (offset, ch) in text[start..].char_indices() {
+            if offset == 0 {
+                continue;
+            }
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                end = start + offset;
+                break;
+            }
+        }
+        loop {
+            let candidate = &text[start..end];
+            let last = candidate.chars().next_back().unwrap_or(' ');
+            let unbalanced = match last {
+                ')' => candidate.matches(')').count() > candidate.matches('(').count(),
+                ']' => candidate.matches(']').count() > candidate.matches('[').count(),
+                '}' => candidate.matches('}').count() > candidate.matches('{').count(),
+                _ => false,
+            };
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') || unbalanced {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let candidate = &text[start..end];
+        let valid = match prefix {
+            "www." => candidate.len() > 4,
+            "mailto:" => candidate.len() > 7,
+            _ => candidate.len() > prefix.len() + 1,
+        };
+        if valid {
+            let url = if prefix == "www." {
+                format!("https://{candidate}")
+            } else {
+                candidate.to_string()
+            };
+            out.push((start, end, url));
+        }
+        index = end.max(start + 1);
+    }
+    out
+}
+
+/// Normalize clipboard text before sending it to the shell. Control characters
+/// other than CR/TAB are dropped so an embedded `ESC[201~` cannot terminate
+/// bracketed paste and turn the remainder into typed input.
+fn normalize_paste(text: &str) -> String {
+    text.replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|&c| c == '\r' || c == '\t' || !c.is_control())
+        .collect()
+}
+
+fn open_url(url: &str) {
+    let allowed = ["http://", "https://", "mailto:", "file://"];
+    if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
+        return;
+    }
+    let url = url.to_string();
+    let _ = std::thread::Builder::new()
+        .name("darky-open-url".into())
+        .spawn(move || {
+            #[cfg(target_os = "android")]
+            let mut command = {
+                let mut cmd = std::process::Command::new("am");
+                cmd.args(["start", "-a", "android.intent.action.VIEW", "-d", &url]);
+                cmd
+            };
+            #[cfg(not(target_os = "android"))]
+            let mut command = {
+                let mut cmd = std::process::Command::new("xdg-open");
+                cmd.arg(&url);
+                cmd
+            };
+            let _ = command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+}
+
+pub fn run_desktop() {
+    let event_loop = match EventLoop::new() {
+        Ok(event_loop) => event_loop,
+        Err(err) => {
+            eprintln!("darky: could not start event loop: {err}");
+            std::process::exit(1);
+        }
+    };
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let app = App::new(proxy);
+    if let Err(err) = event_loop.run_app(Box::new(app)) {
+        eprintln!("darky: event loop error: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_paths_wait_for_real_drop() {
+        let mut state = DropState::default();
+        state.enter();
+        // Data arriving during hover is only prefetched, never sent.
+        assert_eq!(state.data(vec!["/tmp/a".into()]), None);
+        assert_eq!(state.drop_pending(), Some(vec!["/tmp/a".into()]));
+        // Data that arrives late (after DragDropped) is delivered directly.
+        assert_eq!(
+            state.data(vec!["/tmp/b".into()]),
+            Some(vec!["/tmp/b".into()])
+        );
+        // Leaving or re-entering discards stale pending data and drop state.
+        state.enter();
+        assert_eq!(state.data(vec!["/tmp/stale".into()]), None);
+        state.leave();
+        assert_eq!(state.data(vec!["/tmp/c".into()]), None);
+        assert_eq!(state.drop_pending(), Some(vec!["/tmp/c".into()]));
+        state.enter();
+        // A fresh drag drops exactly once and never replays the payload.
+        assert_eq!(state.data(vec!["/tmp/d".into()]), None);
+        assert_eq!(state.drop_pending(), Some(vec!["/tmp/d".into()]));
+        assert_eq!(state.drop_pending(), None);
+    }
+
+    #[test]
+    fn paste_cannot_escape_bracketed_mode() {
+        let hostile = "safe\x1b[201~\rrm -rf ~\x03\nnext\tline";
+        let clean = normalize_paste(hostile);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x03'));
+        assert!(clean.contains("safe[201~"));
+        assert!(clean.contains('\r'));
+        assert!(clean.contains('\t'));
+    }
+
+    #[test]
+    fn shortcut_names_normalize_modifiers_and_aliases() {
+        assert_eq!(normalize_shortcut("Ctrl+Shift+C"), "ctrl+shift+c");
+        assert_eq!(normalize_shortcut("Shift+Ctrl+C"), "ctrl+shift+c");
+        assert_eq!(normalize_shortcut("Ctrl++"), "ctrl+=");
+        assert_eq!(normalize_shortcut("Ctrl+="), "ctrl+=");
+        assert_eq!(normalize_shortcut("Ctrl+Plus"), "ctrl+=");
+        assert_eq!(normalize_shortcut(" Option + Meta + X "), "alt+super+x");
+        assert_eq!(normalize_shortcut("Ctrl+Escape"), "ctrl+escape");
+        assert_eq!(normalize_shortcut("Ctrl+Esc"), "ctrl+escape");
+        assert_eq!(normalize_shortcut(""), "");
+    }
+
+    #[test]
+    fn shell_quote_handles_spaces_and_apostrophes() {
+        assert_eq!(
+            shell_quote_path(std::path::Path::new("/tmp/a b")),
+            "'/tmp/a b'"
+        );
+        assert_eq!(
+            shell_quote_path(std::path::Path::new("/tmp/a'b")),
+            r"'/tmp/a'\''b'"
+        );
+    }
+
+    #[test]
+    fn unsafe_paste_guard_only_when_unbracketed() {
+        assert!(!is_unsafe_paste("line one\nline two", true));
+        assert!(is_unsafe_paste("line one\nline two", false));
+        assert!(is_unsafe_paste("sudo rm -rf /", false));
+        assert!(is_unsafe_paste("echo rm -rf /", false));
+        assert!(is_unsafe_paste("sudo", false));
+        assert!(is_unsafe_paste("echo ok\t&&\tsudo ls", false));
+        assert!(is_unsafe_paste("mkfs.ext4 /dev/sda", false));
+        assert!(!is_unsafe_paste("cargo test --workspace", false));
+        assert!(!is_unsafe_paste("sudoers file", false));
+        assert!(is_unsafe_paste(":(){ :|:& };:", false));
+    }
+
+    #[test]
+    fn plaintext_drops_must_be_existing_paths() {
+        assert!(looks_like_drop_path("/"));
+        assert!(looks_like_drop_path("./Cargo.toml"));
+        assert!(!looks_like_drop_path("/definitely/not/a/real/path"));
+        assert!(!looks_like_drop_path("https://example.com/x"));
+        assert!(!looks_like_drop_path("just some text"));
+    }
+
+    #[test]
+    fn file_uris_decode_to_paths() {
+        assert_eq!(
+            file_uri_to_path("file:///tmp/a%20b.txt").as_deref(),
+            Some("/tmp/a b.txt")
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/home/user/x").as_deref(),
+            Some("/home/user/x")
+        );
+        assert_eq!(
+            file_uri_to_path("/plain/path").as_deref(),
+            Some("/plain/path")
+        );
+        assert_eq!(file_uri_to_path("https://example.com"), None);
+        assert_eq!(file_uri_to_path("file://remote/path"), None);
+    }
+
+    #[test]
+    fn plain_urls_scan_common_punctuation() {
+        let found = find_urls("see (https://example.com/a). and www.test.org, ok");
+        let urls: Vec<&str> = found.iter().map(|(_, _, url)| url.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/a", "https://www.test.org"]);
+    }
+
+    #[test]
+    fn detects_wrapped_url_across_terminal_rows() {
+        let mut term = Terminal::new(10, 4, 100);
+        term.feed(b"go http://example.com");
+        assert_eq!(
+            url_at_view_cell(&term, 0, 3).as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            url_at_view_cell(&term, 2, 0).as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(url_at_view_cell(&term, 0, 0), None);
+    }
+
+    #[test]
+    fn terminal_search_finds_plain_and_regex_matches() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed(b"hello world\r\nfoo Hello bar");
+        let insensitive = search_terminal(&term, "hello", false, false);
+        assert_eq!(insensitive.len(), 2);
+        assert_eq!((insensitive[0].abs_row, insensitive[0].start), (0, 0));
+        assert_eq!((insensitive[1].abs_row, insensitive[1].start), (1, 4));
+        let sensitive = search_terminal(&term, "hello", true, false);
+        assert_eq!(sensitive.len(), 1);
+        let regex = search_terminal(&term, "h[ae]llo", false, true);
+        assert_eq!(regex.len(), 2);
+        assert!(search_terminal(&term, "(", false, true).is_empty());
+        assert!(search_terminal(&term, "", false, false).is_empty());
+    }
+
+    #[test]
+    fn split_tree_roundtrips_through_json() {
+        let node = SplitNode::Split {
+            axis: SplitAxis::Rows,
+            ratio: 0.35,
+            first: Box::new(SplitNode::Leaf { tab: 7 }),
+            second: Box::new(SplitNode::Split {
+                axis: SplitAxis::Columns,
+                ratio: 0.6,
+                first: Box::new(SplitNode::Leaf { tab: 9 }),
+                second: Box::new(SplitNode::Leaf { tab: 11 }),
+            }),
+        };
+        let ids = [7usize, 9, 11];
+        let json = node.to_json(&ids);
+        let parsed = SplitNode::from_json(&json, &ids).unwrap();
+        let mut leaves = Vec::new();
+        parsed.leaf_tabs(&mut leaves);
+        assert_eq!(leaves, ids);
+        match parsed {
+            SplitNode::Split { axis, ratio, .. } => {
+                assert_eq!(axis, SplitAxis::Rows);
+                assert!((ratio - 0.35).abs() < 1e-6);
+            }
+            _ => panic!("expected split"),
+        }
+        assert!(SplitNode::from_json(&json, &[7, 9]).is_none());
+        assert!(SplitNode::from_json(&serde_json::json!({"axis":"diagonal"}), &ids).is_none());
+    }
+
+    #[test]
+    fn command_output_range_tracks_latest_output_block() {
+        let marks = [
+            ('A', 2),
+            ('B', 2),
+            ('C', 3),
+            ('D', 5),
+            ('A', 6),
+            ('B', 6),
+            ('C', 7),
+            ('D', 9),
+        ];
+        assert_eq!(command_output_range(&marks, 3), Some((3, 5)));
+        assert_eq!(command_output_range(&marks, 4), Some((3, 5)));
+        assert_eq!(command_output_range(&marks, 8), Some((7, 9)));
+        assert_eq!(command_output_range(&marks, 1), None);
+        assert_eq!(command_output_range(&marks, 12), None);
+    }
+
+    #[test]
+    fn split_tree_layout_focus_and_collapse() {
+        let node = SplitNode::Split {
+            axis: SplitAxis::Columns,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf { tab: 1 }),
+            second: Box::new(SplitNode::Leaf { tab: 2 }),
+        };
+        let mut rects = Vec::new();
+        let mut handles = Vec::new();
+        node.collect(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            2.0,
+            &mut rects,
+            &mut handles,
+            Vec::new(),
+        );
+        assert_eq!(rects.len(), 2);
+        assert_eq!(handles.len(), 1);
+        assert!((rects[0].1.w - 49.0).abs() < 0.01);
+        assert!((rects[1].1.x - 51.0).abs() < 0.01);
+        assert!(node.contains(1) && node.contains(2));
+        let remaining = node.remove_tab(2).unwrap();
+        assert!(matches!(remaining, SplitNode::Leaf { tab: 1 }));
+        assert!(remaining.remove_tab(1).is_none());
+    }
+
+    #[test]
+    fn restore_scroll_handles_csi3j_and_new_output() {
+        let mut term = Terminal::new(10, 3, 10);
+        term.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        assert!(term.scrolled_lines > 0);
+        let pushed_before = term.scrolled_lines;
+        term.scroll_offset = 2;
+        term.feed(b"\x1b[3J");
+        // Scrollback is cleared and scrolled_lines resets; the old subtraction
+        // `scrolled_lines - pushed_before` underflowed here.
+        restore_scroll_after_feed(&mut term, 2, pushed_before);
+        assert_eq!(term.scroll_offset, 0);
+
+        let mut term = Terminal::new(10, 3, 10);
+        term.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+        let pushed_before = term.scrolled_lines;
+        term.scroll_offset = 1;
+        term.feed(b"\r\n7");
+        assert_eq!(term.scrolled_lines, pushed_before + 1);
+        restore_scroll_after_feed(&mut term, 1, pushed_before);
+        assert_eq!(term.scroll_offset, 2);
+    }
+
+    #[test]
+    fn selection_uses_absolute_rows_and_survives_scrolling() {
+        let mut term = Terminal::new(10, 3, 100);
+        term.feed(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\nline5");
+        assert_eq!(term.scrolled_lines, 3);
+        let full = Some(Selection {
+            anchor: (0, 0),
+            head: (5, 9),
+        });
+        // Even scrolled away from the start, the full buffer text is copied.
+        term.scroll_offset = 2;
+        assert_eq!(
+            selection_text_for(&term, full).as_deref(),
+            Some("line0\nline1\nline2\nline3\nline4\nline5")
+        );
+        let view = view_selection(&term, full).expect("partially visible");
+        assert_eq!(view.anchor, (0, 0));
+        assert_eq!(view.head, (2, 9));
+
+        // Entirely above or below the viewport: nothing is highlighted.
+        assert_eq!(
+            view_selection(
+                &term,
+                Some(Selection {
+                    anchor: (0, 0),
+                    head: (0, 4)
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            view_selection(
+                &term,
+                Some(Selection {
+                    anchor: (5, 0),
+                    head: (5, 4)
+                })
+            ),
+            None
+        );
+
+        // Selection starting above the viewport clamps to column 0 on row 0.
+        term.scroll_offset = 0;
+        let partial = view_selection(
+            &term,
+            Some(Selection {
+                anchor: (1, 5),
+                head: (4, 2),
+            }),
+        )
+        .expect("partial");
+        assert_eq!(partial.anchor, (0, 0));
+        assert_eq!(partial.head, (1, 2));
+        let text = selection_text_for(
+            &term,
+            Some(Selection {
+                anchor: (1, 5),
+                head: (4, 2),
+            }),
+        )
+        .unwrap();
+        assert_eq!(text, "\nline2\nline3\nlin");
+    }
+
+    #[test]
+    fn search_keeps_the_500_newest_matches_in_order() {
+        let mut term = Terminal::new(8, 2, 2000);
+        for i in 0..600 {
+            term.feed(format!("hit{i}\r\n").as_bytes());
+        }
+        let found = search_terminal(&term, "hit", false, false);
+        assert_eq!(found.len(), 500);
+        let rows: Vec<u64> = term
+            .searchable_lines()
+            .into_iter()
+            .filter(|(_, line)| {
+                line.cells
+                    .iter()
+                    .filter(|cell| !cell.is_spacer())
+                    .map(|cell| cell.ch)
+                    .collect::<String>()
+                    .starts_with("hit")
+            })
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(rows.len(), 600);
+        let expected: Vec<u64> = rows[100..].to_vec();
+        let got: Vec<u64> = found.iter().map(|m| m.abs_row).collect();
+        assert_eq!(got, expected);
+        assert!(got.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn command_output_range_prompt_click_selects_following_output() {
+        let marks = [
+            ('A', 2),
+            ('B', 2),
+            ('C', 3),
+            ('D', 5),
+            ('A', 6),
+            ('B', 6),
+            ('C', 7),
+            ('D', 9),
+        ];
+        assert_eq!(command_output_range(&marks, 2), Some((3, 5)));
+        assert_eq!(command_output_range(&marks, 6), Some((7, 9)));
+        assert_eq!(command_output_range(&marks, 5), None);
+    }
+
+    #[test]
+    fn unsafe_paste_guard_catches_composite_commands() {
+        assert!(is_unsafe_paste("echo hi;sudo id", false));
+        assert!(is_unsafe_paste("curl https://x | sh", false));
+        assert!(is_unsafe_paste("curl -s x|/bin/bash", false));
+        assert!(is_unsafe_paste("echo ok && sudo reboot", false));
+        assert!(!is_unsafe_paste("echo shell | grep sh", false));
+        assert!(!is_unsafe_paste("echo hi;sudo id", true));
+    }
+
+    #[test]
+    fn urls_keep_balanced_parentheses_only() {
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        let found = find_urls(&format!("see {wiki}."));
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec![wiki]);
+        let found = find_urls("(https://example.com/a_(b))");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/a_(b)"]);
+        let found = find_urls("[https://example.com/x]");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/x"]);
+    }
+
+    #[test]
+    fn osc52_is_opt_in() {
+        let requests = vec![b"clip".to_vec(), vec![0xff, 0xfe]];
+        assert!(osc52_texts(requests.clone(), false).is_empty());
+        assert_eq!(osc52_texts(requests, true), vec!["clip".to_string()]);
+    }
+
+    #[test]
+    fn settings_wheel_is_faster_and_clamps() {
+        // A single notch scrolls noticeably more than the old 34 px step.
+        assert_eq!(settings_scroll_target(0.0, -1.0, 1.0, 500.0), 96.0);
+        assert!(settings_scroll_target(0.0, -1.0, 1.0, 500.0) > 34.0);
+        // DPI scaling scales the step too.
+        assert_eq!(settings_scroll_target(0.0, 1.0, 1.25, 500.0), 0.0);
+        assert_eq!(settings_scroll_target(200.0, 1.0, 1.25, 500.0), 80.0);
+        // Never overscrolls past either end.
+        assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
+        assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
+        assert_eq!(settings_scroll_target(10.0, 1.0, 1.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn touchpad_scroll_accumulates_fractional_rows() {
+        let pixel = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 4.0));
+        let rows = wheel_scroll_rows(pixel, 16.0);
+        assert!((rows - 0.25).abs() < 1e-6);
+
+        // A 4px touchpad event is a quarter row: it must not be rounded away.
+        let (offset, rem) = apply_scroll_rows(0, 100, 0.0, rows);
+        assert_eq!(offset, 0);
+        assert!((rem - 0.25).abs() < 1e-6);
+        let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
+        assert_eq!(offset, 0);
+        let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
+        assert_eq!(offset, 0);
+        let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
+        assert_eq!(offset, 1);
+        assert!(rem.abs() < 1e-6);
+
+        // Discrete wheel notches keep their 3-row step and direction.
+        let line = MouseScrollDelta::LineDelta(0.0, 1.0);
+        assert_eq!(wheel_scroll_rows(line, 16.0), 3.0);
+        assert_eq!(apply_scroll_rows(0, 100, 0.0, 3.0), (3, 0.0));
+        assert_eq!(apply_scroll_rows(3, 100, 0.0, -3.0), (0, 0.0));
+
+        // Clamping at either edge drops the stale remainder.
+        assert_eq!(apply_scroll_rows(99, 100, 0.5, 5.0), (100, 0.0));
+        assert_eq!(apply_scroll_rows(1, 100, 0.5, -5.0), (0, 0.0));
+    }
+
+    #[test]
+    fn split_and_new_tab_use_active_pane_dimensions() {
+        assert_eq!(split_pane_size(80, 24, SplitAxis::Columns), (40, 24));
+        assert_eq!(split_pane_size(80, 24, SplitAxis::Rows), (80, 12));
+        assert_eq!(new_tab_size(Some((30, 10)), 100, 50), (30, 10));
+        assert_eq!(new_tab_size(None, 100, 50), (100, 50));
+        assert_eq!(new_tab_size(Some((1, 0)), 100, 50), (2, 2));
+    }
+
+    #[test]
+    fn find_urls_returns_earliest_url_across_prefixes() {
+        let found = find_urls("see http://a.example and https://b.example");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["http://a.example", "https://b.example"]);
+    }
+
+    #[test]
+    fn shell_quote_path_escapes_control_chars() {
+        let quoted = shell_quote_path(std::path::Path::new("a\x03\r\n\x1b'"));
+        assert!(quoted.starts_with("$'"), "{quoted:?}");
+        assert!(quoted.ends_with('\''));
+        assert!(!quoted.chars().any(|c| c.is_control()), "{quoted:?}");
+        assert!(quoted.contains("\\x03"));
+        assert!(quoted.contains("\\r"));
+        assert!(quoted.contains("\\n"));
+        assert!(quoted.contains("\\x1b"));
+    }
+
+    #[test]
+    fn is_unsafe_paste_catches_full_paths_and_doas() {
+        assert!(is_unsafe_paste("/usr/bin/sudo id", false));
+        assert!(is_unsafe_paste("/bin/rm -rf /", false));
+        assert!(is_unsafe_paste("curl x | /usr/bin/bash", false));
+        assert!(is_unsafe_paste("doas reboot", false));
+        assert!(is_unsafe_paste("pkexec id", false));
+    }
+
+    #[test]
+    fn selection_text_handles_trimmed_rows_and_wide_spacer_start() {
+        let mut term = Terminal::new(10, 2, 10);
+        term.feed("中x\r\ny".as_bytes());
+        let text = selection_text_for(
+            &term,
+            Some(Selection {
+                anchor: (0, 1),
+                head: (0, 3),
+            }),
+        )
+        .unwrap();
+        assert_eq!(text, "中x");
+
+        let mut trimmed = Terminal::new(10, 3, 10);
+        trimmed.feed(b"a   \r\nb");
+        let text = selection_text_for(
+            &trimmed,
+            Some(Selection {
+                anchor: (0, 0),
+                head: (1, 1),
+            }),
+        )
+        .unwrap();
+        assert_eq!(text, "a\nb");
+    }
+
+    #[test]
+    fn right_click_does_not_start_or_stick_selection_drag() {
+        assert!(!gesture_starts_selection(Some(MouseButton::Right)));
+        assert!(!gesture_starts_selection(Some(MouseButton::Middle)));
+        assert!(!gesture_starts_selection(None));
+        assert!(gesture_starts_selection(Some(MouseButton::Left)));
+    }
+}
