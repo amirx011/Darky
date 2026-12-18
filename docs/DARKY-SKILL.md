@@ -6,8 +6,8 @@ description: >
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
-  version: 0.3.1
-  head_commit: 02e6049
+  version: 0.3.2
+  head_commit: ca38c59
   updated: 2026-12-19
 ---
 
@@ -108,7 +108,7 @@ or underneath earlier UI text.
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
-├── VERSION                     "0.3.1"
+├── VERSION                     "0.3.2"
 ├── deny.toml                   licence/source policy
 ├── README.md                   overview, install, configuration, shortcuts
 ├── DESIGN.md                   renderer decisions and roadmap
@@ -525,6 +525,14 @@ Release note: `v0.3.1` fixes Android APK Termux asset packaging
 settings controls on Android, removes the startup splash, makes settings
 touch scrolling track drags 1:1 and defaults restore-session to off. The
 Alpine/Void/Solus/Arch source checksums are refreshed once the `v0.3.1` tag
+archive exists.
+
+Release note: `v0.3.2` restores touch long-press selection with handles and a
+Copy/Select all toolbar, localized copy/paste toasts, Android toolbar search
+and palette buttons with full Back dismissal, correct sRGB Android colors,
+and automatic shared-storage access so new tabs/splits open at `/sdcard`
+with working `~/storage/*` links and Android package/system paths. The
+Alpine/Void/Solus/Arch source checksums are refreshed once the `v0.3.2` tag
 archive exists.
 
 ---

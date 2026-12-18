@@ -1,7 +1,7 @@
 # Maintainer: amirx011 <amirx011@users.noreply.github.com>
 # shellcheck shell=bash
 pkgname=darky
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="Native GPU terminal with themes, tabs and matte glass"
 arch=('x86_64' 'aarch64')
@@ -10,7 +10,7 @@ license=('MIT')
 depends=('wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'vulkan-icd-loader' 'mesa' 'fontconfig' 'freetype2' 'hicolor-icon-theme')
 makedepends=('rust' 'cargo')
 optdepends=('ttf-jetbrains-mono-nerd: coding font with ligatures and icons' 'wl-clipboard: Wayland clipboard integration')
-source=("$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.3.1.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.3.2.tar.gz")
 sha256sums=('2488c69e295854941e4b476af372efb661a6d39b8ab339c37e5db966ac808804')
 
 build() {
