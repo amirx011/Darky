@@ -46,7 +46,7 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/
 builddir="$srcdir/Darky-$pkgver"
 
 # Regenerate with `abuild checksum` after bumping pkgver.
-sha512sums="fdb32aae8336386486f063126b0dde343006f3ab31ce55da540ef6d44ad334dbbbe51f5efb6707b5d533aeae0f33dd8941164887a5fed1430669726b927d4f36  darky-$pkgver.tar.gz"
+sha512sums="3e123462c3fac0c59419d1c35802f93df5ce01959935e5a4a685ae07f7557984df9526fac185d42b5d3817aef97b9e39058f85f80844aa14110ae632a8e606b6  darky-$pkgver.tar.gz"
 
 prepare() {
 	default_prepare
