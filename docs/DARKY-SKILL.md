@@ -208,7 +208,7 @@ Darky/
   handles; `resize_panes` computes cols/rows/cell_px/screen_px per pane and
   updates `TIOCSWINSZ`.
 - **Modal input order:**
-  splash -> shell install prompt -> open dropdown menus -> paste modal ->
+  shell install prompt (desktop) -> open dropdown menus -> paste modal ->
   palette -> search -> configured shortcuts -> terminal key encoding.
 - IME commits follow the same order (no text field exists in settings any
   more; shell selection is button-driven).
@@ -235,13 +235,16 @@ Darky/
   light dots, enclosing the origami bat mark, prompt chevron and underscore.
   The same SVG is copied to `assets/mark.svg`; `scripts/gen-icons.py`
   rasterizes it with PySide6 `QSvgRenderer` into 16–512 px PNGs used by the
-  dock/window icon, the 20 px title-bar brand and the 112 px splash.
-- **Settings panel:** mode segments, colour and Starship dropdowns rendered
-  last in the overlay layer with a background no-op hit box; shell selection
-  validates bash/zsh/fish, shows a permission modal when missing and installs
-  only after confirmation in a background thread (`integrations.rs`); the
-  legacy GitHub link opens `https://github.com/amirx011/Darky-legacy` through
-  `open_url`; the body wheel step is 96 px (scaled) instead of 34 px.
+  dock/window icon and the 20 px title-bar brand.
+- **Settings panel:** mode segments, colour and (desktop-only) Starship
+  dropdowns rendered last in the overlay layer with a background no-op hit
+  box; desktop shell selection validates bash/zsh/fish, shows a permission
+  modal when missing and installs only after confirmation in a background
+  thread (`integrations.rs`), while Android hides the font-family, shell and
+  Starship controls and ignores their actions; the legacy GitHub link opens
+  `https://github.com/amirx011/Darky-legacy` through `open_url`; the body
+  wheel step is 96 px (scaled) with 1:1 pixel/touch scrolling (touch drags
+  work from any panel row and defer taps to release).
   Cursor/close-on-exit controls were removed from the panel but their config
   keys remain supported.
 - **Click order:** UI hit boxes (most recently registered first) -> split
@@ -256,7 +259,8 @@ Darky/
 - Selection is anchored on absolute rows (`scrolled_lines`) and copied via
   `Terminal::absolute_line`, so it survives scrolling and scrollback trim;
   offscreen rows are dropped and columns are clamped at the edges.
-- Palette: 22 commands, case-insensitive filtering, EN/FA labels, `Ctrl+V`
+- Palette: 22 commands on desktop (21 on Android, no `font_next`),
+  case-insensitive filtering, EN/FA labels, `Ctrl+V`
   paste.
 - OSC 52 is opt-in (`Config.allow_osc52` / `allowOsc52`, default `false`);
   clipboard writes happen only when enabled.
@@ -266,7 +270,8 @@ Darky/
 - Panes: `Ctrl+Shift+D/E` to split, `Ctrl+Alt+Arrow` to focus, drag divider
   to resize, collapse tree on pane close.
 - Session: `save_session` on layout change/exit; `restore_session` only when
-  there are no tabs yet and `restoreSession=true`.
+  there are no tabs yet and `restoreSession=true` (default off; toggle in
+  Settings clears the snapshot when disabled, as does saving with no tabs).
 
 ### 4.4 `darky-core`
 
@@ -416,7 +421,7 @@ Rules:
 | 49 | Brightness was implied by the theme id (`blue`/`blue-light`), so changing colour changed light/dark and there was no follow-system mode | Separate `Config.mode` (`light`/`dark`/`system`) from base `Config.theme`; `resolve_theme`/`theme_for_color` helpers; legacy `-light` configs migrate; portal/gsettings/kdeglobals watcher in `appearance.rs`; renderer + app theme tests cover all 12 tables and modes |
 | 50 | Only four colour families and eight Starship palettes existed | Added Teal and Rose with dark + `-light` tables (12 themes) and four matching Starship palettes (12 total); settings dropdown shows six resolved families with swatches |
 | 51 | Window controls were generic vector glyphs, not Breeze | Breeze upstream geometry: 18-unit chevrons/diamond/X, 1.01-unit pen, circular hover, `#DA4453` close hover with glyph knocked out in title-bar colour, maximize state tracked per frame |
-| 52 | Logo still used traffic-light dots and separate old bat mark | Unified `assets/icon.svg`/`mark.svg` (minimal terminal frame, no dots, redesigned bat + prompt) and `scripts/gen-icons.py` regenerates dock/title bar/splash PNGs |
+| 52 | Logo still used traffic-light dots and separate old bat mark | Unified `assets/icon.svg`/`mark.svg` (minimal terminal frame, no dots, redesigned bat + prompt) and `scripts/gen-icons.py` regenerates dock/title-bar PNGs |
 | 53 | Pre-rewrite desktop edition was not published or linked | Standalone `amirx011/Darky-legacy` repo with rewritten README; linked from Darky README and in-app settings button (`HitAction::OpenLink`) |
 
 ### Stage 7 — multi-architecture packaging and refreshed release workflow
@@ -428,7 +433,7 @@ Rules:
 | 56 | Release workflow triggered on pushes to `main` and refreshed an existing release; only one architecture was built | `release.yml` now runs only on `v*` tags and `workflow_dispatch`, builds all three arches with cross Rust targets/GCC linkers, writes a unified `SHA256SUMS`, disambiguates the three GPKG assets and refuses to overwrite an existing release |
 | 57 | Fastfetch installer downloaded the `amd64` Debian asset unconditionally | `fastfetch_arch`/`fastfetch_deb_url` map `x86_64`/`aarch64`/`armv7l` (and aliases) with unit tests in `extras.rs` |
 | 58 | `bump-version.sh` left the new distro definitions, ebuild filename and checksum reminder stale | Bump updates APKBUILD, Void template, Solus `package.yml` (and tag URL), Nix `package.nix`, renames `packaging/gentoo/darky-<version>.ebuild`, and reminds to refresh source checksums after the tag archive exists |
-| 59 | README screenshots showed the pre-appearance-mode UI and the packaging docs listed only x86_64 | Refreshed all four 980x620 screenshots (dark shell, settings, Persian light RTL, splash), documented every format/arch, options, tool hashes and the tag/dispatch-only release flow |
+| 59 | README screenshots showed the pre-appearance-mode UI and the packaging docs listed only x86_64 | Refreshed the 980x620 screenshots (dark shell, settings, Persian light RTL), documented every format/arch, options, tool hashes and the tag/dispatch-only release flow |
 
 ### Small but important guards
 
@@ -576,7 +581,7 @@ To test split layout/session restore, place a `session.json` under
 | Theme/defaults/shortcuts | `darky-render/src/theme.rs`, `assets/presets.json` |
 | Layout, hit boxes, overlays, window controls | `crates/darky-app/src/ui.rs` |
 | System light/dark detection | `crates/darky-app/src/appearance.rs` |
-| App icon / splash / title-bar logo | `assets/icon.svg`, `assets/mark.svg`, `scripts/gen-icons.py` |
+| App icon / title-bar logo | `assets/icon.svg`, `assets/mark.svg`, `scripts/gen-icons.py` |
 | Input, panes, search, palette, session | `crates/darky-app/src/main.rs` |
 | EN/FA strings | `crates/darky-app/src/i18n.rs` |
 | PTY, config, session | `crates/darky-core/src/{pty.rs,config.rs}` |

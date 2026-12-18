@@ -26,8 +26,7 @@ shaped and drawn directly on the GPU with `wgpu`, `glyphon` (cosmic-text) and
 `winit` — there is no Tauri shell, no WebKitGTK, no xterm.js and no Node.js
 toolchain. It keeps the Darky colour identity and install-time look presets
 from the original Darky theme project, while adding a fast native terminal
-window with tabs, a first-run splash, English-first localization and a Persian
-RTL interface.
+window with tabs, English-first localization and a Persian RTL interface.
 
 Darky 0.3 is a packaged native Linux app with an Android port from the same
 workspace:
@@ -106,14 +105,15 @@ workspace:
 - Breeze-style vector window controls: circular hover states, chevron
   minimize/maximize, a diamond restore glyph when maximized and Breeze red on
   close; drag to move and double-click the title bar to maximize
-- First-run splash with the redesigned origami bat mark inside a minimal
-  terminal frame, auto-dismiss or any key/click
 - Settings panel (`Ctrl+,`) with an appearance mode switch (Light / Dark /
   Follow system), a colour-theme dropdown (six colour families with resolved
-  swatches), surface presets, opacity, typography, a shell selector (with a
-  permission prompt and package-manager install for missing bash/zsh/fish), a
-  Starship theme dropdown and a link to the archived desktop edition; native
-  sliders, elided labels and fast wheel scrolling
+  swatches), surface presets, opacity, typography (font family selector on
+  desktop), a desktop shell selector (with a permission prompt and
+  package-manager install for missing bash/zsh/fish), a desktop Starship theme
+  dropdown and a link to the archived desktop edition; native sliders, elided
+  labels and fast wheel/touch scrolling. Android hides the font-family, shell
+  and Starship controls because those desktop integrations are unavailable
+  there.
 - Selection anchored to absolute lines (survives scrolling and new output),
   double-click word and triple-click line selection, shift-click extend,
   copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
@@ -129,7 +129,7 @@ workspace:
   (`https://`, `http://`, `file://`, `mailto:`, `www.`) across soft-wrapped
   lines; holding `Ctrl` shows a pointer cursor and `Ctrl+click` opens the URL
   with `xdg-open`
-- Command palette (`Ctrl+Shift+P`): filterable list of 22 actions (tabs,
+- Command palette (`Ctrl+Shift+P`): filterable list of 22 actions on desktop, 21 on Android (tabs,
   panes, themes, font zoom, search, settings, prompts, and more) with
   keyboard navigation and localized English/Persian labels
 - Dynamic font zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0` and `Ctrl+mouse wheel`
@@ -142,9 +142,9 @@ workspace:
 - Unsafe-paste guard: when bracketed paste is off, multi-line or sensitive
   pastes (`sudo`, `rm -rf`, `mkfs`, `dd if=`, …) ask for confirmation before
   sending anything; disable with `confirmPaste: false`
-- Session restore: tab groups, split layout and pane working directories are
-  saved to `~/.config/darky/session.json` and restored on the next launch
-  (disable with `restoreSession: false`)
+- Session restore (off by default): tab groups, split layout and pane working
+  directories are saved to `~/.config/darky/session.json` and restored on the
+  next launch when `restoreSession: true` is enabled (also toggled in Settings)
 - Configurable keybindings: every shortcut in the table below can be remapped
   through the `keybindings` object in `config.json`
 - Optional `closeOnExit` setting closes a tab when its shell exits and quits
@@ -266,8 +266,7 @@ What works in the bundled environment:
 - Termux app commands implemented natively in Rust: `am` start/broadcast/
   service with URL/content intents, `termux-open-url`, clipboard get/set,
   `termux-setup-storage`, `termux-wake-lock`/`termux-wake-unlock`, and shell
-  selection persisted in `~/.termux/shell`. Shell and Starship installs from
-  the settings panel use guest `pkg install -y`.
+  selection persisted in `~/.termux/shell`.
 - Working-directory tracking for tabs and session restore uses injected
   `OSC 7` shell integration for bash, zsh and fish (proot keeps the traced
   shell's kernel cwd at its launch directory); splits and restored tabs use
@@ -401,9 +400,6 @@ open, `Ctrl+F` or clicking `Aa` toggles case sensitivity, `Alt+R` or clicking
 use `Up`/`Down` (or `Ctrl+P`/`Ctrl+N`) to select, `Ctrl+V` pastes and `Enter`
 runs the selected action.
 
-Clicking the splash, pressing any key, or clicking/tapping dismisses the
-first-run splash right away.
-
 ### Android controls
 
 On Android the desktop title bar and window controls are hidden and the app
@@ -442,17 +438,20 @@ fills the screen inside the system bars and IME insets:
   brightness. Darker legacy-inspired backgrounds are the default.
 - **Surface** — Glass (80% opaque), Matte glass (88%, default), Solid (100%);
   the opacity slider creates a custom look between presets.
-- **Typography** — JetBrainsMono Nerd Font (default), JetBrains Mono or system
-  monospace; size 10–22 px; line height 1.00–1.60; padding 0–28 px.
-- **Shell** — System (`$SHELL`), Bash, Zsh or Fish buttons. Choosing a shell
-  that is not installed shows a prompt explaining that it is missing and asks
-  permission before installing it through the system package manager
-  (`pkexec`/`sudo`); new tabs open with the chosen shell.
-- **Starship theme** — a dropdown of the 12 `darky-*` prompt palettes
-  (dark and light variants of all six colour families; `darky-blue` is the
-  default). Selecting one atomically rewrites the
-  top-level `palette` line in `~/.config/starship.toml`, keeping personal
-  prompt customisations and creating a one-time backup; it also wires
+- **Typography** — desktop builds offer JetBrainsMono Nerd Font (default),
+  JetBrains Mono or system monospace; Android uses its bundled faces and hides
+  the font-family selector. Size 10–22 px; line height 1.00–1.60; padding
+  0–28 px.
+- **Shell** — desktop builds offer System (`$SHELL`), Bash, Zsh or Fish
+  buttons. Choosing a shell that is not installed shows a prompt explaining
+  that it is missing and asks permission before installing it through the
+  system package manager (`pkexec`/`sudo`); new tabs open with the chosen
+  shell. Android hides this selector and uses the bundled Termux userland.
+- **Starship theme** — desktop builds offer a dropdown of the 12 `darky-*`
+  prompt palettes (dark and light variants of all six colour families;
+  `darky-blue` is the default); Android hides it. Selecting one atomically
+  rewrites the top-level `palette` line in `~/.config/starship.toml`, keeping
+  personal prompt customisations and creating a one-time backup; it also wires
   `starship init` into the selected shell and the login shell's rc file. If
   the `starship` binary is missing, Darky downloads the official release
   into `~/.local/bin` in the background without asking for root.
@@ -460,12 +459,12 @@ fills the screen inside the system bars and IME insets:
   [`amirx011/Darky-legacy`](https://github.com/amirx011/Darky-legacy), the
   archived standalone desktop edition, in the default browser.
 - **Reset to defaults** — restores the defaults above (including the default
-  Starship palette) while keeping the first-run splash suppressed.
+  Starship palette on desktop).
 
 Settings changes are applied live and saved automatically. The panel body
-scrolls quickly (96 px per wheel notch, scaled by DPI) with the mouse wheel or
-trackpad; the header with the close button stays fixed. Cursor shape, blinking
-and close-on-exit remain available as config-file keys.
+scrolls at 96 px per wheel notch on desktop (scaled by DPI) and tracks touch
+drags 1:1 on Android; the header with the close button stays fixed. Cursor
+shape, blinking and close-on-exit remain available as config-file keys.
 
 ### Language and direction
 
@@ -541,9 +540,8 @@ Default configuration:
   "cursorBlink": true,
   "shell": "",
   "starshipTheme": "darky-blue",
-  "showSplash": false,
   "closeOnExit": false,
-  "restoreSession": true,
+  "restoreSession": false,
   "confirmPaste": true,
   "allowOsc52": false,
   "keybindings": {
@@ -584,20 +582,21 @@ shell exits (and the app quits with the last tab), `cursorStyle` accepts
 (empty means `$SHELL`), and `starshipTheme` is one of the `darky-*` palettes
 written to `~/.config/starship.toml` when changed in settings (along with
 Starship shell init for the configured and login shells).
-`restoreSession` toggles restoring the previous tab/pane layout from
-`~/.config/darky/session.json`, `confirmPaste` toggles the unsafe-paste
+`restoreSession` (default `false`) toggles restoring the previous tab/pane
+layout from `~/.config/darky/session.json`; it can also be toggled in
+Settings, and disabling it clears the saved snapshot. `confirmPaste` toggles the unsafe-paste
 confirmation dialog, and `allowOsc52` (default `false`) opts into applications
 writing to the system clipboard through OSC 52. `keybindings` maps action names (the keys shown in the
 excerpt above) to shortcuts such as `"Ctrl+Alt+C"`, `"Alt+Shift+Left"` or
-`"F2"`; unknown actions and blank shortcuts are ignored. `showSplash`
-(default `false`) enables the startup splash screen; it can also be toggled
-in Settings. The app and legacy installer preserve unknown keys and write a
-one-time `.darky-backup` before updating an existing file.
+`"F2"`; unknown actions and blank shortcuts are ignored. The app and legacy
+installer preserve unknown keys and write a one-time `.darky-backup` before
+updating an existing file.
 
 The session snapshot (`~/.config/darky/session.json`) records each tab's
 panes (working directory and title), the active pane, the split tree and the
 active tab. It is rewritten atomically whenever tabs, panes or dividers change
-and on exit, so a crash never leaves a truncated file. Missing working
+and on exit, so a crash never leaves a truncated file. When no tabs remain or
+`restoreSession` is off, the snapshot is removed instead. Missing working
 directories fall back to the shell's initial directory, and at most 32 panes
 are restored.
 
@@ -845,7 +844,7 @@ detects the desktop's light/dark preference (XDG portal, `gsettings`,
 combine the colour family with the appearance mode. `ui.rs` builds the
 renderer scene each frame: custom top bar with Breeze-style circular window
 controls, tabs, terminal viewport with selection/cursor/hyperlinks/Kitty
-images, splash, tooltips and the scrollable settings panel, plus the mobile
+images, tooltips and the scrollable settings panel, plus the mobile
 toolbar/keybar layout inside system-bar and IME insets. `darky-core::pty`
 owns PTY spawning, I/O and `/proc/<pid>/cwd` lookup; `darky-core::config`
 resolves paths (`DARKY_CONFIG`, `~/.config/darky`, migration fallback),
@@ -913,9 +912,6 @@ Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
 
 ## Troubleshooting
 
-- **The splash appears at startup** — the opt-in startup splash is enabled
-  via `"showSplash": true` in `config.json` or the Settings toggle. Set it to
-  `false` to skip the splash and open a terminal tab directly.
 - **Window is blank or fails to start on Wayland/X11** — check that your GPU
   or Mesa driver provides Vulkan or OpenGL/EGL and that `wayland`/`libxkbcommon`
   runtime libraries are installed. Force X11 with `env -u WAYLAND_DISPLAY darky` or
@@ -928,9 +924,6 @@ Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
 - **I want the old shell theme setup** — build `crates/darky-legacy` and run
   `cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install`; the
   Darky app reads the theme and surface preset it writes.
-- **Large blue shape on first terminal frame** — if your shell starts
-  `fastfetch` with the legacy config (`legacy/config-startup.jsonc`, `bat.txt`),
-  the splash is showing your own shell banner; that is not a renderer artifact.
 
 ## Credits & License
 

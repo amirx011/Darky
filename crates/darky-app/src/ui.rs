@@ -14,7 +14,6 @@ use darky_term::{Color, CursorShape, Terminal};
 use std::collections::HashMap;
 
 pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
-pub const LOGO_BIG_ID: u32 = 0xFFFF_FFE1;
 /// Archived desktop edition of Darky, linked from settings.
 pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
 
@@ -116,7 +115,7 @@ pub enum HitAction {
     SelectTab(usize),
     SettingsToggle,
     SettingsClose,
-    SplashToggle,
+    RestoreSessionToggle,
     WinMin,
     WinMax,
     WinClose,
@@ -511,11 +510,6 @@ impl Colors {
     }
 }
 
-pub struct SplashInfo {
-    pub logo: Rect,
-    pub alpha: f32,
-}
-
 /// How a terminal run is shaped. ASCII cells are monospace and can share one
 /// buffer; other glyphs are pinned to the cells they own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,7 +628,6 @@ pub struct FrameBuilder<'a> {
     pub active: usize,
     pub panes: &'a [PaneView<'a>],
     pub blink_on: bool,
-    pub splash: Option<SplashInfo>,
     pub overlays: FrameOverlays<'a>,
     colors: Colors,
     new_hits: Vec<HitBox>,
@@ -661,7 +654,6 @@ impl<'a> FrameBuilder<'a> {
         active: usize,
         panes: &'a [PaneView<'a>],
         blink_on: bool,
-        splash: Option<SplashInfo>,
         overlays: FrameOverlays<'a>,
     ) -> Self {
         let colors = Colors::new(theme);
@@ -679,7 +671,6 @@ impl<'a> FrameBuilder<'a> {
             active,
             panes,
             blink_on,
-            splash,
             overlays,
             colors,
             new_hits: Vec::new(),
@@ -875,16 +866,6 @@ impl<'a> FrameBuilder<'a> {
         self.ui.tooltip_rect = None;
         self.ui.grid = None;
 
-        if let Some(splash) = &self.splash {
-            let info = SplashInfo {
-                logo: splash.logo,
-                alpha: splash.alpha,
-            };
-            self.draw_splash(full, &info);
-            self.ui.hits = std::mem::take(&mut self.new_hits);
-            return;
-        }
-
         self.ui_layer = false;
         if self.layout.mobile {
             self.quad(
@@ -931,7 +912,9 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.paste_confirm {
             self.draw_paste_modal();
         }
-        if self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some() {
+        if !cfg!(target_os = "android")
+            && (self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some())
+        {
             self.overlay_layer = true;
             self.draw_shell_modal(full);
             self.overlay_layer = false;
@@ -947,66 +930,6 @@ impl<'a> FrameBuilder<'a> {
                 .bordered(border_w, self.colors.window_border),
         );
         self.ui.hits = std::mem::take(&mut self.new_hits);
-    }
-
-    fn draw_splash(&mut self, full: Rect, info: &SplashInfo) {
-        let s = self.s();
-        let c = self.colors;
-        let bg = col(c.bg, info.alpha);
-        self.quad(full.x, full.y, full.w, full.h, bg);
-        // Soft accent halo behind the logo.
-        let halo_w = 340.0 * s;
-        let halo_h = 340.0 * s;
-        let halo_x = full.center_x() - halo_w * 0.5;
-        let halo_y = full.center_y() - 190.0 * s - halo_h * 0.35;
-        self.push_quad(
-            Quad::rect(
-                halo_x,
-                halo_y,
-                halo_w,
-                halo_h,
-                col(c.accent, 0.05 * info.alpha),
-            )
-            .rounded(170.0 * s),
-        );
-        let logo = info.logo;
-        self.scene.images.push(ImageDraw {
-            image_id: LOGO_BIG_ID as u64,
-            x: logo.x,
-            y: logo.y,
-            w: logo.w,
-            h: logo.h,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            alpha: info.alpha,
-            clip: [0.0, 0.0, self.layout.width, self.layout.height],
-        });
-        let title = "Darky";
-        let title_size = 28.0 * s;
-        let title_w = self.measure_w(title, FontFamily::Ui, title_size);
-        let title_y = logo.bottom() + 14.0 * s;
-        self.text(
-            full.center_x() - title_w * 0.5,
-            title_y,
-            title_size,
-            col(c.fg, info.alpha),
-            FontFamily::Ui,
-            title,
-            true,
-            None,
-        );
-        let tag = self.msg().splash_tagline;
-        let tag_size = 12.0 * s;
-        let tag_w = self.measure_w(tag, FontFamily::Ui, tag_size);
-        self.text(
-            full.center_x() - tag_w * 0.5,
-            title_y + 42.0 * s,
-            tag_size,
-            col(c.fg, 0.64 * info.alpha),
-            FontFamily::Ui,
-            tag,
-            false,
-            None,
-        );
     }
 
     fn draw_topbar(&mut self) {
@@ -2751,67 +2674,69 @@ impl<'a> FrameBuilder<'a> {
         y += 18.0 * s;
         let row_h = 32.0 * s;
         let label_w = 120.0 * s;
-        let font_label = msg.font_family;
-        self.row_label(
-            y, label_x, rtl, font_label, body_size, fg, small_size, clip, row_h,
-        );
-        let btn_w = (inner_w - label_w).max(80.0 * s);
-        let btn_x = if rtl {
-            inner_x
-        } else {
-            inner_x + inner_w - btn_w
-        };
-        let ff_rect = Rect::new(btn_x, y, btn_w, row_h);
-        let ff_raw = if self.config.font_family == "monospace" {
-            msg.font_system.to_string()
-        } else {
-            self.config.font_family.clone()
-        };
-        let ff_text = self.elide(
-            &ff_raw,
-            FontFamily::Ui,
-            11.0 * s,
-            (btn_w - 34.0 * s).max(10.0),
-        );
-        let ff_hover = self.hovered(&ff_rect);
-        self.bordered(
-            ff_rect.x,
-            ff_rect.y,
-            ff_rect.w,
-            ff_rect.h,
-            8.0 * s,
-            if ff_hover {
-                self.colors.control_bg_hover
+        if !cfg!(target_os = "android") {
+            let font_label = msg.font_family;
+            self.row_label(
+                y, label_x, rtl, font_label, body_size, fg, small_size, clip, row_h,
+            );
+            let btn_w = (inner_w - label_w).max(80.0 * s);
+            let btn_x = if rtl {
+                inner_x
             } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            self.colors.control_border,
-        );
-        let ff_inner = ff_rect.inset(9.0 * s, 0.0);
-        let ff_clip = ff_rect.inset(4.0 * s, 0.0);
-        self.text_aligned(
-            ff_inner,
-            &ff_text,
-            11.0 * s,
-            fg,
-            FontFamily::Ui,
-            false,
-            if rtl { Align::End } else { Align::Start },
-            Some(ff_clip.tuple()),
-        );
-        self.text_aligned(
-            ff_rect,
-            "▾",
-            10.0 * s,
-            muted,
-            FontFamily::Ui,
-            false,
-            if rtl { Align::Start } else { Align::End },
-            Some(ff_clip.tuple()),
-        );
-        self.register(ff_rect, HitAction::FontFamily, Some(clip));
-        y += row_h + 6.0 * s;
+                inner_x + inner_w - btn_w
+            };
+            let ff_rect = Rect::new(btn_x, y, btn_w, row_h);
+            let ff_raw = if self.config.font_family == "monospace" {
+                msg.font_system.to_string()
+            } else {
+                self.config.font_family.clone()
+            };
+            let ff_text = self.elide(
+                &ff_raw,
+                FontFamily::Ui,
+                11.0 * s,
+                (btn_w - 34.0 * s).max(10.0),
+            );
+            let ff_hover = self.hovered(&ff_rect);
+            self.bordered(
+                ff_rect.x,
+                ff_rect.y,
+                ff_rect.w,
+                ff_rect.h,
+                8.0 * s,
+                if ff_hover {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                },
+                1.0 * s,
+                self.colors.control_border,
+            );
+            let ff_inner = ff_rect.inset(9.0 * s, 0.0);
+            let ff_clip = ff_rect.inset(4.0 * s, 0.0);
+            self.text_aligned(
+                ff_inner,
+                &ff_text,
+                11.0 * s,
+                fg,
+                FontFamily::Ui,
+                false,
+                if rtl { Align::End } else { Align::Start },
+                Some(ff_clip.tuple()),
+            );
+            self.text_aligned(
+                ff_rect,
+                "▾",
+                10.0 * s,
+                muted,
+                FontFamily::Ui,
+                false,
+                if rtl { Align::Start } else { Align::End },
+                Some(ff_clip.tuple()),
+            );
+            self.register(ff_rect, HitAction::FontFamily, Some(clip));
+            y += row_h + 6.0 * s;
+        }
 
         self.slider(
             &mut y,
@@ -2855,209 +2780,213 @@ impl<'a> FrameBuilder<'a> {
         y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
         // ── Shell selector ──────────────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.shell, heading_size, clip);
-        y += 18.0 * s;
-        let shell_gap = 4.0 * s;
-        let shell_ids = ["system", "bash", "zsh", "fish"];
-        let shell_w = (inner_w - shell_gap * 3.0) / 4.0;
-        let shell_h = 30.0 * s;
-        for (idx, id) in shell_ids.iter().enumerate() {
-            let bx = if rtl {
-                inner_x + inner_w - (idx as f32 + 1.0) * shell_w - idx as f32 * shell_gap
-            } else {
-                inner_x + idx as f32 * (shell_w + shell_gap)
-            };
-            let rect = Rect::new(bx, y, shell_w, shell_h);
-            let active = active_shell == Some(*id);
-            let hovered = self.hovered(&rect);
-            let bg = if active {
-                col(accent, 0.16)
-            } else if hovered {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            };
-            let border = if active {
-                col(accent, 0.55)
-            } else {
-                self.colors.control_border
-            };
-            self.bordered(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg, 1.0 * s, border);
-            let label = if *id == "system" {
-                msg.shell_system.to_string()
-            } else {
-                shell_display_name(id).to_string()
-            };
-            let shown = self.elide(
-                &label,
-                FontFamily::Ui,
-                10.0 * s,
-                (shell_w - 8.0 * s).max(10.0),
-            );
-            self.text_aligned(
-                rect,
-                &shown,
-                10.0 * s,
-                if active { col(accent, 1.0) } else { fg },
-                FontFamily::Ui,
-                active,
-                Align::Center,
-                Some(clip.tuple()),
-            );
-            self.register(rect, HitAction::ShellSelect((*id).to_string()), Some(clip));
-        }
-        y += shell_h + 7.0 * s;
-        let shell_hint = msg.shell_hint;
-        let hint_w = self.measure_w(shell_hint, FontFamily::Ui, small_size);
-        let hint_x = if rtl { label_x - hint_w } else { inner_x };
-        self.text(
-            hint_x,
-            y,
-            small_size,
-            muted,
-            FontFamily::Ui,
-            shell_hint,
-            false,
-            Some(clip.tuple()),
-        );
-        y += small_size * 1.35 + 7.0 * s;
-        if let Some(notice) = self.ui.settings_notice.clone() {
-            let (text, is_error) = notice;
-            let color = if is_error {
-                [0.95, 0.5, 0.5, 1.0]
-            } else {
-                col(accent, 1.0)
-            };
-            let shown = self.elide(&text, FontFamily::Ui, 10.0 * s, inner_w);
-            let text_w = self.measure_w(&shown, FontFamily::Ui, 10.0 * s);
-            let nx = if rtl { label_x - text_w } else { inner_x };
+        let mut starship_menu: Option<(Rect, bool)> = None;
+        if !cfg!(target_os = "android") {
+            self.section_heading(y, label_x, inner_w, rtl, msg.shell, heading_size, clip);
+            y += 18.0 * s;
+            let shell_gap = 4.0 * s;
+            let shell_ids = ["system", "bash", "zsh", "fish"];
+            let shell_w = (inner_w - shell_gap * 3.0) / 4.0;
+            let shell_h = 30.0 * s;
+            for (idx, id) in shell_ids.iter().enumerate() {
+                let bx = if rtl {
+                    inner_x + inner_w - (idx as f32 + 1.0) * shell_w - idx as f32 * shell_gap
+                } else {
+                    inner_x + idx as f32 * (shell_w + shell_gap)
+                };
+                let rect = Rect::new(bx, y, shell_w, shell_h);
+                let active = active_shell == Some(*id);
+                let hovered = self.hovered(&rect);
+                let bg = if active {
+                    col(accent, 0.16)
+                } else if hovered {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                };
+                let border = if active {
+                    col(accent, 0.55)
+                } else {
+                    self.colors.control_border
+                };
+                self.bordered(rect.x, rect.y, rect.w, rect.h, 7.0 * s, bg, 1.0 * s, border);
+                let label = if *id == "system" {
+                    msg.shell_system.to_string()
+                } else {
+                    shell_display_name(id).to_string()
+                };
+                let shown = self.elide(
+                    &label,
+                    FontFamily::Ui,
+                    10.0 * s,
+                    (shell_w - 8.0 * s).max(10.0),
+                );
+                self.text_aligned(
+                    rect,
+                    &shown,
+                    10.0 * s,
+                    if active { col(accent, 1.0) } else { fg },
+                    FontFamily::Ui,
+                    active,
+                    Align::Center,
+                    Some(clip.tuple()),
+                );
+                self.register(rect, HitAction::ShellSelect((*id).to_string()), Some(clip));
+            }
+            y += shell_h + 7.0 * s;
+            let shell_hint = msg.shell_hint;
+            let hint_w = self.measure_w(shell_hint, FontFamily::Ui, small_size);
+            let hint_x = if rtl { label_x - hint_w } else { inner_x };
             self.text(
-                nx,
+                hint_x,
                 y,
-                10.0 * s,
-                color,
+                small_size,
+                muted,
                 FontFamily::Ui,
-                &shown,
+                shell_hint,
                 false,
                 Some(clip.tuple()),
             );
-            y += 10.0 * s * 1.35 + 7.0 * s;
+            y += small_size * 1.35 + 7.0 * s;
+            if let Some(notice) = self.ui.settings_notice.clone() {
+                let (text, is_error) = notice;
+                let color = if is_error {
+                    [0.95, 0.5, 0.5, 1.0]
+                } else {
+                    col(accent, 1.0)
+                };
+                let shown = self.elide(&text, FontFamily::Ui, 10.0 * s, inner_w);
+                let text_w = self.measure_w(&shown, FontFamily::Ui, 10.0 * s);
+                let nx = if rtl { label_x - text_w } else { inner_x };
+                self.text(
+                    nx,
+                    y,
+                    10.0 * s,
+                    color,
+                    FontFamily::Ui,
+                    &shown,
+                    false,
+                    Some(clip.tuple()),
+                );
+                y += 10.0 * s * 1.35 + 7.0 * s;
+            }
+            y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
+
+            // ── Starship prompt theme ───────────────────
+            self.section_heading(y, label_x, inner_w, rtl, msg.starship, heading_size, clip);
+            y += 18.0 * s;
+            let starship_btn = Rect::new(inner_x, y, inner_w, btn_h);
+            let starship_open = self.ui.starship_menu_open;
+            starship_menu = Some((starship_btn, starship_open));
+            self.draw_select_button(
+                starship_btn,
+                &starship_label,
+                &starship_sub,
+                &starship_swatches,
+                starship_open,
+                clip,
+                HitAction::StarshipMenuToggle,
+            );
+            y += btn_h + 6.0 * s;
+            let starship_hint = msg.starship_hint;
+            let shint_w = self.measure_w(starship_hint, FontFamily::Ui, small_size);
+            let shint_x = if rtl { label_x - shint_w } else { inner_x };
+            self.text(
+                shint_x,
+                y,
+                small_size,
+                muted,
+                FontFamily::Ui,
+                starship_hint,
+                false,
+                Some(clip.tuple()),
+            );
+            y += small_size * 1.35 + 14.0 * s;
+            y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
         }
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
-        // ── Starship prompt theme ───────────────────
-        self.section_heading(y, label_x, inner_w, rtl, msg.starship, heading_size, clip);
-        y += 18.0 * s;
-        let starship_btn = Rect::new(inner_x, y, inner_w, btn_h);
-        let starship_open = self.ui.starship_menu_open;
-        self.draw_select_button(
-            starship_btn,
-            &starship_label,
-            &starship_sub,
-            &starship_swatches,
-            starship_open,
-            clip,
-            HitAction::StarshipMenuToggle,
-        );
-        y += btn_h + 6.0 * s;
-        let starship_hint = msg.starship_hint;
-        let shint_w = self.measure_w(starship_hint, FontFamily::Ui, small_size);
-        let shint_x = if rtl { label_x - shint_w } else { inner_x };
-        self.text(
-            shint_x,
-            y,
-            small_size,
-            muted,
-            FontFamily::Ui,
-            starship_hint,
-            false,
-            Some(clip.tuple()),
-        );
-        y += small_size * 1.35 + 14.0 * s;
-        y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
-
-        // ── Startup splash toggle ───────────────────
-        let toggle_rect = Rect::new(inner_x, y, inner_w, row_h);
-        let toggle_hover = self.hovered(&toggle_rect);
-        if toggle_hover {
+        // ── Restore previous session toggle ──────────
+        let restore_rect = Rect::new(inner_x, y, inner_w, row_h);
+        let restore_hover = self.hovered(&restore_rect);
+        if restore_hover {
             self.rounded(
-                toggle_rect.x,
-                toggle_rect.y,
-                toggle_rect.w,
-                toggle_rect.h,
+                restore_rect.x,
+                restore_rect.y,
+                restore_rect.w,
+                restore_rect.h,
                 7.0 * s,
                 self.colors.control_bg_hover,
             );
         }
-        let splash_on = self.config.show_splash;
+        let restore_on = self.config.restore_session;
         self.row_label(
             y,
             label_x,
             rtl,
-            msg.show_splash,
+            msg.restore_session,
             body_size,
             fg,
             small_size,
             clip,
             row_h,
         );
-        let sw_w = 36.0 * s;
-        let sw_h = 20.0 * s;
-        let sw_x = if rtl {
+        let restore_sw_w = 36.0 * s;
+        let restore_sw_h = 20.0 * s;
+        let restore_sw_x = if rtl {
             inner_x
         } else {
-            inner_x + inner_w - sw_w
+            inner_x + inner_w - restore_sw_w
         };
-        let sw_y = y + (row_h - sw_h) * 0.5;
-        let sw_bg = if splash_on {
+        let restore_sw_y = y + (row_h - restore_sw_h) * 0.5;
+        let restore_sw_bg = if restore_on {
             col(accent, 0.85)
         } else {
             self.colors.control_bg
         };
         self.bordered(
-            sw_x,
-            sw_y,
-            sw_w,
-            sw_h,
+            restore_sw_x,
+            restore_sw_y,
+            restore_sw_w,
+            restore_sw_h,
             10.0 * s,
-            sw_bg,
+            restore_sw_bg,
             1.0 * s,
-            if splash_on {
+            if restore_on {
                 col(accent, 0.9)
             } else {
                 self.colors.control_border
             },
         );
-        let knob = 14.0 * s;
-        let knob_x = if splash_on {
-            sw_x + sw_w - knob - 3.0 * s
+        let restore_knob = 14.0 * s;
+        let restore_knob_x = if restore_on {
+            restore_sw_x + restore_sw_w - restore_knob - 3.0 * s
         } else {
-            sw_x + 3.0 * s
+            restore_sw_x + 3.0 * s
         };
         self.rounded(
-            knob_x,
-            sw_y + 3.0 * s,
-            knob,
-            knob,
-            knob * 0.5,
+            restore_knob_x,
+            restore_sw_y + 3.0 * s,
+            restore_knob,
+            restore_knob,
+            restore_knob * 0.5,
             col([255, 255, 255], 0.95),
         );
-        self.register(toggle_rect, HitAction::SplashToggle, Some(clip));
+        self.register(restore_rect, HitAction::RestoreSessionToggle, Some(clip));
         y += row_h + 2.0 * s;
-        let splash_hint = msg.show_splash_hint;
-        let splash_hint_w = self.measure_w(splash_hint, FontFamily::Ui, small_size);
-        let splash_hint_x = if rtl {
-            label_x - splash_hint_w
+        let restore_hint = msg.restore_session_hint;
+        let restore_hint_w = self.measure_w(restore_hint, FontFamily::Ui, small_size);
+        let restore_hint_x = if rtl {
+            label_x - restore_hint_w
         } else {
             inner_x
         };
         self.text(
-            splash_hint_x,
+            restore_hint_x,
             y,
             small_size,
             muted,
             FontFamily::Ui,
-            splash_hint,
+            restore_hint,
             false,
             Some(clip.tuple()),
         );
@@ -3288,9 +3217,11 @@ impl<'a> FrameBuilder<'a> {
             let selected = self.config.theme.clone();
             self.draw_dropdown_menu(theme_btn, &theme_items, &selected, body, true);
         }
-        if starship_open {
-            let selected = self.config.starship_theme.clone();
-            self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
+        if let Some((starship_btn, starship_open)) = starship_menu {
+            if starship_open {
+                let selected = self.config.starship_theme.clone();
+                self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
+            }
         }
         self.overlay_layer = false;
     }

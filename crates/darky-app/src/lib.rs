@@ -46,8 +46,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
-    MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplashInfo,
-    SplitHandleUi, UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
+    MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind,
+    SplitHandleUi, UiState, LOGO_SMALL_ID,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -101,6 +101,29 @@ const SETTINGS_WHEEL_STEP: f32 = 96.0;
 /// clamping rules are covered by unit tests.
 fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) -> f32 {
     (current - delta_lines * SETTINGS_WHEEL_STEP * scale).clamp(0.0, max.max(0.0))
+}
+
+/// Scroll the settings panel by a raw pixel drag (touch or touchpad).
+/// Positive `delta_y` moves the finger down and therefore scrolls content up.
+fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) -> f32 {
+    let max = if max.is_finite() { max.max(0.0) } else { 0.0 };
+    let next = current - delta_y;
+    if next.is_finite() {
+        next.clamp(0.0, max)
+    } else {
+        current.clamp(0.0, max)
+    }
+}
+
+/// Map a winit wheel/touchpad event to a settings scroll offset. Line
+/// deltas keep the DPI-aware notch step; pixel deltas track the content 1:1
+/// instead of being amplified through the wheel-line conversion.
+fn settings_scroll_from_delta(current: f32, delta: MouseScrollDelta, scale: f32, max: f32) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => settings_scroll_target(current, y, scale, max),
+        MouseScrollDelta::PixelDelta(pos) => settings_scroll_by_pixels(current, pos.y as f32, max),
+        _ => current.clamp(0.0, max.max(0.0)),
+    }
 }
 
 struct Tab {
@@ -338,42 +361,6 @@ struct Gpu {
     transparent: bool,
 }
 
-struct SplashState {
-    start: Instant,
-    dismiss_at: Option<Instant>,
-    alpha_at_dismiss: f32,
-}
-
-impl SplashState {
-    fn new(now: Instant) -> Self {
-        Self {
-            start: now,
-            dismiss_at: None,
-            alpha_at_dismiss: 1.0,
-        }
-    }
-
-    fn alpha(&self, now: Instant) -> Option<f32> {
-        if let Some(dismiss) = self.dismiss_at {
-            let t = now.saturating_duration_since(dismiss).as_secs_f32();
-            let alpha = self.alpha_at_dismiss * (1.0 - t / 0.28);
-            if alpha <= 0.0 {
-                None
-            } else {
-                Some(alpha.clamp(0.0, 1.0))
-            }
-        } else {
-            let t = now.saturating_duration_since(self.start).as_secs_f32();
-            if t >= 2.2 {
-                return None;
-            }
-            let enter = (t / 0.22).clamp(0.0, 1.0);
-            let exit = ((2.2 - t) / 0.30).clamp(0.0, 1.0);
-            Some(enter.min(exit))
-        }
-    }
-}
-
 struct App {
     proxy: EventLoopProxy,
     presets: PresetFile,
@@ -398,7 +385,6 @@ struct App {
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
     logos: Vec<Image>,
-    splash: Option<SplashState>,
     clipboard: Option<Clipboard>,
     modifiers: ModifiersState,
     save_deadline: Option<Instant>,
@@ -619,11 +605,6 @@ impl App {
         let now = Instant::now();
         let config_stamp = config_stamp();
 
-        let splash = if config.show_splash {
-            Some(SplashState::new(now))
-        } else {
-            None
-        };
         let save_dirty = false;
 
         let ui = UiState::default();
@@ -632,12 +613,6 @@ impl App {
         if let Some(img) = logo_image(
             LOGO_SMALL_ID,
             include_bytes!("../../../assets/icons/128x128.png"),
-        ) {
-            logos.push(img);
-        }
-        if let Some(img) = logo_image(
-            LOGO_BIG_ID,
-            include_bytes!("../../../assets/icons/512x512.png"),
         ) {
             logos.push(img);
         }
@@ -665,7 +640,6 @@ impl App {
             gpu: None,
             renderer: None,
             logos,
-            splash,
             clipboard: Clipboard::new().ok(),
             modifiers: ModifiersState::empty(),
             save_deadline: if save_dirty {
@@ -1662,6 +1636,7 @@ impl App {
         self.palette_filtered = Self::PALETTE_COMMANDS
             .iter()
             .copied()
+            .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
             .map(|mut cmd| {
                 if let Some(label) = i18n::palette_label(lang, cmd.id) {
                     cmd.label = label;
@@ -1814,15 +1789,18 @@ impl App {
             "zoom_out" => self.zoom_font(-1.0),
             "zoom_reset" => self.set_font_size(self.presets.defaults.font_size),
             "font_next" => {
-                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                let current = self.config.font_family.as_str();
-                let next = match FONTS.iter().position(|f| *f == current) {
-                    Some(i) => FONTS[(i + 1) % FONTS.len()],
-                    None => "JetBrainsMono Nerd Font",
-                };
-                self.config.font_family = next.to_string();
-                self.apply_config();
-                self.schedule_save();
+                if !cfg!(target_os = "android") {
+                    const FONTS: [&str; 3] =
+                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                    let current = self.config.font_family.as_str();
+                    let next = match FONTS.iter().position(|f| *f == current) {
+                        Some(i) => FONTS[(i + 1) % FONTS.len()],
+                        None => "JetBrainsMono Nerd Font",
+                    };
+                    self.config.font_family = next.to_string();
+                    self.apply_config();
+                    self.schedule_save();
+                }
             }
             "paste" => self.paste_into_terminal(),
             "copy" => self.copy_selection(),
@@ -1978,7 +1956,10 @@ impl App {
     }
 
     fn save_session(&self) {
-        if self.tabs.is_empty() {
+        if !self.config.restore_session || self.tabs.is_empty() {
+            if let Err(err) = app_config::remove_session() {
+                eprintln!("darky: could not clear session: {err}");
+            }
             return;
         }
         let groups = self.group_ids();
@@ -2440,9 +2421,11 @@ impl App {
                 self.request_redraw();
             }
             HitAction::StarshipMenuToggle => {
-                self.ui.starship_menu_open = !self.ui.starship_menu_open;
-                self.ui.theme_menu_open = false;
-                self.request_redraw();
+                if !cfg!(target_os = "android") {
+                    self.ui.starship_menu_open = !self.ui.starship_menu_open;
+                    self.ui.theme_menu_open = false;
+                    self.request_redraw();
+                }
             }
             HitAction::Theme(id) => {
                 if COLOR_THEMES.contains(&id.as_str()) {
@@ -2463,8 +2446,10 @@ impl App {
             }
             HitAction::OpenLink(url) => open_url(&url),
             HitAction::StarshipPick(palette) => {
-                self.ui.starship_menu_open = false;
-                self.pick_starship_theme(&palette);
+                if !cfg!(target_os = "android") {
+                    self.ui.starship_menu_open = false;
+                    self.pick_starship_theme(&palette);
+                }
             }
             HitAction::Look(id) => {
                 if let Some(look) = self.presets.looks.get(&id) {
@@ -2479,36 +2464,61 @@ impl App {
                 self.update_slider(kind, hit.rect, _x);
             }
             HitAction::FontFamily => {
-                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                let current = self.config.font_family.as_str();
-                let next = match FONTS.iter().position(|f| *f == current) {
-                    Some(i) => FONTS[(i + 1) % FONTS.len()],
-                    None => "JetBrainsMono Nerd Font",
-                };
-                self.config.font_family = next.to_string();
-                self.apply_config();
-                self.schedule_save();
+                if !cfg!(target_os = "android") {
+                    const FONTS: [&str; 3] =
+                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                    let current = self.config.font_family.as_str();
+                    let next = match FONTS.iter().position(|f| *f == current) {
+                        Some(i) => FONTS[(i + 1) % FONTS.len()],
+                        None => "JetBrainsMono Nerd Font",
+                    };
+                    self.config.font_family = next.to_string();
+                    self.apply_config();
+                    self.schedule_save();
+                }
             }
-            HitAction::ShellSelect(id) => self.select_shell(&id),
-            HitAction::ShellInstallConfirm => self.confirm_shell_install(),
+            HitAction::ShellSelect(id) => {
+                if !cfg!(target_os = "android") {
+                    self.select_shell(&id);
+                }
+            }
+            HitAction::ShellInstallConfirm => {
+                if !cfg!(target_os = "android") {
+                    self.confirm_shell_install();
+                }
+            }
             HitAction::ShellInstallCancel => {
-                self.ui.shell_pending = None;
-                self.request_redraw();
+                if !cfg!(target_os = "android") {
+                    self.ui.shell_pending = None;
+                    self.request_redraw();
+                }
             }
             HitAction::Noop => {}
-            HitAction::SplashToggle => {
-                self.config.show_splash = !self.config.show_splash;
-                self.apply_config();
+            HitAction::RestoreSessionToggle => {
+                self.config.restore_session = !self.config.restore_session;
+                if !self.config.restore_session {
+                    if let Err(err) = app_config::remove_session() {
+                        eprintln!("darky: could not clear session: {err}");
+                    }
+                } else {
+                    self.save_session();
+                }
                 self.schedule_save();
+                self.request_redraw();
             }
             HitAction::Reset => {
                 let defaults = Config::defaults(&self.presets);
                 self.config = defaults;
+                if let Err(err) = app_config::remove_session() {
+                    eprintln!("darky: could not clear session: {err}");
+                }
                 // Reset also restores the legacy Starship palette on disk.
-                let _ = integrations::apply_starship_palette(
-                    &integrations::starship_config_path(),
-                    &self.config.starship_theme,
-                );
+                if !cfg!(target_os = "android") {
+                    let _ = integrations::apply_starship_palette(
+                        &integrations::starship_config_path(),
+                        &self.config.starship_theme,
+                    );
+                }
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                 self.ui.settings_notice = None;
@@ -2634,17 +2644,6 @@ impl App {
                 } else {
                     let _ = event_loop;
                     self.request_redraw();
-                }
-            }
-        }
-    }
-
-    fn dismiss_splash(&mut self, now: Instant) {
-        if let Some(splash) = &mut self.splash {
-            if splash.dismiss_at.is_none() {
-                if let Some(alpha) = splash.alpha(now) {
-                    splash.dismiss_at = Some(now);
-                    splash.alpha_at_dismiss = alpha;
                 }
             }
         }
@@ -2784,10 +2783,6 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
-        if event.state == ElementState::Pressed && self.splash.is_some() {
-            self.dismiss_splash(Instant::now());
-            return;
-        }
         #[cfg(target_os = "android")]
         if event.state == ElementState::Pressed
             && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
@@ -2898,10 +2893,6 @@ impl App {
 
     fn handle_ime_commit(&mut self, text: &str) {
         self.ui.preedit.clear();
-        if self.splash.is_some() {
-            self.dismiss_splash(Instant::now());
-            return;
-        }
         if self.ui.shell_pending.is_some()
             || self.ui.shell_installing.is_some()
             || self.ui.theme_menu_open
@@ -3093,11 +3084,6 @@ impl App {
             #[cfg(not(target_os = "android"))]
             None
         });
-
-        if state == ElementState::Pressed && self.splash.is_some() {
-            self.dismiss_splash(now);
-            return;
-        }
 
         if let Some(finger_id) = touch_finger {
             if self.handle_touch_button(state, finger_id, x, y, event_loop) {
@@ -3396,30 +3382,34 @@ impl App {
         finger_id: FingerId,
         x: f32,
         y: f32,
-        _event_loop: &dyn ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
     ) -> bool {
         if self.pending_paste.is_some() || self.palette_open {
             return false;
         }
         match state {
             ElementState::Pressed => {
-                // A drag on an empty part of a panel (settings) scrolls it;
-                // taps on registered controls fall through to normal clicks.
-                if self.ui.settings_open
-                    && self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
-                    && self.ui.hit_at(x, y).is_none()
-                {
-                    self.touch = Some(TouchGesture {
-                        finger: finger_id,
-                        start: (x, y),
-                        last: (x, y),
-                        moved: false,
-                        mode: TouchMode::Tap,
-                        cell: None,
-                        anchor: None,
-                        panel: true,
-                    });
-                    return true;
+                // Touch controls defer activation to release so a drag
+                // anywhere on the settings panel scrolls it. Sliders are the
+                // exception: they need immediate press-and-drag adjustment.
+                if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
+                    let slider_hit = self
+                        .ui
+                        .hit_at(x, y)
+                        .is_some_and(|hit| matches!(hit.action, HitAction::Slider(_)));
+                    if !slider_hit {
+                        self.touch = Some(TouchGesture {
+                            finger: finger_id,
+                            start: (x, y),
+                            last: (x, y),
+                            moved: false,
+                            mode: TouchMode::Tap,
+                            cell: None,
+                            anchor: None,
+                            panel: true,
+                        });
+                        return true;
+                    }
                 }
                 if self.ui.hit_at(x, y).is_some()
                     || self.ui.topbar_rect.is_some_and(|r| r.contains(x, y))
@@ -3469,7 +3459,11 @@ impl App {
                     return false;
                 }
                 if !touch.moved {
-                    if !touch.panel {
+                    if touch.panel {
+                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
+                            self.handle_hit(hit, touch.start.0, touch.start.1, event_loop);
+                        }
+                    } else {
                         self.handle_touch_tap(touch.cell, Instant::now());
                     }
                 } else {
@@ -3581,15 +3575,25 @@ impl App {
         let mode = touch.mode;
         let anchor = touch.anchor;
         let panel = touch.panel;
-        let start = touch.start;
         match mode {
             TouchMode::Scroll => {
-                if delta_y != 0.0 {
-                    let (wx, wy) = if panel { start } else { (x, y) };
+                if panel {
+                    if delta_y != 0.0 {
+                        let next = settings_scroll_by_pixels(
+                            self.ui.settings_scroll,
+                            delta_y,
+                            self.ui.max_settings_scroll,
+                        );
+                        if (next - self.ui.settings_scroll).abs() > 0.001 {
+                            self.ui.settings_scroll = next;
+                            self.request_redraw();
+                        }
+                    }
+                } else if delta_y != 0.0 {
                     self.handle_wheel(
                         MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta_y as f64)),
-                        wx,
-                        wy,
+                        x,
+                        y,
                     );
                 }
             }
@@ -3699,9 +3703,6 @@ impl App {
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
-        if self.splash.is_some() {
-            return;
-        }
         if self.pending_paste.is_some()
             || self.palette_open
             || self.ui.shell_pending.is_some()
@@ -3721,18 +3722,15 @@ impl App {
         if self.ui.settings_open {
             if let Some(panel) = self.ui.panel_rect {
                 if panel.contains(x, y) {
-                    let dy = wheel_lines(delta);
-                    if dy != 0.0 {
-                        let next = settings_scroll_target(
-                            self.ui.settings_scroll,
-                            dy,
-                            self.ui_scale(),
-                            self.ui.max_settings_scroll,
-                        );
-                        if (next - self.ui.settings_scroll).abs() > 0.01 {
-                            self.ui.settings_scroll = next;
-                            self.request_redraw();
-                        }
+                    let next = settings_scroll_from_delta(
+                        self.ui.settings_scroll,
+                        delta,
+                        self.ui_scale(),
+                        self.ui.max_settings_scroll,
+                    );
+                    if (next - self.ui.settings_scroll).abs() > 0.01 {
+                        self.ui.settings_scroll = next;
+                        self.request_redraw();
                     }
                     return;
                 }
@@ -3868,9 +3866,6 @@ impl App {
         }
         let scale = window.scale_factor() as f32;
         let now = Instant::now();
-        if self.splash.is_some() && self.splash.as_ref().unwrap().alpha(now).is_none() {
-            self.splash = None;
-        }
         let rtl = i18n::is_rtl(self.lang);
         let insets = self.surface_insets(size.width, size.height);
         #[cfg(target_os = "android")]
@@ -3931,18 +3926,6 @@ impl App {
 
         let blink_on = self.blink_on(now);
         self.last_drawn_blink_phase = blink_on;
-
-        let splash_info = self.splash.as_ref().and_then(|splash| {
-            splash.alpha(now).map(|alpha| {
-                let size = 112.0 * scale;
-                let cx = layout.width * 0.5;
-                let cy = layout.height * 0.5 - 56.0 * scale;
-                SplashInfo {
-                    logo: Rect::new(cx - size * 0.5, cy - size * 0.5, size, size),
-                    alpha,
-                }
-            })
-        });
 
         self.scene.clear();
         let groups = self.group_ids();
@@ -4042,7 +4025,6 @@ impl App {
                 active_entry,
                 &panes,
                 blink_on,
-                splash_info,
                 overlays,
             );
             builder.build();
@@ -4505,16 +4487,6 @@ impl ApplicationHandler for App {
             self.request_redraw();
         }
         wake = wake.min(self.next_config_poll);
-
-        if self.splash.is_some() {
-            if self.splash.as_ref().unwrap().alpha(now).is_none() {
-                self.splash = None;
-                self.request_redraw();
-            } else {
-                self.request_redraw();
-                wake = wake.min(now + Duration::from_millis(16));
-            }
-        }
 
         if let Some(started) = self.sync_started {
             let deadline = started + Duration::from_millis(150);
@@ -6048,6 +6020,25 @@ mod tests {
         assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
         assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
         assert_eq!(settings_scroll_target(10.0, 1.0, 1.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn settings_pixel_scroll_tracks_raw_pixels_without_amplification() {
+        // Touch/panel drags and touchpad pixel deltas move the panel one
+        // pixel per pixel, independent of DPI scale.
+        let drag = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -120.0));
+        assert_eq!(settings_scroll_from_delta(0.0, drag, 2.75, 500.0), 120.0);
+        assert_eq!(settings_scroll_by_pixels(120.0, 120.0, 500.0), 0.0);
+        // Small deltas are not rounded away or ignored.
+        let fine = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -3.0));
+        assert_eq!(settings_scroll_from_delta(10.0, fine, 3.0, 500.0), 13.0);
+        // Line deltas keep the DPI-aware notch step.
+        let notch = MouseScrollDelta::LineDelta(0.0, -1.0);
+        assert_eq!(settings_scroll_from_delta(0.0, notch, 2.0, 500.0), 192.0);
+        // Pixel and drag scrolling clamp at both ends.
+        assert_eq!(settings_scroll_by_pixels(0.0, 50.0, 200.0), 0.0);
+        assert_eq!(settings_scroll_by_pixels(180.0, -50.0, 200.0), 200.0);
+        assert_eq!(settings_scroll_by_pixels(10.0, -50.0, -1.0), 0.0);
     }
 
     #[test]

@@ -103,23 +103,27 @@ resulting change is persisted with the debounced config writer.
   (`toolbar_h`, slightly lighter) carries the tab strip, new-tab button and
   settings toggle. `Layout::topbar_h` is their sum and both the terminal and
   the settings panel start below it.
-- **Settings overlays.** The panel scrolls its body at 96 px per wheel notch
-  (scaled by DPI) under a fixed header. Theme and Starship selectors are
-  dropdowns whose menus are hit-tested above the body (reverse registration
-  order, with a no-op hit box over the menu background); the shell selector
-  checks for an executable bash/zsh/fish and either applies it, or opens a
-  permission modal that runs the package manager in a background thread
-  (`ShellInstallSlot` + `proxy_wake_up`) only after the user confirms.
-  Starship palette changes rewrite only the top-level `palette` line of
-  `~/.config/starship.toml` atomically, keeping unknown tables and a backup.
+- **Settings overlays.** The panel body scrolls at 96 px per wheel notch
+  (scaled by DPI), or 1:1 with pixel deltas and touch drags, under a fixed
+  header. On desktop, theme and Starship selectors are dropdowns whose menus
+  are hit-tested above the body (reverse registration order, with a no-op hit
+  box over the menu background), the shell selector checks for an executable
+  bash/zsh/fish and either applies it or opens a permission modal that runs
+  the package manager in a background thread (`ShellInstallSlot` +
+  `proxy_wake_up`) only after the user confirms, and Starship palette changes
+  rewrite only the top-level `palette` line of `~/.config/starship.toml`
+  atomically, keeping unknown tables and a backup. Android hides the
+  font-family, shell and Starship controls and ignores their actions.
 - **Tabs are pane groups.** The top bar shows one entry per group; a group's
   tree of `SplitNode`s (Leaf or Split{axis, ratio}) tiles the terminal area and
   is laid out recursively. Each pane owns an independent `Terminal` and PTY.
   Closing a pane collapses its split node; closing the last pane closes the
   group. The active pane per group is remembered so switching tabs restores
   focus, and the tab title/path tooltip follow the active pane's directory.
-- **Session restore** serializes groups, panes (cwd/title), active indices and
-  split trees to `~/.config/darky/session.json` atomically (tmp + rename).
+- **Session restore** (`restoreSession`, default off, also toggled in Settings)
+  serializes groups, panes (cwd/title), active indices and split trees to
+  `~/.config/darky/session.json` atomically (tmp + rename); an empty tab list
+  or disabled setting removes the snapshot.
   Restore validates the snapshot first (existing directories, ≤32 panes,
   split tree covers every pane exactly once else falls back to a chain) and
   never half-restores a corrupt file.
@@ -131,12 +135,13 @@ resulting change is persisted with the debounced config writer.
   over the visible rows and the bar's `Aa` (case) and `.*` (regex) buttons
   are clickable. The overlay renders highlights as quads plus a focused
   match colour.
-- **Command palette** is a filtered, localized list of 22 actions sharing the
+- **Command palette** is a filtered, localized list of 22 actions on desktop (21 on Android,
+  omitting `font_next`) sharing the
   same input routing as keybindings; unknown shortcut actions in config are
   ignored.
-- **Input routing** is modal: splash → shell install prompt → open dropdown
-  menus → paste confirmation → palette → search → configured shortcuts →
-  terminal key encoding. IME commits follow the same overlay order. Mouse
+- **Input routing** is modal: shell install prompt → open dropdown menus →
+  paste confirmation → palette → search → configured shortcuts → terminal key
+  encoding. IME commits follow the same overlay order. Mouse
   input checks overlay hits (topmost first, reverse registration order; the
   shell modal backdrop cancels on outside clicks), then split handles, pane
   focus, link clicks (Ctrl+click on detected URLs / OSC 8), and

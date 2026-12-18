@@ -231,7 +231,7 @@ with zipfile.ZipFile(apk, "a") as zf:
             if not asset.is_file():
                 raise SystemExit(f"missing Termux asset: {asset}")
             zf.writestr(
-                f"assets/termux/{abi}/{name}",
+                f"assets/termux/{termux_abi}/{name}",
                 asset.read_bytes(),
                 compress_type=zipfile.ZIP_STORED,
             )

@@ -145,6 +145,19 @@ pub fn save_session(raw: &str) -> Result<(), String> {
     save_session_to(&session_path(), raw)
 }
 
+/// Remove the session snapshot so the next launch starts with a fresh tab.
+pub fn remove_session() -> Result<(), String> {
+    remove_session_at(&session_path())
+}
+
+pub fn remove_session_at(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("could not remove {}: {err}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +209,18 @@ mod tests {
     fn missing_file_is_none() {
         let path = temp_path("missing");
         assert!(load_config_from(&path).is_none());
+    }
+
+    #[test]
+    fn removing_a_session_is_idempotent() {
+        let path = temp_path("remove-session");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        save_session_to(&path, r#"{"version":2,"groups":[]}"#).unwrap();
+        remove_session_at(&path).unwrap();
+        assert!(!path.exists());
+        remove_session_at(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

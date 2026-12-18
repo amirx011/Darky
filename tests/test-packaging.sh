@@ -54,7 +54,7 @@ PY'
 
 ck "terminal engine implements Kitty and VT protocols" 'grep -q "kitty_keyboard" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "KITTY_KB_ASSOCIATED_TEXT" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "handle_apc" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "decode_png" "$ROOT/crates/darky-term/src/kitty_graphics.rs" && grep -q "UnderlineStyle::Curly" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"8\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"52\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"133\" =>" "$ROOT/crates/darky-term/src/terminal.rs"'
 ck "renderer draws text directly through wgpu and glyphon" 'grep -q "glyphon" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "wgpu" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "clip" "$ROOT/crates/darky-render/src/shaders.rs" && grep -q "Rgba8UnormSrgb" "$ROOT/crates/darky-render/src/renderer.rs"'
-ck "native UI keeps features, settings and locale laws" 'grep -q "settings_open" "$ROOT/crates/darky-app/src/ui.rs" && grep -q "splash" "$ROOT/crates/darky-app/src/lib.rs" && grep -q "detect_system_lang\|detect_lang\|LANG" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "starts_with(\"fa\")\|starts_with(\"fa\")" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "cwd" "$ROOT/crates/darky-app/src/lib.rs" && grep -q "tooltip" "$ROOT/crates/darky-app/src/ui.rs"'
+ck "native UI keeps features, settings and locale laws" 'grep -q "settings_open" "$ROOT/crates/darky-app/src/ui.rs" && ! grep -rqi "splash" "$ROOT/crates/darky-app/src" "$ROOT/crates/darky-render/src" "$ROOT/assets/presets.json" && grep -q "detect_system_lang\|detect_lang\|LANG" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "starts_with(\"fa\")\|starts_with(\"fa\")" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "cwd" "$ROOT/crates/darky-app/src/lib.rs" && grep -q "tooltip" "$ROOT/crates/darky-app/src/ui.rs"'
 ck "appearance modes, twelve colour tables and legacy link are wired" 'python3 - "$ROOT" <<'"'"'PY'"'"'
 import json, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
@@ -355,7 +355,7 @@ assert "fastfetch_arch" in extras and "fastfetch_deb_url" in extras
 assert "fastfetch-linux-{arch}.deb" in extras
 assert "fastfetch-linux-amd64.deb" not in extras
 
-for name in ["main.png", "settings.png", "light-fa.png", "splash.png"]:
+for name in ["main.png", "settings.png", "light-fa.png"]:
     data = (root / "docs/screenshots" / name).read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", name
     width, height = struct.unpack(">II", data[16:24])
