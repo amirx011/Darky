@@ -31,7 +31,7 @@ let
 in
 rustPlatform.buildRustPackage rec {
   pname = "darky";
-  version = "0.3.0";
+  version = "0.3.1";
 
   src = ../..;
 

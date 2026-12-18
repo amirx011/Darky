@@ -6,9 +6,9 @@ description: >
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
-  version: 0.3.0
-  head_commit: 8592a33
-  updated: 2026-12-18
+  version: 0.3.1
+  head_commit: 02e6049
+  updated: 2026-12-19
 ---
 
 # Darky — engineering skill, architecture and work report
@@ -108,7 +108,7 @@ or underneath earlier UI text.
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
-├── VERSION                     "0.3.0"
+├── VERSION                     "0.3.1"
 ├── deny.toml                   licence/source policy
 ├── README.md                   overview, install, configuration, shortcuts
 ├── DESIGN.md                   renderer decisions and roadmap
@@ -511,6 +511,13 @@ bootstrap, proot/libtalloc/libandroid-shmem, Rust `am` socket server, storage,
 clipboard, wake-lock and intents), adds `arm64-v8a` and `x86_64` APK assets
 to the tagged release workflow, and leaves existing releases untouched. The
 Alpine/Void/Solus/Arch source checksums are refreshed once the `v0.3.0` tag
+archive exists.
+
+Release note: `v0.3.1` fixes Android APK Termux asset packaging
+(`assets/termux/aarch64/version`), hides unsupported font/shell/Starship
+settings controls on Android, removes the startup splash, makes settings
+touch scrolling track drags 1:1 and defaults restore-session to off. The
+Alpine/Void/Solus/Arch source checksums are refreshed once the `v0.3.1` tag
 archive exists.
 
 ---

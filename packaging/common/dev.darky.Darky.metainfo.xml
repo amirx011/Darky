@@ -34,7 +34,7 @@
     </screenshot>
   </screenshots>
   <releases>
-    <release version="0.3.0" date="2026-12-18">
+    <release version="0.3.1" date="2026-12-19">
       <description>
         <p>Appearance modes are separate from colour: twelve palettes across six families (Teal and Rose added), Light/Dark/Follow-system switching, Breeze vector window controls, a unified logo and native packages for every supported Linux format.</p>
       </description>

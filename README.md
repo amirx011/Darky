@@ -635,7 +635,7 @@ bash packaging/build-packages.sh --skip-build       # reuse target/release/darky
 bash packaging/build-packages.sh --out dist/         # output directory (DARKY_OUT)
 bash packaging/build-packages.sh --only deb,rpm      # selected formats
 bash packaging/build-packages.sh --only gpkg,nar     # aliases: gpkg=ebuild, nar=nix
-bash scripts/bump-version.sh 0.3.0                   # sync all version metadata
+bash scripts/bump-version.sh 0.3.1                   # sync all version metadata
 ```
 
 Architecture aliases are accepted (`x86_64`/`amd64`, `aarch64`/`arm64`).
@@ -674,7 +674,7 @@ packaging/
 ├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build
 ├── alpine/APKBUILD               # Alpine source build
 ├── void/template                 # Void xbps-src template
-├── gentoo/darky-0.3.0.ebuild     # Gentoo ebuild
+├── gentoo/darky-0.3.1.ebuild     # Gentoo ebuild
 ├── solus/package.yml             # Solus ypkg definition
 ├── nix/{package.nix,flake.nix}   # Nix package and flake
 ├── portable/install.sh           # standalone tarball installer
@@ -706,11 +706,11 @@ packaging/
 To publish a new version:
 
 ```bash
-bash scripts/bump-version.sh 0.3.0
-git add -A && git commit -m "Release Darky 0.3.0"
+bash scripts/bump-version.sh 0.3.1
+git add -A && git commit -m "Release Darky 0.3.1"
 git push origin main
-git tag v0.3.0 && git push origin v0.3.0
-# or run the Release workflow manually for v0.3.0
+git tag v0.3.1 && git push origin v0.3.1
+# or run the Release workflow manually for v0.3.1
 ```
 
 `release.yml` verifies that a pushed tag matches `VERSION`; if the release
@@ -767,7 +767,7 @@ already exists it exits with an error instead of modifying it. Pushing to
 .
 ├── Cargo.toml                  # workspace: resolver 2, release LTO profile
 ├── Cargo.lock                  # locked dependency graph
-├── VERSION                     # 0.3.0 (kept in sync by bump-version.sh)
+├── VERSION                     # 0.3.1 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes (16–512), see gen-icons.py
