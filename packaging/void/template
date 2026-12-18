@@ -20,7 +20,7 @@ changelog="https://github.com/amirx011/Darky/commits/main"
 distfiles="https://github.com/amirx011/Darky/archive/refs/tags/v${version}.tar.gz"
 # Refresh with `xbps-src update-check` (or sha256sum of the tag archive) when
 # bumping the version.
-checksum=2488c69e295854941e4b476af372efb661a6d39b8ab339c37e5db966ac808804
+checksum=35d7c4b6cd8dd072191b5cb6248fb7d944b248d185983c469c29eab53236fe40
 
 post_install() {
 	vlicense LICENSE
