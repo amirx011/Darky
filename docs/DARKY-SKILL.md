@@ -259,9 +259,15 @@ Darky/
 - Selection is anchored on absolute rows (`scrolled_lines`) and copied via
   `Terminal::absolute_line`, so it survives scrolling and scrollback trim;
   offscreen rows are dropped and columns are clamped at the edges.
-- Palette: 22 commands on desktop (21 on Android, no `font_next`),
+- Palette: 23 commands on desktop (22 on Android, no `font_next`),
   case-insensitive filtering, EN/FA labels, `Ctrl+V`
-  paste.
+  paste. Android exposes search and palette buttons in the top toolbar.
+- Touch selection: long-press selects a word; selection shows draggable
+  start/end handles and a floating Copy / Select all toolbar; Copy/Paste toast
+  feedback includes clipboard errors; selection uses theme selection colours.
+  Long-press works even when mouse reporting is active, while short drags
+  still forward mouse events. Android Back dismisses overlays/settings before
+  hiding the IME or backgrounding the task.
 - OSC 52 is opt-in (`Config.allow_osc52` / `allowOsc52`, default `false`);
   clipboard writes happen only when enabled.
 - DnD: `DropState` keeps `DragEntered` data pending, paths are sent only on
@@ -507,8 +513,9 @@ The formatting, lint and shell-check tools were installed under
 same two command sets as CI.
 
 Release note: `v0.3.0` carries the native Android Termux userland (pinned
-bootstrap, proot/libtalloc/libandroid-shmem, Rust `am` socket server, storage,
-clipboard, wake-lock and intents), adds `arm64-v8a` and `x86_64` APK assets
+bootstrap, proot/libtalloc/libandroid-shmem, Rust `am` socket server, automatic
+shared-storage access with `/sdcard` as the default tab directory, clipboard,
+wake-lock and intents), adds `arm64-v8a` and `x86_64` APK assets
 to the tagged release workflow, and leaves existing releases untouched. The
 Alpine/Void/Solus/Arch source checksums are refreshed once the `v0.3.0` tag
 archive exists.
@@ -603,7 +610,7 @@ To test split layout/session restore, place a `session.json` under
 - Search works line by line; matches are not computed across soft-wrapped
   lines (links are). Join logical lines first if that is ever needed.
 - The palette filters by substring, not fuzzy ranking; the command count is
-  fixed at 22.
+  fixed at 23.
 - Text DnD accepts only existing paths and does not expand `~`; paths are
   kept pending until `DragDropped`.
 - The first wheel event on an inactive pane in mouse-reporting mode may be

@@ -205,7 +205,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d = sdf_round_box(px - half, half, globals.radius);
         mask = clamp(0.5 - d, 0.0, 1.0);
     }
-    return vec4<f32>(c.rgb * mask, c.a * mask);
+    var rgb = c.rgb;
+    // If the window surface is not an sRGB format, encode the linear
+    // offscreen result ourselves so colours are not displayed too dark.
+    if (globals._pad > 0.5) {
+        let a = max(c.a, 0.00001);
+        let straight = clamp(rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+        let hi = 1.055 * pow(straight, vec3<f32>(1.0 / 2.4)) - 0.055;
+        let lo = straight * 12.92;
+        rgb = select(lo, hi, straight > vec3<f32>(0.0031308)) * a;
+    }
+    return vec4<f32>(rgb * mask, c.a * mask);
 }
 "#;
 
@@ -236,6 +246,7 @@ mod tests {
         assert!(IMAGE_WGSL.contains("clip: vec4<f32>"));
         assert!(IMAGE_WGSL.contains("discard"));
         assert!(COMPOSITE_WGSL.contains("globals.radius > 0.0"));
+        assert!(COMPOSITE_WGSL.contains("globals._pad > 0.5"));
         assert!(QUAD_WGSL.contains("in.clip"));
     }
 }

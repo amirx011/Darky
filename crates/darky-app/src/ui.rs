@@ -94,6 +94,12 @@ impl SliderKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionHandle {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobileKey {
     Esc,
     Ctrl,
@@ -139,6 +145,11 @@ pub enum HitAction {
     SearchBar,
     SearchCase,
     SearchRegex,
+    CopySelection,
+    SelectAll,
+    SearchToggle,
+    PaletteToggle,
+    SelectionHandle(SelectionHandle),
     MobileKey(MobileKey),
 }
 
@@ -193,6 +204,8 @@ pub struct UiState {
     pub mobile_alt: bool,
     /// Whether the Android soft keyboard is currently requested.
     pub mobile_keyboard: bool,
+    /// Short-lived status message: `(text, is_error)`.
+    pub toast: Option<(String, bool)>,
 }
 
 impl UiState {
@@ -440,6 +453,13 @@ fn col(rgb: [u8; 3], alpha: f32) -> [f32; 4] {
     [c[0], c[1], c[2], alpha]
 }
 
+fn selection_colors(theme: &ThemeDef) -> ([u8; 3], [u8; 3]) {
+    (
+        hex_to_rgb(&theme.selection_background),
+        hex_to_rgb(&theme.selection_foreground),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Colors {
     bg: [u8; 3],
@@ -612,6 +632,8 @@ pub struct FrameOverlays<'a> {
     pub search_matches: &'a [SearchMatch],
     pub search_current: Option<usize>,
     pub split_handles: &'a [SplitHandleUi],
+    /// Visible selection of the focused pane, relative to the viewport.
+    pub selection: Option<Selection>,
 }
 
 pub struct FrameBuilder<'a> {
@@ -900,6 +922,9 @@ impl<'a> FrameBuilder<'a> {
         if self.layout.mobile {
             self.draw_keybar();
         }
+        if let Some(selection) = self.overlays.selection {
+            self.draw_selection_overlay(selection);
+        }
         if let Some(panel) = self.layout.panel {
             self.draw_settings(panel);
         }
@@ -920,6 +945,7 @@ impl<'a> FrameBuilder<'a> {
             self.overlay_layer = false;
         }
         self.draw_tooltip();
+        self.draw_toast();
         self.ui_layer = false;
         // Rounded window outline.
         let border_w = 1.0 * self.s();
@@ -1196,16 +1222,121 @@ impl<'a> FrameBuilder<'a> {
         }
         self.register(new_rect, HitAction::NewTab, None);
 
+        // Android has no hardware shortcuts, so give touch users direct access
+        // to scrollback search and the command palette in the toolbar.
+        let mut last_icon_x = new_x;
+        if mobile {
+            let btn_gap = 4.0 * s;
+            let search_x = if rtl {
+                last_icon_x + icon_btn + btn_gap
+            } else {
+                last_icon_x - btn_gap - icon_btn
+            };
+            let search_rect = Rect::new(search_x, btn_y, icon_btn, icon_btn);
+            let search_hover = self.hovered(&search_rect);
+            if self.overlays.search.is_some() {
+                self.rounded(
+                    search_rect.x,
+                    search_rect.y,
+                    search_rect.w,
+                    search_rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if search_hover {
+                self.rounded(
+                    search_rect.x,
+                    search_rect.y,
+                    search_rect.w,
+                    search_rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let color = if self.overlays.search.is_some() {
+                col(self.colors.accent, 1.0)
+            } else if search_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            let cx = search_rect.center_x() - 1.5 * s;
+            let cy = search_rect.center_y() - 1.5 * s;
+            let radius = 4.6 * s;
+            self.bordered(
+                cx - radius,
+                cy - radius,
+                radius * 2.0,
+                radius * 2.0,
+                radius,
+                [0.0, 0.0, 0.0, 0.0],
+                1.7 * s,
+                color,
+            );
+            self.line(
+                cx + radius * 0.72,
+                cy + radius * 0.72,
+                cx + radius * 1.75 + 1.6 * s,
+                cy + radius * 1.75 + 1.6 * s,
+                1.7 * s,
+                color,
+            );
+            self.register(search_rect, HitAction::SearchToggle, None);
+            last_icon_x = search_x;
+
+            let palette_x = if rtl {
+                last_icon_x + icon_btn + btn_gap
+            } else {
+                last_icon_x - btn_gap - icon_btn
+            };
+            let palette_rect = Rect::new(palette_x, btn_y, icon_btn, icon_btn);
+            let palette_hover = self.hovered(&palette_rect);
+            if self.overlays.palette.is_some() {
+                self.rounded(
+                    palette_rect.x,
+                    palette_rect.y,
+                    palette_rect.w,
+                    palette_rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if palette_hover {
+                self.rounded(
+                    palette_rect.x,
+                    palette_rect.y,
+                    palette_rect.w,
+                    palette_rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let color = if self.overlays.palette.is_some() {
+                col(self.colors.accent, 1.0)
+            } else if palette_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            let lw = 13.0 * s;
+            let lx = palette_rect.center_x() - lw * 0.5;
+            for i in 0..3 {
+                let ly = palette_rect.center_y() - 4.5 * s + i as f32 * 4.5 * s;
+                self.rounded(lx, ly - 1.0 * s, lw, 2.0 * s, 1.0 * s, color);
+            }
+            self.register(palette_rect, HitAction::PaletteToggle, None);
+            last_icon_x = palette_x;
+        }
+
         // Tabs.
         let tabs_left = if rtl {
-            new_x + icon_btn + 8.0 * s
+            last_icon_x + icon_btn + 8.0 * s
         } else {
             ox + margin
         };
         let tabs_right = if rtl {
             ox + w - margin
         } else {
-            new_x - 8.0 * s
+            last_icon_x - 8.0 * s
         };
         let tabs_region = Rect::new(tabs_left, tool_y, (tabs_right - tabs_left).max(0.0), tool_h);
         self.draw_tabs(tabs_region);
@@ -1483,6 +1614,7 @@ impl<'a> FrameBuilder<'a> {
         self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
         self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
 
+        let msg = self.msg();
         let keys: [(MobileKey, &str); 11] = [
             (MobileKey::Esc, "Esc"),
             (MobileKey::Ctrl, "Ctrl"),
@@ -1492,8 +1624,8 @@ impl<'a> FrameBuilder<'a> {
             (MobileKey::Up, "\u{2191}"),
             (MobileKey::Down, "\u{2193}"),
             (MobileKey::Right, "\u{2192}"),
-            (MobileKey::Copy, "Copy"),
-            (MobileKey::Paste, "Paste"),
+            (MobileKey::Copy, msg.copy_action),
+            (MobileKey::Paste, msg.paste_action),
             (MobileKey::Keyboard, "Kbd"),
         ];
         let margin = 5.0 * s;
@@ -1627,10 +1759,7 @@ impl<'a> FrameBuilder<'a> {
         let scroll = term.scroll_offset;
         let cursor = term.cursor_position();
         let cursor_color = term.theme_cursor();
-        // Matches the web build's xterm theme: selection is a translucent
-        // cursor-color wash with an explicit selection foreground.
-        let sel_bg = cursor_color;
-        let sel_fg = hex_to_rgb(&self.theme.selection_foreground);
+        let (sel_bg, sel_fg) = selection_colors(self.theme);
 
         // Kitty graphics placements.
         let mut placements: Vec<_> = term.graphics.placements.iter().collect();
@@ -1781,7 +1910,7 @@ impl<'a> FrameBuilder<'a> {
                     self.quad(x, row_y, cw, cell_h, col(bg_rgb, 1.0));
                 }
                 if selected {
-                    self.quad(x, row_y, cw, cell_h, col(sel_bg, 0.32));
+                    self.quad(x, row_y, cw, cell_h, col(sel_bg, 1.0));
                 }
                 // Scrollback search highlights (current match is warmer).
                 if focused && !self.overlays.search_matches.is_empty() {
@@ -2018,6 +2147,236 @@ impl<'a> FrameBuilder<'a> {
                 }
             }
         }
+    }
+
+    fn draw_selection_overlay(&mut self, selection: Selection) {
+        if !self.layout.mobile
+            || self.ui.settings_open
+            || self.overlays.paste_confirm
+            || self.overlays.palette.is_some()
+        {
+            return;
+        }
+        let Some(grid) = self.ui.grid else {
+            return;
+        };
+        if grid.cols == 0 || grid.rows == 0 {
+            return;
+        }
+        let (start, end) = selection.normalized();
+        if start.0 >= grid.rows || end.0 >= grid.rows {
+            return;
+        }
+        let s = self.s();
+        let accent = self.colors.accent;
+        let ox = grid.origin_x;
+        let oy = grid.origin_y;
+        let cw = grid.cell_w;
+        let ch = grid.cell_h;
+        let start_col = start.1.min(grid.cols.saturating_sub(1)) as f32;
+        let end_col = end.1.min(grid.cols.saturating_sub(1)) as f32;
+        let start_cell_x = ox + start_col * cw;
+        let end_cell_x = ox + (end_col + 1.0) * cw;
+        let start_bottom = oy + (start.0 as f32 + 1.0) * ch;
+        let end_bottom = oy + (end.0 as f32 + 1.0) * ch;
+        let radius = 7.0 * s;
+        let stem = 8.0 * s;
+        let margin = radius + 2.0 * s;
+        let clamp_x = |x: f32| {
+            x.clamp(
+                grid.clip.x + margin,
+                (grid.clip.right() - margin).max(grid.clip.x + margin),
+            )
+        };
+        let clamp_y = |y: f32| {
+            y.clamp(
+                grid.clip.y + margin,
+                (grid.clip.bottom() - margin).max(grid.clip.y + margin),
+            )
+        };
+        let start_knob = (clamp_x(start_cell_x), clamp_y(start_bottom + stem));
+        let end_knob = (clamp_x(end_cell_x), clamp_y(end_bottom + stem));
+
+        // Draw the stems first so the round handles sit on top.
+        let stem_w = 2.5 * s;
+        for (cell_bottom, knob) in [(start_bottom, start_knob), (end_bottom, end_knob)] {
+            if knob.1 > cell_bottom + 1.0 {
+                let h = knob.1 - cell_bottom + 0.5 * s;
+                self.quad(
+                    knob.0 - stem_w * 0.5,
+                    cell_bottom - 0.5 * s,
+                    stem_w,
+                    h,
+                    col(accent, 0.95),
+                );
+            }
+        }
+        let hit = radius + 8.0 * s;
+        for (knob, kind) in [
+            (start_knob, SelectionHandle::Start),
+            (end_knob, SelectionHandle::End),
+        ] {
+            self.bordered(
+                knob.0 - radius,
+                knob.1 - radius,
+                radius * 2.0,
+                radius * 2.0,
+                radius,
+                col(accent, 1.0),
+                1.5 * s,
+                col(self.colors.bg, 0.9),
+            );
+            self.register(
+                Rect::new(knob.0 - hit, knob.1 - hit, hit * 2.0, hit * 2.0),
+                HitAction::SelectionHandle(kind),
+                None,
+            );
+        }
+
+        let msg = self.msg();
+        let items: [(&'static str, bool); 2] = if self.layout.rtl {
+            [(msg.select_all, false), (msg.copy_action, true)]
+        } else {
+            [(msg.copy_action, true), (msg.select_all, false)]
+        };
+        let font = 12.0 * s;
+        let pad_x = 14.0 * s;
+        let gap = 4.0 * s;
+        let btn_h = 32.0 * s;
+        let container_pad = 4.0 * s;
+        let widths = [
+            self.measure_w(items[0].0, FontFamily::Ui, font) + 2.0 * pad_x,
+            self.measure_w(items[1].0, FontFamily::Ui, font) + 2.0 * pad_x,
+        ];
+        let tb_w = widths[0] + widths[1] + gap + 2.0 * container_pad;
+        let tb_h = btn_h + 2.0 * container_pad;
+        let min_y = grid.clip.y + 4.0 * s;
+        let max_y = (grid.clip.bottom() - tb_h - 4.0 * s).max(min_y);
+        let sel_top = oy + start.0 as f32 * ch;
+        let sel_bottom = oy + (end.0 as f32 + 1.0) * ch;
+        let above = sel_top - tb_h - 12.0 * s;
+        let below = sel_bottom + 14.0 * s;
+        let ty = if above >= min_y {
+            above.min(max_y).max(min_y)
+        } else if below <= max_y {
+            below.max(min_y)
+        } else {
+            below.clamp(min_y, max_y)
+        };
+        let cx = if start.0 == end.0 {
+            (start_cell_x + end_cell_x) * 0.5
+        } else {
+            grid.clip.center_x()
+        };
+        let tx = (cx - tb_w * 0.5).clamp(
+            grid.clip.x + 6.0 * s,
+            (grid.clip.right() - tb_w - 6.0 * s).max(grid.clip.x + 6.0 * s),
+        );
+        self.bordered(
+            tx,
+            ty,
+            tb_w,
+            tb_h,
+            11.0 * s,
+            col(self.colors.panel_bg, 0.98),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let mut bx = tx + container_pad;
+        for (index, (label, is_copy)) in items.iter().enumerate() {
+            let rect = Rect::new(bx, ty + container_pad, widths[index], btn_h);
+            let hovered = self.hovered(&rect);
+            let fill = if *is_copy {
+                if hovered {
+                    col(accent, 0.30)
+                } else {
+                    col(accent, 0.20)
+                }
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, fill);
+            let text_color = if *is_copy {
+                col(accent, 1.0)
+            } else {
+                col(self.colors.fg, 0.95)
+            };
+            let tw = self.measure_w(label, FontFamily::Ui, font);
+            let line_h = font * 1.35;
+            self.text(
+                rect.x + (rect.w - tw) * 0.5,
+                rect.y + (rect.h - line_h) * 0.5,
+                font,
+                text_color,
+                FontFamily::Ui,
+                label,
+                *is_copy,
+                None,
+            );
+            let action = if *is_copy {
+                HitAction::CopySelection
+            } else {
+                HitAction::SelectAll
+            };
+            self.register(rect, action, None);
+            bx += widths[index] + gap;
+        }
+    }
+
+    fn draw_toast(&mut self) {
+        let Some((text, is_error)) = self.ui.toast.clone() else {
+            return;
+        };
+        let s = self.s();
+        let font = 12.5 * s;
+        let max_w = (self.layout.width - 32.0 * s).max(80.0);
+        let shown = self.elide(&text, FontFamily::Ui, font, max_w);
+        let tw = self.measure_w(&shown, FontFamily::Ui, font);
+        let pad_x = 16.0 * s;
+        let h = 36.0 * s;
+        let w = (tw + 2.0 * pad_x)
+            .min(self.layout.width - 16.0 * s)
+            .max(48.0 * s);
+        let x = (self.layout.width - w) * 0.5;
+        let bottom_limit = if self.layout.mobile {
+            self.layout.keybar.y
+        } else {
+            self.layout.height
+        };
+        let y = (bottom_limit - h - 14.0 * s).max(self.layout.insets.top + 8.0 * s);
+        let border = if is_error {
+            [0.95, 0.45, 0.45, 0.85]
+        } else {
+            self.colors.control_border
+        };
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            10.0 * s,
+            col(self.colors.panel_bg, 0.98),
+            1.0 * s,
+            border,
+        );
+        let color = if is_error {
+            [1.0, 0.68, 0.68, 1.0]
+        } else {
+            col(self.colors.fg, 0.96)
+        };
+        let line_h = font * 1.35;
+        self.text(
+            x + (w - tw) * 0.5,
+            y + (h - line_h) * 0.5,
+            font,
+            color,
+            FontFamily::Ui,
+            &shown,
+            false,
+            Some((x + 8.0 * s, y, x + w - 8.0 * s, y + h)),
+        );
     }
 
     fn draw_split_handles(&mut self) {
@@ -3944,6 +4303,18 @@ mod tests {
         let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
         assert_eq!(clamped.y, tiny.y + 4.0);
         assert_eq!(clamped.x, button.x);
+    }
+
+    #[test]
+    fn selection_uses_theme_selection_palette() {
+        let presets = darky_render::presets();
+        for id in ["blue", "blue-light", "purple"] {
+            let theme = presets.themes.get(id).expect("theme");
+            let (bg, fg) = selection_colors(theme);
+            assert_eq!(bg, hex_to_rgb(&theme.selection_background));
+            assert_eq!(fg, hex_to_rgb(&theme.selection_foreground));
+            assert_ne!(bg, hex_to_rgb(&theme.cursor));
+        }
     }
 
     #[test]

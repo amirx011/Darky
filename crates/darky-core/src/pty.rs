@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const TERMUX_GUEST_ROOT: &str = "/data/data/com.termux";
 pub const TERMUX_GUEST_HOME: &str = "/data/data/com.termux/files/home";
+pub const TERMUX_GUEST_STORAGE: &str = "/sdcard";
 pub const TERMUX_GUEST_PREFIX: &str = "/data/data/com.termux/files/usr";
 pub const TERMUX_GUEST_APPS: &str = "/data/data/com.termux/files/apps";
 pub const TERMUX_GUEST_CACHE: &str = "/data/data/com.termux/cache";
@@ -51,6 +52,17 @@ fn termux_host_files() -> Option<PathBuf> {
 
 fn termux_host_rootfs() -> Option<PathBuf> {
     env_path("DARKY_TERMUX_ROOTFS")
+}
+
+/// Start new tabs in Android's shared storage when it exists, so the shell
+/// opens on real Android directories instead of the private Termux home.
+/// Falls back to the Termux home on devices without `/sdcard`.
+fn termux_default_cwd() -> &'static str {
+    if Path::new(TERMUX_GUEST_STORAGE).symlink_metadata().is_ok() {
+        TERMUX_GUEST_STORAGE
+    } else {
+        TERMUX_GUEST_HOME
+    }
 }
 
 fn map_host_to_guest(path: &Path, root: &Path, guest: &str) -> Option<String> {
@@ -380,6 +392,12 @@ fn termux_bind_args() -> Vec<OsString> {
     if let Some(cache) = termux_host_cache() {
         push_bind(&mut args, &cache, TERMUX_GUEST_CACHE);
     }
+    // Expose Darky's real Android package data directory under its Android
+    // path as well as the Termux-compatible /data/data/com.termux view.
+    if let Some(data) = env_path("DARKY_ANDROID_DATA") {
+        push_bind(&mut args, &data, "/data/data/dev.darky.darky");
+        push_bind(&mut args, &data, "/data/user/0/dev.darky.darky");
+    }
     for dir in [
         "/dev",
         "/proc",
@@ -398,6 +416,9 @@ fn termux_bind_args() -> Vec<OsString> {
         if path.exists() {
             push_bind(&mut args, path, dir);
         }
+    }
+    if Path::new("/system/etc").is_dir() {
+        push_bind(&mut args, Path::new("/system/etc"), "/etc");
     }
     for file in [
         "/linkerconfig/ld.config.txt",
@@ -434,7 +455,7 @@ fn termux_launch_parts(
     let cwd = cwd_guest
         .map(str::to_string)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| TERMUX_GUEST_HOME.to_string());
+        .unwrap_or_else(|| termux_default_cwd().to_string());
 
     let mut argv: Vec<OsString> = vec![
         OsString::from("/system/bin/sh"),
@@ -584,7 +605,7 @@ impl PtyManager {
             if let Some(path) = guest_path_for_cwd(cwd) {
                 return PathBuf::from(path);
             }
-            return PathBuf::from(TERMUX_GUEST_HOME);
+            return PathBuf::from(termux_default_cwd());
         }
         cwd.map(str::trim)
             .filter(|value| !value.is_empty())

@@ -109,11 +109,12 @@ for needle in [
     "termux", "bootstrap.zip", "runtime.zip", "SYMLINKS.txt", "proot",
     "termux-am", "am.sock", "reload_style", "setup_storage_symlinks",
     "MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", "requestPermissions",
+    "ensure_storage_access",
     "darky-clipboard-get", "darky-clipboard-set", "wake_lock",
 ]:
     assert needle in android_rs, needle
 pty_rs = (root / "crates/darky-core/src/pty.rs").read_text()
-for needle in ["TERMUX_GUEST_PREFIX", "PROOT_LOADER", "PROOT_TMP_DIR", "termux_guest_env", "run_termux_guest"]:
+for needle in ["TERMUX_GUEST_PREFIX", "TERMUX_GUEST_STORAGE", "termux_default_cwd", "PROOT_LOADER", "PROOT_TMP_DIR", "termux_guest_env", "run_termux_guest"]:
     assert needle in pty_rs, needle
 build = (root / "scripts/build-android.sh").read_text()
 assert "TARGET_SDK=28" in build

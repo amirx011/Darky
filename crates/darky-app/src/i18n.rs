@@ -91,6 +91,13 @@ pub struct Msg {
     pub paste_line2: &'static str,
     pub paste_confirm: &'static str,
     pub paste_cancel: &'static str,
+    pub copy_action: &'static str,
+    pub paste_action: &'static str,
+    pub select_all: &'static str,
+    pub copied: &'static str,
+    pub nothing_to_copy: &'static str,
+    pub copy_failed: &'static str,
+    pub clipboard_empty: &'static str,
 }
 
 static EN: Msg = Msg {
@@ -160,6 +167,13 @@ static EN: Msg = Msg {
     paste_line2: "while bracketed paste is off. Paste anyway?",
     paste_confirm: "Paste anyway (Enter)",
     paste_cancel: "Cancel (Esc)",
+    copy_action: "Copy",
+    paste_action: "Paste",
+    select_all: "Select all",
+    copied: "Copied to clipboard",
+    nothing_to_copy: "Nothing selected to copy",
+    copy_failed: "Could not copy to clipboard",
+    clipboard_empty: "Clipboard is empty",
 };
 
 static FA: Msg = Msg {
@@ -229,6 +243,13 @@ static FA: Msg = Msg {
     paste_line2: "و حالت چسباندن براکتی خاموش است. باز هم بچسبانم؟",
     paste_confirm: "بچسبان (Enter)",
     paste_cancel: "لغو (Esc)",
+    copy_action: "کپی",
+    paste_action: "بچسبان",
+    select_all: "انتخاب همه",
+    copied: "در کلیپ‌بورد کپی شد",
+    nothing_to_copy: "متنی برای کپی انتخاب نشده",
+    copy_failed: "کپی در کلیپ‌بورد ممکن نشد",
+    clipboard_empty: "کلیپ‌بورد خالی است",
 };
 
 /// Replace the single `{}` placeholder in a localized template.
@@ -255,6 +276,7 @@ pub fn palette_label(lang: Lang, id: &str) -> Option<&'static str> {
         (Lang::En, "font_next") => "Next font family",
         (Lang::En, "paste") => "Paste clipboard",
         (Lang::En, "copy") => "Copy selection",
+        (Lang::En, "select_all") => "Select all",
         (Lang::En, "focus_left") => "Focus pane left",
         (Lang::En, "focus_right") => "Focus pane right",
         (Lang::En, "focus_up") => "Focus pane up",
@@ -277,6 +299,7 @@ pub fn palette_label(lang: Lang, id: &str) -> Option<&'static str> {
         (Lang::Fa, "font_next") => "فونت بعدی",
         (Lang::Fa, "paste") => "چسباندن از کلیپ‌بورد",
         (Lang::Fa, "copy") => "کپی انتخاب",
+        (Lang::Fa, "select_all") => "انتخاب همه",
         (Lang::Fa, "focus_left") => "تمرکز روی پنل چپ",
         (Lang::Fa, "focus_right") => "تمرکز روی پنل راست",
         (Lang::Fa, "focus_up") => "تمرکز روی پنل بالا",

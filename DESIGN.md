@@ -135,7 +135,7 @@ resulting change is persisted with the debounced config writer.
   over the visible rows and the bar's `Aa` (case) and `.*` (regex) buttons
   are clickable. The overlay renders highlights as quads plus a focused
   match colour.
-- **Command palette** is a filtered, localized list of 22 actions on desktop (21 on Android,
+- **Command palette** is a filtered, localized list of 23 actions on desktop (22 on Android,
   omitting `font_next`) sharing the
   same input routing as keybindings; unknown shortcut actions in config are
   ignored.
@@ -193,16 +193,24 @@ without Java/Kotlin UI code. `crates/darky-app` is an `rlib` + `cdylib`
   `ui.mobile_keyboard` from the bottom inset and falls back to
   `show_soft_input`/`hide_soft_input` when winit's IME state is stale.
 - **Mobile layout and input.** The title bar and window controls are hidden;
-  the toolbar keeps tabs/new-tab/settings and a bottom keybar adds Esc, Ctrl,
-  Alt, Tab, arrows, Copy, Paste and Kbd. Ctrl/Alt latch for the next key or
-  IME commit. Touch gestures distinguish tap (open keyboard / clear
-  selection), vertical drag (scrollback or settings panel), horizontal drag
-  (selection), double tap (word) and triple tap (line). Back hides the IME
-  when open and otherwise moves the task to the background so the single
-  winit `EventLoop` and live shell session survive relaunch.
+  the toolbar keeps tabs, new tab, search, command palette and settings, and
+  a bottom keybar adds Esc, Ctrl, Alt, Tab, arrows, Copy, Paste and Kbd.
+  Ctrl/Alt latch for the next key or IME commit. Touch gestures distinguish
+  tap (open keyboard / clear selection), vertical drag (scrollback or
+  settings panel), horizontal drag (selection), long press (word selection),
+  double tap (word) and triple tap (line). Long-press selection and any
+  flexible selection show draggable start/end handles and a floating Copy /
+  Select all toolbar; touch selection still works while a program requests
+  mouse reporting (long press selects, drags forward mouse events). Selection
+  uses the theme's `selectionBackground`/`selectionForeground`. Copy/paste
+  report success or failure through a localized toast. Back dismisses open
+  overlays, dialogs and the settings panel before hiding the IME, then moves
+  the task to the background so the single winit `EventLoop` and live shell
+  session survive relaunch.
 - **Clipboard.** Android clipboard read/write goes through JNI
-  `ClipboardManager`/`ClipData`; `arboard` remains desktop-only. Paste keeps
-  the same bracketed/unsafe-paste guards as the desktop app.
+  `ClipboardManager`/`ClipData`; `arboard` remains desktop-only. Write and
+  read failures are surfaced instead of silently ignored. Paste keeps the
+  same bracketed/unsafe-paste guards as the desktop app.
 - **Termux userland.** The APK bundles the official Termux bootstrap and a
   pinned proot/libtalloc/libandroid-shmem runtime as `assets/termux/<abi>/`.
   `android.rs` extracts them on a background thread (staging prefix with
@@ -221,8 +229,17 @@ without Java/Kotlin UI code. `crates/darky-app` is an `rlib` + `cdylib`
   `bin/am` and clipboard helpers are overridden to call it; it handles
   `start`/`broadcast`/`startservice`, `reload_style storage`, URL/content
   VIEW/SEND intents via JNI, clipboard commands and wake-lock
-  acquire/release. Storage permission requests use legacy permissions on
-  API <= 29 and `MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` on API 30+.
+  acquire/release. Automatic first-launch storage access requests the legacy
+  READ/WRITE runtime permissions (the app targets API 28); the explicit
+  storage command uses legacy permissions on API <= 29 and
+  `MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` on API 30+.
+- **Android filesystem access.** Tabs start at `/sdcard` (falling back to the
+  guest home only when it is absent). Startup creates `~/storage/*` links to
+  the real external-storage root from `Environment.getExternalStorageDirectory`
+  (plus the app's external files/media directories) and requests the legacy
+  READ/WRITE runtime permissions once per process, so Android's own shared
+  directories are usable immediately like on a desktop shell; the explicit
+  `reload_style storage` broadcast still opens All files access on API 30+.
 - **Termux packaging and licensing.** `scripts/android-termux.py` fetches,
   SHA-256 verifies, unpacks and stages artifacts per ABI; the build script
   injects them and rejects unsupported 32-bit ABIs. Bundled Termux binaries

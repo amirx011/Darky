@@ -18,6 +18,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::thread;
 use winit::platform::android::activity::AndroidApp;
@@ -26,6 +27,7 @@ use winit::platform::android::EventLoopBuilderExtAndroid;
 static APP: RwLock<Option<AndroidApp>> = RwLock::new(None);
 static TERMUX_PATHS: RwLock<Option<TermuxPaths>> = RwLock::new(None);
 static WAKE_LOCK: RwLock<Option<Global<JObject<'static>>>> = RwLock::new(None);
+static STORAGE_ACCESS_REQUESTED: AtomicBool = AtomicBool::new(false);
 const TERMUX_AM_SOCKET_DIR: &str = "com.termux/termux-am";
 const TERMUX_AM_SOCKET_FILE: &str = "am.sock";
 
@@ -175,8 +177,8 @@ fn clipboard_manager<'local>(
     Ok(manager)
 }
 
-pub fn clipboard_store(text: &str) {
-    let result = with_activity(|env, activity| {
+pub fn clipboard_store(text: &str) -> bool {
+    let result = with_activity_checked(|env, activity| {
         let manager = clipboard_manager(env, activity)?;
         let label = env.new_string("Darky")?;
         let value = env.new_string(text)?;
@@ -197,8 +199,16 @@ pub fn clipboard_store(text: &str) {
         )?;
         Ok(())
     });
-    if result.is_none() {
-        log::warn!("could not write Android clipboard");
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
+            log::warn!("could not write Android clipboard: {err:?}");
+            false
+        }
+        None => {
+            log::warn!("could not write Android clipboard: Activity unavailable");
+            false
+        }
     }
 }
 
@@ -360,6 +370,8 @@ fn prepare_rootfs_dirs(paths: &TermuxPaths) -> Result<(), String> {
         "data/data/com.termux/files/home",
         "data/data/com.termux/files/apps",
         "data/data/com.termux/cache",
+        "data/data/dev.darky.darky",
+        "data/user/0/dev.darky.darky",
         "dev",
         "proc",
         "sys",
@@ -481,6 +493,7 @@ fn prepare_environment(app: &AndroidApp) -> TermuxPaths {
     set("DARKY_TERMUX_FILES", base.clone().into_os_string());
     set("DARKY_TERMUX_APPS", host_apps.clone().into_os_string());
     set("DARKY_TERMUX_CACHE", host_cache.clone().into_os_string());
+    set("DARKY_ANDROID_DATA", data.clone().into_os_string());
     set("DARKY_TERMUX_ROOTFS", rootfs.clone().into_os_string());
     set("DARKY_TERMUX_TMP", host_tmp.clone().into_os_string());
     set(
@@ -491,6 +504,9 @@ fn prepare_environment(app: &AndroidApp) -> TermuxPaths {
 
     if let Ok(mut slot) = TERMUX_PATHS.write() {
         *slot = Some(paths.clone());
+    }
+    if let Err(err) = setup_storage_symlinks_for(&paths) {
+        log::warn!("could not prepare ~/storage links: {err}");
     }
     paths
 }
@@ -835,59 +851,72 @@ fn start_termux_bootstrap(app: &AndroidApp, paths: TermuxPaths) {
     }
 }
 
-fn request_storage_permission() {
+fn java_file_path(
+    env: &mut jni::Env<'_>,
+    file: &JObject<'_>,
+) -> jni::errors::Result<Option<PathBuf>> {
+    if file.is_null() {
+        return Ok(None);
+    }
+    let path = env
+        .call_method(
+            file,
+            jni_str!("getAbsolutePath"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    if path.is_null() {
+        return Ok(None);
+    }
+    let text = java_string(env, &path)?;
+    let text = text.trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(text)))
+    }
+}
+
+fn android_external_storage_root() -> Option<PathBuf> {
+    let result = with_activity(|env, _| {
+        let env_class = env.find_class(jni_str!("android/os/Environment"))?;
+        let file = env
+            .call_static_method(
+                &env_class,
+                jni_str!("getExternalStorageDirectory"),
+                jni_sig!("()Ljava/io/File;"),
+                &[],
+            )?
+            .l()?;
+        java_file_path(env, &file)
+    });
+    result.flatten()
+}
+
+fn android_external_files_dir() -> Option<PathBuf> {
+    let result = with_activity(|env, activity| {
+        let null = JObject::null();
+        let file = env
+            .call_method(
+                activity,
+                jni_str!("getExternalFilesDir"),
+                jni_sig!("(Ljava/lang/String;)Ljava/io/File;"),
+                &[JValue::Object(&null)],
+            )?
+            .l()?;
+        java_file_path(env, &file)
+    });
+    result.flatten()
+}
+
+fn request_runtime_storage_permission() {
     let app = APP.read().ok().and_then(|guard| guard.clone());
     let Some(app) = app else {
         return;
     };
-    let sdk = android_sdk_int();
     app.run_on_java_main_thread(Box::new(move || {
         let result = with_activity_checked(|env, activity| {
-            if sdk >= 30 {
-                let env_class = env.find_class(jni_str!("android/os/Environment"))?;
-                let manager = env
-                    .call_static_method(
-                        &env_class,
-                        jni_str!("isExternalStorageManager"),
-                        jni_sig!("()Z"),
-                        &[],
-                    )?
-                    .z()?;
-                if manager {
-                    return Ok(());
-                }
-                let uri_class = env.find_class(jni_str!("android/net/Uri"))?;
-                let package = env.new_string("package:dev.darky.darky")?;
-                let uri = env
-                    .call_static_method(
-                        &uri_class,
-                        jni_str!("parse"),
-                        jni_sig!((java.lang.String) -> android.net.Uri),
-                        &[JValue::Object(package.as_ref())],
-                    )?
-                    .l()?;
-                let action =
-                    env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
-                let intent_class = env.find_class(jni_str!("android/content/Intent"))?;
-                let intent = env.new_object(
-                    &intent_class,
-                    jni_sig!((java.lang.String) -> void),
-                    &[JValue::Object(action.as_ref())],
-                )?;
-                env.call_method(
-                    &intent,
-                    jni_str!("setData"),
-                    jni_sig!((android.net.Uri) -> android.content.Intent),
-                    &[JValue::Object(uri.as_ref())],
-                )?;
-                env.call_method(
-                    activity,
-                    jni_str!("startActivity"),
-                    jni_sig!((android.content.Intent) -> void),
-                    &[JValue::Object(intent.as_ref())],
-                )?;
-                return Ok(());
-            }
             let mut missing = Vec::new();
             for name in [
                 "android.permission.READ_EXTERNAL_STORAGE",
@@ -920,6 +949,77 @@ fn request_storage_permission() {
                 jni_str!("requestPermissions"),
                 jni_sig!(([java.lang.String], jint) -> void),
                 &[JValue::Object(array.as_ref()), JValue::Int(7)],
+            )?;
+            Ok(())
+        });
+        if let Some(Err(err)) = result {
+            log::warn!("could not request storage permission: {err:?}");
+        }
+    }));
+}
+
+/// Ask once per process for shared-storage access so Android's own files
+/// (for example `/sdcard/Download`) are usable like on a desktop shell.
+pub fn ensure_storage_access() {
+    if STORAGE_ACCESS_REQUESTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    request_runtime_storage_permission();
+}
+
+fn request_storage_permission() {
+    let app = APP.read().ok().and_then(|guard| guard.clone());
+    let Some(app) = app else {
+        return;
+    };
+    let sdk = android_sdk_int();
+    if sdk < 30 {
+        request_runtime_storage_permission();
+        return;
+    }
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = with_activity_checked(|env, activity| {
+            let env_class = env.find_class(jni_str!("android/os/Environment"))?;
+            let manager = env
+                .call_static_method(
+                    &env_class,
+                    jni_str!("isExternalStorageManager"),
+                    jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            if manager {
+                return Ok(());
+            }
+            let uri_class = env.find_class(jni_str!("android/net/Uri"))?;
+            let package = env.new_string("package:dev.darky.darky")?;
+            let uri = env
+                .call_static_method(
+                    &uri_class,
+                    jni_str!("parse"),
+                    jni_sig!((java.lang.String) -> android.net.Uri),
+                    &[JValue::Object(package.as_ref())],
+                )?
+                .l()?;
+            let action =
+                env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+            let intent_class = env.find_class(jni_str!("android/content/Intent"))?;
+            let intent = env.new_object(
+                &intent_class,
+                jni_sig!((java.lang.String) -> void),
+                &[JValue::Object(action.as_ref())],
+            )?;
+            env.call_method(
+                &intent,
+                jni_str!("setData"),
+                jni_sig!((android.net.Uri) -> android.content.Intent),
+                &[JValue::Object(uri.as_ref())],
+            )?;
+            env.call_method(
+                activity,
+                jni_str!("startActivity"),
+                jni_sig!((android.content.Intent) -> void),
+                &[JValue::Object(intent.as_ref())],
             )?;
             Ok(())
         });
@@ -974,10 +1074,7 @@ fn set_wake_lock(enable: bool) {
     }
 }
 
-fn setup_storage_symlinks() -> Result<(), String> {
-    let Some(paths) = TERMUX_PATHS.read().ok().and_then(|guard| guard.clone()) else {
-        return Err("Termux paths are not initialized".to_string());
-    };
+fn setup_storage_symlinks_for(paths: &TermuxPaths) -> Result<(), String> {
     let storage = paths.host_home.join("storage");
     if storage.symlink_metadata().is_ok() {
         let _ = fs::remove_dir_all(&storage);
@@ -985,24 +1082,33 @@ fn setup_storage_symlinks() -> Result<(), String> {
     }
     fs::create_dir_all(&storage)
         .map_err(|err| format!("could not create {}: {err}", storage.display()))?;
+    let root =
+        android_external_storage_root().unwrap_or_else(|| PathBuf::from("/storage/emulated/0"));
+    let root = root.to_string_lossy().trim_end_matches('/').to_string();
+    let target = |rel: &str| {
+        if rel.is_empty() {
+            root.clone()
+        } else {
+            format!("{root}/{rel}")
+        }
+    };
+    let app_files = android_external_files_dir()
+        .map(|path| path.to_string_lossy().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| target("Android/data/dev.darky.darky/files"));
+    let media = target("Android/media/dev.darky.darky");
+    let shared = root.clone();
     let links = [
-        ("shared", "/storage/emulated/0"),
-        ("documents", "/storage/emulated/0/Documents"),
-        ("downloads", "/storage/emulated/0/Download"),
-        ("dcim", "/storage/emulated/0/DCIM"),
-        ("pictures", "/storage/emulated/0/Pictures"),
-        ("music", "/storage/emulated/0/Music"),
-        ("movies", "/storage/emulated/0/Movies"),
-        ("podcasts", "/storage/emulated/0/Podcasts"),
-        ("audiobooks", "/storage/emulated/0/Audiobooks"),
-        (
-            "external-0",
-            "/storage/emulated/0/Android/data/dev.darky.darky/files",
-        ),
-        (
-            "media-0",
-            "/storage/emulated/0/Android/media/dev.darky.darky",
-        ),
+        ("shared", shared),
+        ("documents", target("Documents")),
+        ("downloads", target("Download")),
+        ("dcim", target("DCIM")),
+        ("pictures", target("Pictures")),
+        ("music", target("Music")),
+        ("movies", target("Movies")),
+        ("podcasts", target("Podcasts")),
+        ("audiobooks", target("Audiobooks")),
+        ("external-0", app_files),
+        ("media-0", media),
     ];
     for (name, target) in links {
         let link = storage.join(name);
@@ -1010,6 +1116,13 @@ fn setup_storage_symlinks() -> Result<(), String> {
             .map_err(|err| format!("could not create storage link {name}: {err}"))?;
     }
     Ok(())
+}
+
+fn setup_storage_symlinks() -> Result<(), String> {
+    let Some(paths) = TERMUX_PATHS.read().ok().and_then(|guard| guard.clone()) else {
+        return Err("Termux paths are not initialized".to_string());
+    };
+    setup_storage_symlinks_for(&paths)
 }
 
 fn parse_shell_words(input: &str) -> Result<Vec<String>, String> {
@@ -1264,7 +1377,7 @@ fn dispatch_am(args: &[String]) -> (i32, String, String) {
             } else {
                 String::new()
             };
-            clipboard_store(&text);
+            let _ = clipboard_store(&text);
             (0, String::new(), String::new())
         }
         "--help" | "-h" | "help" => (

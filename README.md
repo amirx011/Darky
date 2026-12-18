@@ -115,9 +115,11 @@ workspace:
   and Starship controls because those desktop integrations are unavailable
   there.
 - Selection anchored to absolute lines (survives scrolling and new output),
-  double-click word and triple-click line selection, shift-click extend,
-  copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
-  through `arboard`
+  theme selection colours, double-click word and triple-click line selection,
+  shift-click extend, long-press word selection with draggable handles,
+  a Copy/Select all toolbar and copy feedback on touch screens, plus copy/paste
+  and a clipboard bridge with Wayland data-control and X11 fallback through
+  `arboard`
 - Scrollback search overlay (`Ctrl+Shift+F`): highlights every match on the
   GPU quad layer, case-sensitive toggle (`Ctrl+F` or the clickable `Aa`
   button), regex toggle (`Alt+R` or `.*`), match counter, `Enter` /
@@ -129,8 +131,9 @@ workspace:
   (`https://`, `http://`, `file://`, `mailto:`, `www.`) across soft-wrapped
   lines; holding `Ctrl` shows a pointer cursor and `Ctrl+click` opens the URL
   with `xdg-open`
-- Command palette (`Ctrl+Shift+P`): filterable list of 22 actions on desktop, 21 on Android (tabs,
-  panes, themes, font zoom, search, settings, prompts, and more) with
+- Command palette (`Ctrl+Shift+P`, or the toolbar button on Android):
+  filterable list of 23 actions on desktop, 22 on Android (tabs, panes,
+  themes, font zoom, search, select all, settings, prompts, and more) with
   keyboard navigation and localized English/Persian labels
 - Dynamic font zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0` and `Ctrl+mouse wheel`
   update `fontSize`, recompute the grid and notify the PTY with `TIOCSWINSZ`
@@ -257,12 +260,16 @@ What works in the bundled environment:
   anything else from Termux repositories (`pkg install …`), using the
   official `packages-cf.termux.dev` mirrors.
 - Host `proot` plus `libtalloc`/`libandroid-shmem` executes the guest with
-  bind mounts for the guest prefix/home/apps, `/dev`, `/proc`, `/sys`,
-  `/system`, `/apex`, `/storage` and `/sdcard`; no root is needed.
-- Shared storage: `termux-setup-storage` (or the app command) creates
-  `~/storage/{shared,documents,downloads,dcim,pictures,music,movies,…}`
-  symlinks and requests Android storage permission (legacy storage on
-  Android 10 and below, All files access on Android 11+).
+  bind mounts for the guest prefix/home/apps, Darky's real package data path
+  (`/data/data/dev.darky.darky`), `/dev`, `/proc`, `/sys`, `/system`,
+  `/system/etc` (`/etc`), `/apex`, `/storage` and `/sdcard`; no root is
+  needed.
+- Shared storage: on first launch Darky requests Android storage access and
+  creates `~/storage/{shared,documents,downloads,dcim,pictures,music,movies,…}`
+  symlinks automatically (also available through `termux-setup-storage`).
+  New tabs start in Android's shared storage (`/sdcard`) when it exists, so
+  `ls`, `cd`, editors, `cp`/`mv` and other desktop-terminal workflows work
+  directly on Android folders such as `/sdcard/Download` and `/sdcard/Documents`.
 - Termux app commands implemented natively in Rust: `am` start/broadcast/
   service with URL/content intents, `termux-open-url`, clipboard get/set,
   `termux-setup-storage`, `termux-wake-lock`/`termux-wake-unlock`, and shell
@@ -270,7 +277,8 @@ What works in the bundled environment:
 - Working-directory tracking for tabs and session restore uses injected
   `OSC 7` shell integration for bash, zsh and fish (proot keeps the traced
   shell's kernel cwd at its launch directory); splits and restored tabs use
-  guest paths and new tabs use guest `$HOME`.
+  guest paths and new tabs use Android shared storage (`/sdcard`) or fall
+  back to guest `$HOME`.
 - Network access is declared through `INTERNET`/`ACCESS_NETWORK_STATE`.
 
 Build requirements:
@@ -405,16 +413,20 @@ runs the selected action.
 On Android the desktop title bar and window controls are hidden and the app
 fills the screen inside the system bars and IME insets:
 
-- Top toolbar: tab chips, **+** for a new tab and the settings button.
-- Bottom keybar: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, `Copy`, `Paste` and
-  `Kbd`. `Ctrl`/`Alt` latch until the next key and combine with soft-keyboard
-  input; `Kbd` toggles the IME explicitly.
-- Tap the terminal to open the soft keyboard; **Back** hides the keyboard
-  when it is open and otherwise moves the task to the background, keeping the
-  terminal session alive.
-- Drag vertically to scroll scrollback, drag horizontally to select text, and
-  double/triple tap to select a word or line. `Copy` and `Paste` use the
-  Android system clipboard.
+- Top toolbar: tab chips, **+** for a new tab, search and command-palette
+  buttons, and the settings button.
+- Bottom keybar: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, localized `Copy`
+  and `Paste` buttons, and `Kbd`. `Ctrl`/`Alt` latch until the next key and
+  combine with soft-keyboard input; `Kbd` toggles the IME explicitly.
+- Tap the terminal to open the soft keyboard. **Back** dismisses an open
+  menu, dialog, search/palette overlay or settings panel first, then hides
+  the keyboard, and otherwise moves the task to the background so the
+  terminal session stays alive.
+- Drag vertically to scroll scrollback, drag horizontally to select text,
+  double/triple tap to select a word or line, or **long-press** a word and drag
+  the selection handles. A floating **Copy** / **Select all** toolbar appears
+  with the selection. `Copy` and `Paste` use the Android system clipboard and
+  show a toast for success, empty selection and clipboard errors.
 - The settings panel is an edge card over the terminal and scrolls with a
   vertical drag; all controls respect display cutouts, status/navigation bars
   and the soft keyboard.
