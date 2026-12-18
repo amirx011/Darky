@@ -1,0 +1,68 @@
+Darky Android Termux runtime — third-party notices and source offer
+=================================================================
+
+Darky is licensed under the MIT License (see the repository LICENSE file).
+The Android APK bundles an unmodified official Termux bootstrap userland and
+a small host runtime used to execute it through proot. These bundled
+components are separate works under their own licenses; they are not linked
+into Darky's MIT-licensed Rust source.
+
+Bundled artifacts
+-----------------
+
+1. Termux bootstrap
+   Release: bootstrap-2026.12.13-r1+apt.android-7
+   Project: https://github.com/termux/termux-packages
+   Source/binaries: https://github.com/termux/termux-packages/releases/tag/bootstrap-2026.12.13-r1%2Bapt.android-7
+   The bootstrap contains many independent packages. Their licenses and
+   notices are installed under $PREFIX/share/doc and $PREFIX/share/LICENSES.
+   Termux's own app scripts and tools (termux-tools, termux-am, termux-exec,
+   termux-am-socket, etc.) are distributed under the licenses included in
+   those directories (including GPL-3.0, Apache-2.0 and MIT).
+
+2. proot 5.1.107.105 (Termux package)
+   Project: https://github.com/termux/termux-packages/tree/master/packages/proot
+   Upstream: https://github.com/proot-me/proot
+   License: GPL-2.0 (see share/LICENSES/GPL-2.0.txt and
+   share/doc/proot/copyright in the extracted userland).
+   Corresponding source: the Termux package recipe and source tarballs are
+   published at https://github.com/termux/termux-packages/tree/master/packages/proot
+   and binaries are mirrored at
+   https://packages-cf.termux.dev/apt/termux-main/pool/main/p/proot/ .
+
+3. libtalloc 2.5.0 (Termux package)
+   Project: https://talloc.samba.org/talloc/doc/html/index.html
+   License: as shipped by Termux — see share/doc/libtalloc/copyright and
+   share/LICENSES/GPL-3.0.txt in the extracted userland (upstream talloc is
+   LGPL-3.0-or-later).
+   Corresponding source: https://github.com/termux/termux-packages/tree/master/packages/libtalloc
+   and https://www.samba.org/ftp/talloc/ .
+
+4. libandroid-shmem 0.7 (Termux package)
+   Project: https://github.com/termux/libandroid-shmem
+   License: BSD-3-Clause (see share/doc/libandroid-shmem/copyright in the
+   extracted userland).
+   Corresponding source: https://github.com/termux/libandroid-shmem .
+
+Termux app reference
+--------------------
+
+Darky reimplements Termux app-side behavior natively in Rust and does not
+include termux-app Java/Kotlin code. Protocol compatibility was informed by
+termux-app (GPL-3.0), terminal-emulator/terminal-view (Apache-2.0) and
+termux-shared (MIT, except its GPL-3.0 termux subpackage):
+  https://github.com/termux/termux-app
+Termux is a trademark of its respective owners; Darky is not affiliated with
+the Termux project.
+
+Written offer
+-------------
+
+The complete corresponding source for the bundled GPL/LGPL components is
+available from the upstream and Termux package URLs above and from
+https://github.com/termux/termux-packages. Darky's build script
+(scripts/android-termux.py) fetches the same pinned, SHA-256 verified
+artifacts from those public locations; no proprietary modifications are made
+to the bundled Termux binaries. For questions or a copy of the exact source
+used for a release, contact the Darky maintainers through
+https://github.com/amirx011/Darky/issues .

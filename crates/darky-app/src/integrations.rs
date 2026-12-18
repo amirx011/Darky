@@ -46,6 +46,39 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn termux_prefix() -> Option<PathBuf> {
+    if !darky_core::pty::termux_active() {
+        return None;
+    }
+    std::env::var_os("DARKY_TERMUX_PREFIX")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn termux_guest_bin_path(name: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "{}/bin/{name}",
+        darky_core::pty::TERMUX_GUEST_PREFIX
+    ))
+}
+
+fn termux_guest_pkg_install(package: &str) -> Result<(), String> {
+    let guest_env = format!("{}/bin/env", darky_core::pty::TERMUX_GUEST_PREFIX);
+    let guest_pkg = format!("{}/bin/pkg", darky_core::pty::TERMUX_GUEST_PREFIX);
+    let output = darky_core::pty::run_termux_guest(&[
+        guest_env,
+        "DEBIAN_FRONTEND=noninteractive".to_string(),
+        guest_pkg,
+        "install".to_string(),
+        "-y".to_string(),
+        package.to_string(),
+    ])?;
+    if !output.status.success() {
+        return Err(short_error(&output));
+    }
+    Ok(())
+}
+
 /// Search `PATH` (plus optional extra directories) for an executable.
 pub fn find_executable(
     binary: &str,
@@ -82,12 +115,20 @@ pub fn common_bin_dirs() -> [PathBuf; 3] {
 
 pub fn find_in_env(binary: &str) -> Option<PathBuf> {
     let path_env = std::env::var("PATH").ok();
-    find_executable(binary, path_env.as_deref(), &common_bin_dirs())
+    let mut extra = common_bin_dirs().to_vec();
+    if let Some(prefix) = termux_prefix() {
+        extra.push(prefix.join("bin"));
+    }
+    find_executable(binary, path_env.as_deref(), &extra)
 }
 
 pub fn find_shell(shell_id: &str) -> Option<PathBuf> {
     if !SHELL_IDS.contains(&shell_id) {
         return None;
+    }
+    if let Some(prefix) = termux_prefix() {
+        let host = prefix.join("bin").join(shell_id);
+        return is_executable(&host).then(|| termux_guest_bin_path(shell_id));
     }
     find_in_env(shell_id)
 }
@@ -209,6 +250,11 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub fn starship_config_path() -> PathBuf {
+    if termux_prefix().is_some() {
+        if let Ok(home) = home_dir() {
+            return home.join(".config/starship.toml");
+        }
+    }
     app_config::config_base().join("starship.toml")
 }
 
@@ -342,7 +388,9 @@ pub fn enable_starship_for_shells(
         return Err("no supported shell found for Starship init".to_string());
     }
     let actual_home = home_dir().ok();
-    let config_base = if actual_home.as_deref() == Some(home) {
+    let config_base = if termux_prefix().is_some() {
+        home.join(".config")
+    } else if actual_home.as_deref() == Some(home) {
         app_config::config_base()
     } else {
         home.join(".config")
@@ -358,16 +406,40 @@ pub fn enable_starship_for_shells(
     Ok(changed)
 }
 
+fn termux_default_shell() -> Option<PathBuf> {
+    let prefix = termux_prefix()?;
+    let home = home_dir().ok()?;
+    let link = home.join(".termux/shell");
+    if let Ok(target) = fs::read_link(&link) {
+        if shell_id_from_path(&target.to_string_lossy()).is_some() {
+            return Some(target);
+        }
+    }
+    ["bash", "sh"].iter().find_map(|name| {
+        is_executable(&prefix.join("bin").join(name)).then(|| termux_guest_bin_path(name))
+    })
+}
+
 pub fn enable_starship_prompt(configured_shell: &str) -> Result<Vec<PathBuf>, String> {
     let home = home_dir()?;
+    let configured = if configured_shell.trim().is_empty() && termux_prefix().is_some() {
+        termux_default_shell()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        configured_shell.to_string()
+    };
     let login = std::env::var("SHELL").ok();
-    enable_starship_for_shells(configured_shell, login.as_deref(), &home)
+    enable_starship_for_shells(&configured, login.as_deref(), &home)
 }
 
 /// Locate the Starship binary on PATH, in common system dirs, or in
 /// `~/.local/bin`.
 pub fn find_starship_in(path_env: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
     let mut extra = common_bin_dirs().to_vec();
+    if let Some(prefix) = termux_prefix() {
+        extra.push(prefix.join("bin"));
+    }
     if let Some(home) = home {
         extra.push(home.join(".local/bin"));
     }
@@ -421,6 +493,16 @@ fn private_staging_dir(tag: &str) -> Result<PathBuf, String> {
 pub fn install_starship_local() -> Result<PathBuf, String> {
     if let Some(existing) = find_starship() {
         return Ok(existing);
+    }
+    if termux_prefix().is_some() {
+        termux_guest_pkg_install("starship")?;
+        return find_starship()
+            .or_else(|| {
+                termux_guest_bin_path("starship")
+                    .is_file()
+                    .then(|| termux_guest_bin_path("starship"))
+            })
+            .ok_or_else(|| "starship was installed but could not be found".to_string());
     }
     let home = home_dir()?;
     let machine = Command::new("uname")
@@ -649,6 +731,11 @@ fn short_error(output: &std::process::Output) -> String {
 pub fn install_shell(shell: &str) -> Result<PathBuf, String> {
     if !SHELL_IDS.contains(&shell) {
         return Err(format!("unsupported shell: {shell}"));
+    }
+    if termux_prefix().is_some() {
+        termux_guest_pkg_install(shell)?;
+        return find_shell(shell)
+            .ok_or_else(|| format!("{shell} was installed but could not be found"));
     }
     let mut cmd = shell_install_command(shell)?;
     let output = cmd

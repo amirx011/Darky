@@ -5,7 +5,9 @@
 #
 # Requires the Android SDK (platform-tools, build-tools, one platform jar and
 # an NDK) plus the Rust Android target for each ABI. The NDK's clang wrappers
-# are used directly as the cross linkers and C compilers.
+# are used directly as the cross linkers and C compilers. The bundled Termux
+# runtime is downloaded/verified by scripts/android-termux.py and cached under
+# $DARKY_TERMUX_CACHE (default ~/.cache/darky/termux).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,7 +58,9 @@ if [ ! -d "$TOOLCHAIN" ]; then
 fi
 
 MIN_SDK=26
-TARGET_SDK=34
+# Termux uses legacy external storage (targetSdk 28) plus the manifest
+# permissions declared in packaging/android/AndroidManifest.xml.
+TARGET_SDK=28
 RELEASE=0
 OUT=""
 TARGETS=()
@@ -95,10 +99,20 @@ fi
 abi_for() {
     case "$1" in
         aarch64-linux-android) echo "arm64-v8a" ;;
-        armv7-linux-androideabi) echo "armeabi-v7a" ;;
         x86_64-linux-android) echo "x86_64" ;;
-        i686-linux-android) echo "x86" ;;
+        armv7-linux-androideabi|i686-linux-android)
+            echo "build-android: $1 is not supported: the pinned Termux runtime only covers aarch64 and x86_64" >&2
+            exit 2
+            ;;
         *) echo "build-android: unsupported target: $1" >&2; exit 2 ;;
+    esac
+}
+
+termux_abi_for() {
+    case "$1" in
+        arm64-v8a) echo "aarch64" ;;
+        x86_64) echo "x86_64" ;;
+        *) echo "build-android: unsupported ABI for Termux assets: $1" >&2; exit 2 ;;
     esac
 }
 
@@ -166,6 +180,14 @@ for target in "${TARGETS[@]}"; do
     libs+=("$abi")
 done
 
+echo "==> Staging Termux userland assets"
+TERMUX_STAGE="$STAGE/termux-assets"
+TERMUX_ABI_ARGS=()
+for abi in "${libs[@]}"; do
+    TERMUX_ABI_ARGS+=(--abi "$(termux_abi_for "$abi")")
+done
+python3 "$ROOT/scripts/android-termux.py" "${TERMUX_ABI_ARGS[@]}" --out "$TERMUX_STAGE"
+
 echo "==> Packaging APK"
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/packaging/android/res" \
     -o "$STAGE/res.zip"
@@ -181,7 +203,8 @@ echo "==> Packaging APK"
     --auto-add-overlay
 
 # Add the native libraries uncompressed so extractNativeLibs=false works and
-# zipalign can page-align them, then align the whole archive.
+# zipalign can page-align them, and add the pinned Termux assets (which are
+# already compressed archives or trivial marker files) without recompression.
 python3 - "$STAGE/base.apk" "$STAGE" "${TARGETS[@]}" <<'PY'
 import pathlib
 import sys
@@ -191,15 +214,27 @@ apk = pathlib.Path(sys.argv[1])
 stage = pathlib.Path(sys.argv[2])
 abis = {
     "aarch64-linux-android": "arm64-v8a",
-    "armv7-linux-androideabi": "armeabi-v7a",
     "x86_64-linux-android": "x86_64",
-    "i686-linux-android": "x86",
+}
+termux_abis = {
+    "aarch64-linux-android": "aarch64",
+    "x86_64-linux-android": "x86_64",
 }
 with zipfile.ZipFile(apk, "a") as zf:
     for target in sys.argv[3:]:
         abi = abis[target]
+        termux_abi = termux_abis[target]
         data = (stage / "lib" / abi / "libdarky_app.so").read_bytes()
         zf.writestr(f"lib/{abi}/libdarky_app.so", data, compress_type=zipfile.ZIP_STORED)
+        for name in ("bootstrap.zip", "runtime.zip", "version"):
+            asset = stage / "termux-assets" / termux_abi / name
+            if not asset.is_file():
+                raise SystemExit(f"missing Termux asset: {asset}")
+            zf.writestr(
+                f"assets/termux/{abi}/{name}",
+                asset.read_bytes(),
+                compress_type=zipfile.ZIP_STORED,
+            )
 PY
 "$BUILD_TOOLS/zipalign" -f -p 4 "$STAGE/base.apk" "$STAGE/aligned.apk"
 

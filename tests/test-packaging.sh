@@ -86,6 +86,53 @@ for size in 16 32 48 64 128 256 512; do
     ck "icon ${size}x${size}.png exists" '[ -s "$ROOT/assets/icons/${size}x${size}.png" ]'
 done
 ck "Android native packaging and cross-build entry exist" 'grep -q "android.app.NativeActivity" "$ROOT/packaging/android/AndroidManifest.xml" && grep -q "android.app.lib_name" "$ROOT/packaging/android/AndroidManifest.xml" && grep -q "darky_app" "$ROOT/packaging/android/AndroidManifest.xml" && grep -q "android_main" "$ROOT/crates/darky-app/src/android.rs" && grep -q "android-native-activity" "$ROOT/crates/darky-app/Cargo.toml" && grep -q "aapt2" "$ROOT/scripts/build-android.sh" && grep -q "apksigner" "$ROOT/scripts/build-android.sh" && [ -s "$ROOT/assets/fonts/JetBrainsMono-Regular.otf" ] && [ -s "$ROOT/assets/fonts/Vazirmatn.ttf" ] && [ -s "$ROOT/packaging/android/res/mipmap-xxxhdpi/ic_launcher.png" ]'
+ck "Android Termux runtime is native, pinned and bundled with notices" 'python3 - "$ROOT" <<'"'"'PY'"'"'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+manifest = (root / "packaging/android/AndroidManifest.xml").read_text()
+for permission in [
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.WAKE_LOCK",
+]:
+    assert permission in manifest, permission
+assert "android:requestLegacyExternalStorage=\"true\"" in manifest
+assert "android:hasCode=\"false\"" in manifest
+for forbidden in [".java", ".kt"]:
+    assert not list((root / "packaging/android").rglob("*" + forbidden))
+    assert not list((root / "crates/darky-app").rglob("*" + forbidden))
+android_rs = (root / "crates/darky-app/src/android.rs").read_text()
+for needle in [
+    "termux", "bootstrap.zip", "runtime.zip", "SYMLINKS.txt", "proot",
+    "termux-am", "am.sock", "reload_style", "setup_storage_symlinks",
+    "MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", "requestPermissions",
+    "darky-clipboard-get", "darky-clipboard-set", "wake_lock",
+]:
+    assert needle in android_rs, needle
+pty_rs = (root / "crates/darky-core/src/pty.rs").read_text()
+for needle in ["TERMUX_GUEST_PREFIX", "PROOT_LOADER", "PROOT_TMP_DIR", "termux_guest_env", "run_termux_guest"]:
+    assert needle in pty_rs, needle
+build = (root / "scripts/build-android.sh").read_text()
+assert "TARGET_SDK=28" in build
+assert "android-termux.py" in build
+assert "assets/termux/" in build
+assert "not supported" in build and "aarch64 and x86_64" in build
+assert "arm64-v8a) echo \"aarch64\"" in build
+assert "\"aarch64-linux-android\": \"aarch64\"" in build
+script = (root / "scripts/android-termux.py").read_text()
+assert script.count("sha256") >= 6
+assert len(re.findall(r"[0-9a-f]{64}", script)) >= 8
+assert "bootstrap-2026.12.13-r1+apt.android-7" in script
+assert "packaging/termux/NOTICE.txt" in script
+assert "GPL" in (root / "packaging/termux/NOTICE.txt").read_text()
+assert "source" in (root / "packaging/termux/NOTICE.txt").read_text().lower()
+assert "Termux" in (root / "README.md").read_text()
+assert "Termux" in (root / "DESIGN.md").read_text()
+PY'
+ck "Termux asset builder has valid Python syntax and CLI help" 'python3 -m py_compile "$ROOT/scripts/android-termux.py" && python3 "$ROOT/scripts/android-termux.py" --help >/dev/null'
 ck "legacy ecosystem is rewritten in Rust" '[ ! -e "$ROOT/legacy/install.sh" ] && [ ! -e "$ROOT/legacy/uninstall.sh" ] && [ ! -e "$ROOT/legacy/darky-state.sh" ] && [ -f "$ROOT/crates/darky-legacy/Cargo.toml" ] && grep -q "scripts/install.sh" "$ROOT/crates/darky-legacy/src/install.rs"'
 ck "legacy Cargo manifest has no Python/shell wrapper scripts" '! grep -q "\.sh" "$ROOT/crates/darky-legacy/Cargo.toml" && grep -q "darky-theme" "$ROOT/crates/darky-legacy/src/main.rs"'
 
@@ -447,7 +494,7 @@ root = pathlib.Path(sys.argv[1])
 tests = (root / ".github/workflows/tests.yml").read_text()
 release = (root / ".github/workflows/release.yml").read_text()
 
-assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py" in tests
+assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py scripts/android-termux.py tests/validate_packages.py" in tests
 assert "EmbarkStudios/cargo-deny-action@v2" in tests
 assert "command: check licenses bans sources" in tests
 assert "cargo install cargo-deny --locked" not in tests
@@ -469,7 +516,10 @@ assert "workflow_dispatch:" in header
 assert "branches" not in header
 assert "workflow_run" not in release
 assert "contents: write" in release
-assert "needs: build" in release
+assert re.search(r"^  android:\s*$", body, re.M)
+assert re.search(r"needs:\s*\[build,\s*android\]", release)
+assert "android-actions/setup-android@v3" in release
+assert re.search(r"scripts/build-android\.sh\s+\\\s*\n\s*--release", release)
 assert "Check tag matches VERSION" in release
 assert "already exists" in release and "gh release create" in release
 assert "gh release upload" not in release and "gh release edit" not in release
@@ -479,8 +529,11 @@ for needle in [
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
     "gcc-aarch64-linux-gnu",
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
-    "pattern: packages-*", "darky-${version}-1.gpkg.tar",
-    "sha256sum", "Expected 20 release assets",
+    "pattern: packages-*", "pattern: android-*", "darky-${version}-1.gpkg.tar",
+    "abi: arm64-v8a", "abi: x86_64",
+    "rust_target: aarch64-linux-android", "rust_target: x86_64-linux-android",
+    "ndk;28.2.13676358",
+    "sha256sum", "Expected 22 release assets",
 ]:
     assert needle in release, f"release.yml missing {needle}"
 assert "cargo test --workspace" in release

@@ -1,6 +1,6 @@
 [package]
 name = "darky-core"
-version = "0.2.3"
+version = "0.3.0"
 rust-version = "1.90"
 edition = "2021"
 description = "PTY and config core for Darky"

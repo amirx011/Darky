@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Maintainer: amirx011 <amirx011@users.noreply.github.com>
 pkgname=darky
-pkgver=0.2.3
+pkgver=0.3.0
 pkgrel=0
 pkgdesc="Native GPU terminal with themes, tabs and matte glass"
 url="https://github.com/amirx011/Darky"

@@ -198,6 +198,32 @@ without Java/Kotlin UI code. `crates/darky-app` is an `rlib` + `cdylib`
 - **Clipboard.** Android clipboard read/write goes through JNI
   `ClipboardManager`/`ClipData`; `arboard` remains desktop-only. Paste keeps
   the same bracketed/unsafe-paste guards as the desktop app.
+- **Termux userland.** The APK bundles the official Termux bootstrap and a
+  pinned proot/libtalloc/libandroid-shmem runtime as `assets/termux/<abi>/`.
+  `android.rs` extracts them on a background thread (staging prefix with
+  `SYMLINKS.txt`, atomic prefix swap, version marker and a wait/fail wrapper
+  for PTYs), prepares `/data/data/com.termux` bind paths in the app rootfs,
+  and launches guest `env -i … login` through host proot using the host
+  Android loader/libs. `darky-core/src/pty.rs` owns guest environment
+  variables, proot binds, guest/host path translation and the
+  `~/.termux/shell` selection symlink. Runtime overrides install `OSC 7`
+  prompt hooks in `profile.d` and fish `conf.d`, and Android tabs use that
+  report for cwd/title/session state instead of proot's static host
+  `/proc/<pid>/cwd`.
+- **Termux app commands.** A Rust Unix-socket server implements the
+  `termux-am` protocol at `$FILES/apps/com.termux/termux-am/am.sock` with the
+  shell-word tokenizer and `exit\0stdout\0stderr` framing. Bootstrap
+  `bin/am` and clipboard helpers are overridden to call it; it handles
+  `start`/`broadcast`/`startservice`, `reload_style storage`, URL/content
+  VIEW/SEND intents via JNI, clipboard commands and wake-lock
+  acquire/release. Storage permission requests use legacy permissions on
+  API <= 29 and `MANAGE_APP_ALL_FILES_ACCESS_PERMISSION` on API 30+.
+- **Termux packaging and licensing.** `scripts/android-termux.py` fetches,
+  SHA-256 verifies, unpacks and stages artifacts per ABI; the build script
+  injects them and rejects unsupported 32-bit ABIs. Bundled Termux binaries
+  stay separate GPL/Apache/MIT/BSD works (not copied into MIT source); notices
+  and source offers live in `packaging/termux/NOTICE.txt` and the runtime's
+  `share/doc/termux-darky/`.
 
 ## Roadmap
 

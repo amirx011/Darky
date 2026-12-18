@@ -25,7 +25,7 @@ jobs:
             packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
       - name: Python packaging writer syntax check
-        run: python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py
+        run: python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py scripts/android-termux.py tests/validate_packages.py
       - name: ShellCheck
         run: |
           sudo apt-get update

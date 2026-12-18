@@ -29,7 +29,7 @@ from the original Darky theme project, while adding a fast native terminal
 window with tabs, a first-run splash, English-first localization and a Persian
 RTL interface.
 
-Darky 0.2 is a packaged native Linux app with an Android port from the same
+Darky 0.3 is a packaged native Linux app with an Android port from the same
 workspace:
 
 - single small release binary built from one Cargo workspace
@@ -45,8 +45,8 @@ workspace:
   APK, Void XBPS, Gentoo GPKG, Solus eopkg, Nix NAR, AppImage and portable
   tarball, published from tags or manual dispatch to GitHub Releases
 - native Android APK built by `scripts/build-android.sh` (NativeActivity,
-  local shell PTY, embedded JetBrains Mono and Vazirmatn fonts, touch keybar,
-  IME and system clipboard integration)
+  bundled Termux userland through proot, embedded JetBrains Mono and Vazirmatn
+  fonts, touch keybar, IME, storage and system clipboard integration)
 
 ## Features
 
@@ -245,10 +245,36 @@ cargo build --release --locked -p darky
 
 Darky's Android port uses the same Rust emulator, renderer and app code. The
 APK contains no Java/Kotlin app code and needs no Gradle: `android-activity`
-loads `libdarky_app.so` through `android.app.NativeActivity`, and the shell
-runs as a local `/system/bin/sh` PTY inside the app sandbox.
+loads `libdarky_app.so` through `android.app.NativeActivity`. Unlike a bare
+`/system/bin/sh` shell, the app boots a bundled native **Termux userland**:
+on first launch it extracts the official Termux bootstrap and pinned proot
+runtime from APK assets into the app sandbox, then runs `login` inside proot
+with guest paths under `/data/data/com.termux`.
 
-Requirements:
+What works in the bundled environment:
+
+- A real userland with `bash`, `apt`/`pkg`, git, compilers, Python, Node and
+  anything else from Termux repositories (`pkg install …`), using the
+  official `packages-cf.termux.dev` mirrors.
+- Host `proot` plus `libtalloc`/`libandroid-shmem` executes the guest with
+  bind mounts for the guest prefix/home/apps, `/dev`, `/proc`, `/sys`,
+  `/system`, `/apex`, `/storage` and `/sdcard`; no root is needed.
+- Shared storage: `termux-setup-storage` (or the app command) creates
+  `~/storage/{shared,documents,downloads,dcim,pictures,music,movies,…}`
+  symlinks and requests Android storage permission (legacy storage on
+  Android 10 and below, All files access on Android 11+).
+- Termux app commands implemented natively in Rust: `am` start/broadcast/
+  service with URL/content intents, `termux-open-url`, clipboard get/set,
+  `termux-setup-storage`, `termux-wake-lock`/`termux-wake-unlock`, and shell
+  selection persisted in `~/.termux/shell`. Shell and Starship installs from
+  the settings panel use guest `pkg install -y`.
+- Working-directory tracking for tabs and session restore uses injected
+  `OSC 7` shell integration for bash, zsh and fish (proot keeps the traced
+  shell's kernel cwd at its launch directory); splits and restored tabs use
+  guest paths and new tabs use guest `$HOME`.
+- Network access is declared through `INTERNET`/`ACCESS_NETWORK_STATE`.
+
+Build requirements:
 
 - Rust Android targets, for example `rustup target add aarch64-linux-android`
   (add `x86_64-linux-android` for the emulator)
@@ -257,6 +283,7 @@ Requirements:
 - Android NDK (the NDK `clang` wrappers are used directly as linker and C
   compiler). Set `ANDROID_HOME`/`ANDROID_SDK_ROOT` if the SDK is not at
   `~/Android/Sdk`.
+- `python3` (standard library only) for asset staging.
 
 Build and install:
 
@@ -270,12 +297,30 @@ bash scripts/build-android.sh --release --target aarch64-linux-android \
   --out packaging/out/darky-android.apk
 ```
 
-The script compiles each selected ABI, packages resources with `aapt2`,
-stores native libraries uncompressed and page-aligned, aligns with `zipalign`
-and signs with the debug keystore by default. For a release keystore set
-`DARKY_ANDROID_KEYSTORE`, `DARKY_ANDROID_KEY_ALIAS`,
-`DARKY_ANDROID_KEYSTORE_PASS` and optionally `DARKY_ANDROID_KEY_PASS` (see
-`DARKY_ANDROID_KEY_ALIAS` etc. in the script header).
+Supported Android ABIs are `aarch64` (`arm64-v8a`) and `x86_64` (`x86_64`);
+32-bit ABIs are rejected because verified Termux artifacts are pinned only
+for those two. The script compiles each selected ABI, stages the Termux
+bootstrap and runtime with `scripts/android-termux.py`, packages resources
+with `aapt2`, stores native libraries and Termux archives uncompressed and
+page-aligned, aligns with `zipalign` and signs with the debug keystore by
+default. The Termux artifacts are downloaded once into
+`$DARKY_TERMUX_CACHE` (default `~/.cache/darky/termux`) and verified by
+SHA-256; pass `--offline` to the helper if builds must not touch the network.
+For a release keystore set `DARKY_ANDROID_KEYSTORE`,
+`DARKY_ANDROID_KEY_ALIAS`, `DARKY_ANDROID_KEYSTORE_PASS` and optionally
+`DARKY_ANDROID_KEY_PASS`. Tagged releases publish signed APKs for
+`arm64-v8a` and `x86_64` alongside the Linux packages
+(`darky-android-<version>-<abi>.apk`); the workflow can decode an optional
+`DARKY_ANDROID_KEYSTORE_BASE64` repository secret and otherwise falls back to
+the debug keystore.
+
+The APK targets API 28 (with `requestLegacyExternalStorage`) to match
+Termux's storage model. The bundled Termux bootstrap, proot, libtalloc and
+libandroid-shmem remain separate third-party works under GPL/Apache/MIT/BSD
+licenses; Darky's Rust source stays MIT and contains no copied Termux code.
+Full attribution, license locations and source offers are in
+[`packaging/termux/NOTICE.txt`](packaging/termux/NOTICE.txt) and inside the
+extracted userland under `$PREFIX/share/doc/termux-darky/`.
 
 ### Legacy Darky theme installer
 
@@ -630,7 +675,7 @@ packaging/
 ├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build
 ├── alpine/APKBUILD               # Alpine source build
 ├── void/template                 # Void xbps-src template
-├── gentoo/darky-0.2.3.ebuild     # Gentoo ebuild
+├── gentoo/darky-0.3.0.ebuild     # Gentoo ebuild
 ├── solus/package.yml             # Solus ypkg definition
 ├── nix/{package.nix,flake.nix}   # Nix package and flake
 ├── portable/install.sh           # standalone tarball installer
@@ -652,11 +697,12 @@ packaging/
   `workflow_dispatch`, never on `main` pushes. It builds `x86_64` and
   `aarch64` in parallel on Ubuntu 24.04 (the glibc baseline) with cross
   Rust targets and GCC cross-linkers (the native `appimagetool` cross-builds
-  each AppImage with `ARCH` set), runs workspace tests on `x86_64`, then a
-  publish job collects both architecture artifacts, disambiguates the Gentoo
-  GPKG assets, writes a unified `SHA256SUMS` and creates the GitHub Release
-  `v<version>` with the GitHub CLI. It refuses to overwrite an existing
-  release.
+  each AppImage with `ARCH` set), runs workspace tests on `x86_64`, and builds
+  signed Android APKs for `arm64-v8a` and `x86_64` with the pinned Termux
+  runtime. A publish job collects the 20 Linux packages and 2 Android APKs,
+  disambiguates the Gentoo GPKG assets, writes a unified `SHA256SUMS` and
+  creates the GitHub Release `v<version>` with the GitHub CLI. It refuses to
+  overwrite an existing release.
 
 To publish a new version:
 
@@ -722,7 +768,7 @@ already exists it exits with an error instead of modifying it. Pushing to
 .
 ├── Cargo.toml                  # workspace: resolver 2, release LTO profile
 ├── Cargo.lock                  # locked dependency graph
-├── VERSION                     # 0.2.3 (kept in sync by bump-version.sh)
+├── VERSION                     # 0.3.0 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes (16–512), see gen-icons.py

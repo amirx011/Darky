@@ -1195,13 +1195,19 @@ impl App {
 
     fn poll_cwds(&mut self) -> bool {
         let mut changed = false;
+        // proot virtualizes guest `cd` without updating the traced shell's
+        // kernel cwd, so /proc polling is useless under Termux. The injected
+        // shell integration reports OSC 7 instead.
+        let use_proc_cwd = !darky_core::pty::termux_active();
         for tab in &mut self.tabs {
-            if let Some(pty_id) = tab.pty {
-                if let Ok(cwd) = self.pty.cwd(pty_id) {
-                    if !cwd.is_empty() && cwd != tab.cwd {
-                        tab.cwd = cwd;
-                        tab.title = directory_title(&tab.cwd);
-                        changed = true;
+            if use_proc_cwd {
+                if let Some(pty_id) = tab.pty {
+                    if let Ok(cwd) = self.pty.cwd(pty_id) {
+                        if !cwd.is_empty() && cwd != tab.cwd {
+                            tab.cwd = cwd;
+                            tab.title = directory_title(&tab.cwd);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1854,7 +1860,7 @@ impl App {
         let cwd = active_tab.cwd.clone();
         let (cols, rows) =
             split_pane_size(active_tab.terminal.cols, active_tab.terminal.rows, axis);
-        let cwd_opt = if std::path::Path::new(&cwd).is_dir() {
+        let cwd_opt = if darky_core::pty::cwd_exists(&cwd) {
             Some(cwd)
         } else {
             None
@@ -2050,7 +2056,7 @@ impl App {
                 .map(|pane| {
                     pane.get("cwd")
                         .and_then(|v| v.as_str())
-                        .filter(|p| std::path::Path::new(p).is_dir())
+                        .filter(|p| darky_core::pty::cwd_exists(p))
                         .map(str::to_string)
                 })
                 .collect();
@@ -2171,6 +2177,7 @@ impl App {
         let msg = messages(self.lang);
         if id == "system" {
             self.config.shell.clear();
+            darky_core::pty::set_termux_shell(None);
             self.ui.shell_pending = None;
             self.ui.settings_notice = Some((fmt_arg(msg.shell_selected, msg.shell_system), false));
             self.schedule_save();
@@ -2180,6 +2187,7 @@ impl App {
         match integrations::find_shell(id) {
             Some(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
+                darky_core::pty::set_termux_shell(Some(&self.config.shell));
                 self.ui.shell_pending = None;
                 self.ui.settings_notice = Some((
                     fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
@@ -2231,6 +2239,7 @@ impl App {
         match outcome {
             Ok(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
+                darky_core::pty::set_termux_shell(Some(&self.config.shell));
                 self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
                 if integrations::find_starship().is_some() {
                     let _ = integrations::enable_starship_prompt(&self.config.shell);
@@ -4885,7 +4894,11 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
         }
     }
     if code.is_none() {
-        if let Some(ch) = unmod_char {
+        // Android reports Enter/Tab/Escape/Backspace as control characters
+        // in key_without_modifiers; let the named-key recovery above win so
+        // Kitty encoding uses the real functional key code (e.g. 13 for
+        // Enter, not 10).
+        if let Some(ch) = unmod_char.filter(|ch| !ch.is_control()) {
             let lower = ch.to_lowercase().next().unwrap_or(ch);
             code = Some(lower as u32);
             if shift {
@@ -5603,28 +5616,24 @@ fn open_url(url: &str) {
     if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
         return;
     }
-    let url = url.to_string();
-    let _ = std::thread::Builder::new()
-        .name("darky-open-url".into())
-        .spawn(move || {
-            #[cfg(target_os = "android")]
-            let mut command = {
-                let mut cmd = std::process::Command::new("am");
-                cmd.args(["start", "-a", "android.intent.action.VIEW", "-d", &url]);
-                cmd
-            };
-            #[cfg(not(target_os = "android"))]
-            let mut command = {
-                let mut cmd = std::process::Command::new("xdg-open");
-                cmd.arg(&url);
-                cmd
-            };
-            let _ = command
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+    #[cfg(target_os = "android")]
+    {
+        crate::android::open_url(url);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let url = url.to_string();
+        let _ = std::thread::Builder::new()
+            .name("darky-open-url".into())
+            .spawn(move || {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(&url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+    }
 }
 
 pub fn run_desktop() {

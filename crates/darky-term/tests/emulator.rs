@@ -1,6 +1,6 @@
 use darky_term::terminal::{
     KITTY_KB_DISAMBIGUATE, KITTY_KEY_BACKSPACE, KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_LEFT,
-    KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
+    KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
 };
 use darky_term::{
     Color, CursorShape, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal, UnderlineStyle,
@@ -333,6 +333,12 @@ fn kitty_keyboard_stack_and_legacy_encoding() {
     assert_eq!(t.take_responses(), b"\x1b[?0u");
     t.feed(b"\x1b[>1u");
     assert_eq!(t.kitty_keyboard_flags(), KITTY_KB_DISAMBIGUATE);
+    // Disambiguate-only keeps plain Enter/Tab/Backspace legacy while still
+    // reporting Escape and modified keys through CSI-u.
+    assert_eq!(t.encode_key(&key(KITTY_KEY_ENTER, 0, None)), b"\r");
+    assert_eq!(t.encode_key(&key(KITTY_KEY_TAB, 0, None)), b"\t");
+    assert_eq!(t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)), vec![0x7f]);
+    assert_eq!(t.encode_key(&key(KITTY_KEY_ESCAPE, 0, None)), b"\x1b[27u");
     t.feed(b"\x1b[?u");
     assert_eq!(t.take_responses(), b"\x1b[?1u");
     t.feed(b"\x1b[>5u");

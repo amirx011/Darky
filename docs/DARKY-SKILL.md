@@ -6,7 +6,7 @@ description: >
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
-  version: 0.2.3
+  version: 0.3.0
   head_commit: 8592a33
   updated: 2026-12-18
 ---
@@ -108,7 +108,7 @@ or underneath earlier UI text.
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
-├── VERSION                     "0.2.3"
+├── VERSION                     "0.3.0"
 ├── deny.toml                   licence/source policy
 ├── README.md                   overview, install, configuration, shortcuts
 ├── DESIGN.md                   renderer decisions and roadmap
@@ -126,7 +126,7 @@ Darky/
 │   │   └── src/
 │   │       ├── lib.rs          ~5.1k lines: App, panes, input, session, shell/Starship hooks, tests, mobile gestures
 │   │       ├── main.rs         thin desktop entry calling darky_app::run_desktop()
-│   │       ├── android.rs      Android NativeActivity entry, env, insets, soft IME, JNI clipboard, task-to-back
+│   │       ├── android.rs      Android NativeActivity entry, Termux bootstrap/proot/am socket, storage, JNI clipboard/insets
 │   │       ├── ui.rs           ~3.5k lines: layout, FrameBuilder, hit boxes, mobile toolbar/keybar, settings/dropdowns/modals
 │   │       ├── appearance.rs   system light/dark detection (portal, gsettings, kdeglobals) + watcher
 │   │       ├── integrations.rs shell detection/install (pkexec/sudo) and atomic Starship palette writer
@@ -148,8 +148,8 @@ Darky/
 │   │   └── src/{pty.rs,config.rs}
 │   └── darky-legacy/           original theme installer (outside the main UI path)
 ├── legacy/                     legacy theme/profile/shell files
-├── packaging/                  multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/portable + android/ + writers + build output
-├── scripts/                    bump-version / install / uninstall / build-android / gen-icons.py
+├── packaging/                  multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/portable + android/ + termux/ notices
+├── scripts/                    bump-version / install / uninstall / build-android / android-termux.py / gen-icons.py
 ├── vendor/glyphon/             patched glyphon 0.12 (GLES-safe WGSL shader)
 ├── assets/fonts/               embedded Android fonts (JetBrains Mono, Vazirmatn) + OFL licences
 ├── tests/                      distro fixtures, fake binaries, packaging validator and headless tests
@@ -501,10 +501,12 @@ The formatting, lint and shell-check tools were installed under
 `ShellCheck`) the first time these gates were run; `shellcheck` checks the
 same two command sets as CI.
 
-Release note: `v0.2.3` carries Stage 8, removes the unneeded `armv7l`
-release target (only `x86_64` and `aarch64` are built) and leaves existing
-releases untouched. The Alpine/Void/Solus/Arch source checksums are refreshed
-once the `v0.2.3` tag archive exists.
+Release note: `v0.3.0` carries the native Android Termux userland (pinned
+bootstrap, proot/libtalloc/libandroid-shmem, Rust `am` socket server, storage,
+clipboard, wake-lock and intents), adds `arm64-v8a` and `x86_64` APK assets
+to the tagged release workflow, and leaves existing releases untouched. The
+Alpine/Void/Solus/Arch source checksums are refreshed once the `v0.3.0` tag
+archive exists.
 
 ---
 
