@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Maintainer: amirx011 <amirx011@users.noreply.github.com>
 pkgname=darky
-pkgver=0.2.3
+pkgver=0.3.2
 pkgrel=0
 pkgdesc="Native GPU terminal with themes, tabs and matte glass"
 url="https://github.com/amirx011/Darky"
@@ -46,7 +46,7 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/
 builddir="$srcdir/Darky-$pkgver"
 
 # Regenerate with `abuild checksum` after bumping pkgver.
-sha512sums="cf7384f98eddc36b0e60fcdafe4b75580591802f301894e1ef876bf5ee23a0bddb37e76dc94916cdb88dc52cc84d24c742c86789dd2182b44d0b08d7b91b2c2c  darky-$pkgver.tar.gz"
+sha512sums="515c365a26d1fb06b8c5fec9fd055b89925f2a2a132d8afaee5ee63f5833bb63e85179adf8df775c160f8438ec747bf0e41763fbad7091f19f7af44df8fd20c9  darky-$pkgver.tar.gz"
 
 prepare() {
 	default_prepare

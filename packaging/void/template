@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Template file for 'darky'
 pkgname=darky
-version=0.2.3
+version=0.3.2
 revision=1
 build_style=cargo
 make_build_args="--package darky"
@@ -20,7 +20,7 @@ changelog="https://github.com/amirx011/Darky/commits/main"
 distfiles="https://github.com/amirx011/Darky/archive/refs/tags/v${version}.tar.gz"
 # Refresh with `xbps-src update-check` (or sha256sum of the tag archive) when
 # bumping the version.
-checksum=bbeabececfd522d7f9077c6a7ce75d66b99d575e4fcd00eab4d3dd5852ac5282
+checksum=35d7c4b6cd8dd072191b5cb6248fb7d944b248d185983c469c29eab53236fe40
 
 post_install() {
 	vlicense LICENSE

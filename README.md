@@ -26,10 +26,9 @@ shaped and drawn directly on the GPU with `wgpu`, `glyphon` (cosmic-text) and
 `winit` — there is no Tauri shell, no WebKitGTK, no xterm.js and no Node.js
 toolchain. It keeps the Darky colour identity and install-time look presets
 from the original Darky theme project, while adding a fast native terminal
-window with tabs, a first-run splash, English-first localization and a Persian
-RTL interface.
+window with tabs, English-first localization and a Persian RTL interface.
 
-Darky 0.2 is a packaged native Linux app with an Android port from the same
+Darky 0.3 is a packaged native Linux app with an Android port from the same
 workspace:
 
 - single small release binary built from one Cargo workspace
@@ -45,8 +44,8 @@ workspace:
   APK, Void XBPS, Gentoo GPKG, Solus eopkg, Nix NAR, AppImage and portable
   tarball, published from tags or manual dispatch to GitHub Releases
 - native Android APK built by `scripts/build-android.sh` (NativeActivity,
-  local shell PTY, embedded JetBrains Mono and Vazirmatn fonts, touch keybar,
-  IME and system clipboard integration)
+  bundled Debian 13 userland through proot, embedded JetBrains Mono and
+  Vazirmatn fonts, touch keybar, IME, storage and system clipboard integration)
 
 ## Features
 
@@ -106,18 +105,20 @@ workspace:
 - Breeze-style vector window controls: circular hover states, chevron
   minimize/maximize, a diamond restore glyph when maximized and Breeze red on
   close; drag to move and double-click the title bar to maximize
-- First-run splash with the redesigned origami bat mark inside a minimal
-  terminal frame, auto-dismiss or any key/click
 - Settings panel (`Ctrl+,`) with an appearance mode switch (Light / Dark /
   Follow system), a colour-theme dropdown (six colour families with resolved
-  swatches), surface presets, opacity, typography, a shell selector (with a
-  permission prompt and package-manager install for missing bash/zsh/fish), a
+  swatches), surface presets, opacity, typography (font family selector on
+  desktop), a shell selector (with a permission prompt and package-manager
+  install for missing bash/zsh/fish; apt inside the Android Debian guest), a
   Starship theme dropdown and a link to the archived desktop edition; native
-  sliders, elided labels and fast wheel scrolling
+  sliders, elided labels and fast wheel/touch scrolling. Android keeps hiding
+  only the font-family selector because it uses the bundled platform faces.
 - Selection anchored to absolute lines (survives scrolling and new output),
-  double-click word and triple-click line selection, shift-click extend,
-  copy/paste and a clipboard bridge with Wayland data-control and X11 fallback
-  through `arboard`
+  theme selection colours, double-click word and triple-click line selection,
+  shift-click extend, long-press word selection with draggable handles,
+  a Copy/Select all toolbar and copy feedback on touch screens, plus copy/paste
+  and a clipboard bridge with Wayland data-control and X11 fallback through
+  `arboard`
 - Scrollback search overlay (`Ctrl+Shift+F`): highlights every match on the
   GPU quad layer, case-sensitive toggle (`Ctrl+F` or the clickable `Aa`
   button), regex toggle (`Alt+R` or `.*`), match counter, `Enter` /
@@ -129,8 +130,9 @@ workspace:
   (`https://`, `http://`, `file://`, `mailto:`, `www.`) across soft-wrapped
   lines; holding `Ctrl` shows a pointer cursor and `Ctrl+click` opens the URL
   with `xdg-open`
-- Command palette (`Ctrl+Shift+P`): filterable list of 22 actions (tabs,
-  panes, themes, font zoom, search, settings, prompts, and more) with
+- Command palette (`Ctrl+Shift+P`, or the toolbar button on Android):
+  filterable list of 23 actions on desktop, 22 on Android (tabs, panes,
+  themes, font zoom, search, select all, settings, prompts, and more) with
   keyboard navigation and localized English/Persian labels
 - Dynamic font zoom: `Ctrl+=`, `Ctrl+-`, `Ctrl+0` and `Ctrl+mouse wheel`
   update `fontSize`, recompute the grid and notify the PTY with `TIOCSWINSZ`
@@ -142,9 +144,9 @@ workspace:
 - Unsafe-paste guard: when bracketed paste is off, multi-line or sensitive
   pastes (`sudo`, `rm -rf`, `mkfs`, `dd if=`, …) ask for confirmation before
   sending anything; disable with `confirmPaste: false`
-- Session restore: tab groups, split layout and pane working directories are
-  saved to `~/.config/darky/session.json` and restored on the next launch
-  (disable with `restoreSession: false`)
+- Session restore (off by default): tab groups, split layout and pane working
+  directories are saved to `~/.config/darky/session.json` and restored on the
+  next launch when `restoreSession: true` is enabled (also toggled in Settings)
 - Configurable keybindings: every shortcut in the table below can be remapped
   through the `keybindings` object in `config.json`
 - Optional `closeOnExit` setting closes a tab when its shell exits and quits
@@ -245,10 +247,57 @@ cargo build --release --locked -p darky
 
 Darky's Android port uses the same Rust emulator, renderer and app code. The
 APK contains no Java/Kotlin app code and needs no Gradle: `android-activity`
-loads `libdarky_app.so` through `android.app.NativeActivity`, and the shell
-runs as a local `/system/bin/sh` PTY inside the app sandbox.
+loads `libdarky_app.so` through `android.app.NativeActivity`. Unlike a bare
+`/system/bin/sh` shell, the app boots a bundled **Debian 13 (trixie)** minimal
+userland through proot: on first launch it extracts the official Debian root
+filesystem and a pinned proot/libtalloc/libandroid-shmem runtime from APK
+assets into the app sandbox, then runs a login shell inside proot with
+`--root-id` (fake root, no root/chroot/su required). Guest paths follow the
+Debian FHS: `$HOME` is `/root`, binaries come from
+`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, apps live in
+`/run/darky`, cache in `/var/cache/darky`, and Android shared storage is
+mounted at `/sdcard`.
 
-Requirements:
+What works in the bundled environment:
+
+- A real Debian userland with `bash`, `apt`/`apt-get`, `dpkg`, `coreutils`,
+  `curl`, `git`, `less`, `nano` and `procps`, plus any package from the
+  official Debian repositories (`trixie`, `trixie-updates`, `trixie-security`)
+  via `apt-get update` / `apt-get install`.
+- Host `proot` plus `libtalloc`/`libandroid-shmem` runs the guest with bind
+  mounts for guest `/root`, `/run/darky`, `/tmp`, `/var/cache/darky`, `/dev`,
+  `/proc`, `/sys`, `/system`, `/apex`, `/vendor`, `/product`, `/system_ext`,
+  `/odm`, `/storage`, `/sdcard`, `/mnt`, and Darky's real package data path
+  at `/data/data/dev.darky.darky` and `/data/user/0/dev.darky.darky`; no root
+  is needed.
+- Shared storage: on first launch Darky requests Android storage access and
+  creates `~/storage/{shared,documents,downloads,dcim,pictures,music,movies,…}`
+  symlinks automatically (also available through `darky setup-storage`).
+  New tabs start in Android's shared storage (`/sdcard`) when it exists, so
+  `ls`, `cd`, editors, `cp`/`mv` and other desktop-terminal workflows work
+  directly on Android folders such as `/sdcard/Download` and
+  `/sdcard/Documents`.
+- Native guest helper `/usr/local/bin/darky` (installed by the rootfs builder)
+  with symlinks `darky-open-url`, `darky-clipboard-get`, `darky-clipboard-set`,
+  `darky-setup-storage`, `darky-wake-lock` and `darky-wake-unlock`. It talks
+  to the app over a NUL-framed Unix-socket protocol at `/run/darky/am.sock`
+  (`$DARKY_ANDROID_DATA/apps/run/am.sock` on the host) and implements URL
+  opening, clipboard get/set, storage links, wake-lock acquire/release,
+  `version` and `help`.
+- Shell selection (Bash, Zsh, Fish) persisted in `~/.config/darky/shell`;
+  shells are installed with `apt-get` from Debian. Starship is installed from
+  the pinned official release into `/root/.local/bin/starship` with its
+  config at `/root/.config/starship.toml`.
+- Working-directory tracking for tabs and session restore uses injected
+  `OSC 7` shell integration for bash, zsh and fish (proot keeps the traced
+  shell's kernel cwd at its launch directory); splits and restored tabs use
+  guest paths and new tabs use Android shared storage (`/sdcard`) or fall
+  back to guest `$HOME`.
+- Network access is declared through `INTERNET`/`ACCESS_NETWORK_STATE`.
+- The Linux desktop behaviour is unchanged; the Debian guest path only runs
+  on Android builds.
+
+Build requirements:
 
 - Rust Android targets, for example `rustup target add aarch64-linux-android`
   (add `x86_64-linux-android` for the emulator)
@@ -257,6 +306,11 @@ Requirements:
 - Android NDK (the NDK `clang` wrappers are used directly as linker and C
   compiler). Set `ANDROID_HOME`/`ANDROID_SDK_ROOT` if the SDK is not at
   `~/Android/Sdk`.
+- `python3` (standard library only) for asset staging
+- Host `proot` and (for `arm64`) `qemu-user-static` to install base Debian
+  packages when the cache is cold, or a prepared `$DARKY_ANDROID_CACHE`
+  (default `~/.cache/darky/android`); `make`, `curl` and `tar` are used when
+  the pinned proot/talloc runtime sources must be built.
 
 Build and install:
 
@@ -270,12 +324,32 @@ bash scripts/build-android.sh --release --target aarch64-linux-android \
   --out packaging/out/darky-android.apk
 ```
 
-The script compiles each selected ABI, packages resources with `aapt2`,
-stores native libraries uncompressed and page-aligned, aligns with `zipalign`
-and signs with the debug keystore by default. For a release keystore set
+Supported Android ABIs are `aarch64` (`arm64-v8a`) and `x86_64` (`x86_64`);
+32-bit ABIs are rejected because the bundled Debian runtime covers only those
+two. The script compiles each selected ABI, stages the Debian rootfs, proot
+runtime and helper with `scripts/android-rootfs.py`, packages resources with
+`aapt2`, stores native libraries and guest archives uncompressed
+(`ZIP_STORED`) and page-aligned, aligns with `zipalign` and signs with the
+debug keystore by default. `scripts/android-rootfs.py --offline` uses only
+verified cached artifacts and never touches the network. The pinned upstream
+runtime can also be rebuilt directly with `scripts/build-android-runtime.sh`
+(proot, talloc, libandroid-shmem) and `scripts/build-android-helper.sh`
+(static guest helper). For a release keystore set
 `DARKY_ANDROID_KEYSTORE`, `DARKY_ANDROID_KEY_ALIAS`,
-`DARKY_ANDROID_KEYSTORE_PASS` and optionally `DARKY_ANDROID_KEY_PASS` (see
-`DARKY_ANDROID_KEY_ALIAS` etc. in the script header).
+`DARKY_ANDROID_KEYSTORE_PASS` and optionally `DARKY_ANDROID_KEY_PASS`. Tagged
+releases publish signed APKs for `arm64-v8a` and `x86_64` alongside the Linux
+packages (`darky-android-<version>-<abi>.apk`); the workflow can decode an
+optional `DARKY_ANDROID_KEYSTORE_BASE64` repository secret and otherwise falls
+back to the debug keystore.
+
+The APK targets API 28 with `requestLegacyExternalStorage` for legacy storage
+and W^X compatibility. The bundled Debian root filesystem, proot
+(GPL-2.0-or-later), talloc (LGPL-3.0-or-later) and libandroid-shmem
+(BSD-3-Clause) remain separate third-party works; Darky's Rust source stays
+MIT. Full attribution, exact upstream source URLs/checksums and source offers
+are in [`packaging/android-runtime/NOTICE.txt`](packaging/android-runtime/NOTICE.txt)
+and inside the runtime archive under `share/doc/darky-android/`
+(`THIRD_PARTY_NOTICES.txt` and `artifacts.txt`).
 
 ### Legacy Darky theme installer
 
@@ -356,24 +430,25 @@ open, `Ctrl+F` or clicking `Aa` toggles case sensitivity, `Alt+R` or clicking
 use `Up`/`Down` (or `Ctrl+P`/`Ctrl+N`) to select, `Ctrl+V` pastes and `Enter`
 runs the selected action.
 
-Clicking the splash, pressing any key, or clicking/tapping dismisses the
-first-run splash right away.
-
 ### Android controls
 
 On Android the desktop title bar and window controls are hidden and the app
 fills the screen inside the system bars and IME insets:
 
-- Top toolbar: tab chips, **+** for a new tab and the settings button.
-- Bottom keybar: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, `Copy`, `Paste` and
-  `Kbd`. `Ctrl`/`Alt` latch until the next key and combine with soft-keyboard
-  input; `Kbd` toggles the IME explicitly.
-- Tap the terminal to open the soft keyboard; **Back** hides the keyboard
-  when it is open and otherwise moves the task to the background, keeping the
-  terminal session alive.
-- Drag vertically to scroll scrollback, drag horizontally to select text, and
-  double/triple tap to select a word or line. `Copy` and `Paste` use the
-  Android system clipboard.
+- Top toolbar: tab chips, **+** for a new tab, search and command-palette
+  buttons, and the settings button.
+- Bottom keybar: `Esc`, `Ctrl`, `Alt`, `Tab`, arrow keys, localized `Copy`
+  and `Paste` buttons, and `Kbd`. `Ctrl`/`Alt` latch until the next key and
+  combine with soft-keyboard input; `Kbd` toggles the IME explicitly.
+- Tap the terminal to open the soft keyboard. **Back** dismisses an open
+  menu, dialog, search/palette overlay or settings panel first, then hides
+  the keyboard, and otherwise moves the task to the background so the
+  terminal session stays alive.
+- Drag vertically to scroll scrollback, drag horizontally to select text,
+  double/triple tap to select a word or line, or **long-press** a word and drag
+  the selection handles. A floating **Copy** / **Select all** toolbar appears
+  with the selection. `Copy` and `Paste` use the Android system clipboard and
+  show a toast for success, empty selection and clipboard errors.
 - The settings panel is an edge card over the terminal and scrolls with a
   vertical drag; all controls respect display cutouts, status/navigation bars
   and the soft keyboard.
@@ -397,30 +472,35 @@ fills the screen inside the system bars and IME insets:
   brightness. Darker legacy-inspired backgrounds are the default.
 - **Surface** — Glass (80% opaque), Matte glass (88%, default), Solid (100%);
   the opacity slider creates a custom look between presets.
-- **Typography** — JetBrainsMono Nerd Font (default), JetBrains Mono or system
-  monospace; size 10–22 px; line height 1.00–1.60; padding 0–28 px.
-- **Shell** — System (`$SHELL`), Bash, Zsh or Fish buttons. Choosing a shell
-  that is not installed shows a prompt explaining that it is missing and asks
-  permission before installing it through the system package manager
-  (`pkexec`/`sudo`); new tabs open with the chosen shell.
-- **Starship theme** — a dropdown of the 12 `darky-*` prompt palettes
-  (dark and light variants of all six colour families; `darky-blue` is the
-  default). Selecting one atomically rewrites the
+- **Typography** — desktop builds offer JetBrainsMono Nerd Font (default),
+  JetBrains Mono or system monospace; Android uses its bundled faces and hides
+  the font-family selector. Size 10–22 px; line height 1.00–1.60; padding
+  0–28 px.
+- **Shell** — all builds offer System, Bash, Zsh or Fish buttons. Choosing a
+  shell that is not installed shows a prompt explaining that it is missing
+  and asks permission before installing it through the system package manager
+  (`pkexec`/`sudo` on desktop, `apt-get` inside the Android Debian guest);
+  new tabs open with the chosen shell.
+- **Starship theme** — all builds offer a dropdown of the 12 `darky-*`
+  prompt palettes (dark and light variants of all six colour families;
+  `darky-blue` is the default). Selecting one atomically rewrites the
   top-level `palette` line in `~/.config/starship.toml`, keeping personal
   prompt customisations and creating a one-time backup; it also wires
   `starship init` into the selected shell and the login shell's rc file. If
-  the `starship` binary is missing, Darky downloads the official release
-  into `~/.local/bin` in the background without asking for root.
+  the `starship` binary is missing, Darky downloads the pinned official
+  release into `~/.local/bin` in the background without asking for root
+  (inside the Android Debian guest the guest's `curl`, `tar` and
+  `sha256sum` perform the verified install).
 - **Darky Legacy on GitHub** — opens
   [`amirx011/Darky-legacy`](https://github.com/amirx011/Darky-legacy), the
   archived standalone desktop edition, in the default browser.
 - **Reset to defaults** — restores the defaults above (including the default
-  Starship palette) while keeping the first-run splash suppressed.
+  Starship palette).
 
 Settings changes are applied live and saved automatically. The panel body
-scrolls quickly (96 px per wheel notch, scaled by DPI) with the mouse wheel or
-trackpad; the header with the close button stays fixed. Cursor shape, blinking
-and close-on-exit remain available as config-file keys.
+scrolls at 96 px per wheel notch on desktop (scaled by DPI) and tracks touch
+drags 1:1 on Android; the header with the close button stays fixed. Cursor
+shape, blinking and close-on-exit remain available as config-file keys.
 
 ### Language and direction
 
@@ -496,9 +576,8 @@ Default configuration:
   "cursorBlink": true,
   "shell": "",
   "starshipTheme": "darky-blue",
-  "showSplash": false,
   "closeOnExit": false,
-  "restoreSession": true,
+  "restoreSession": false,
   "confirmPaste": true,
   "allowOsc52": false,
   "keybindings": {
@@ -539,20 +618,21 @@ shell exits (and the app quits with the last tab), `cursorStyle` accepts
 (empty means `$SHELL`), and `starshipTheme` is one of the `darky-*` palettes
 written to `~/.config/starship.toml` when changed in settings (along with
 Starship shell init for the configured and login shells).
-`restoreSession` toggles restoring the previous tab/pane layout from
-`~/.config/darky/session.json`, `confirmPaste` toggles the unsafe-paste
+`restoreSession` (default `false`) toggles restoring the previous tab/pane
+layout from `~/.config/darky/session.json`; it can also be toggled in
+Settings, and disabling it clears the saved snapshot. `confirmPaste` toggles the unsafe-paste
 confirmation dialog, and `allowOsc52` (default `false`) opts into applications
 writing to the system clipboard through OSC 52. `keybindings` maps action names (the keys shown in the
 excerpt above) to shortcuts such as `"Ctrl+Alt+C"`, `"Alt+Shift+Left"` or
-`"F2"`; unknown actions and blank shortcuts are ignored. `showSplash`
-(default `false`) enables the startup splash screen; it can also be toggled
-in Settings. The app and legacy installer preserve unknown keys and write a
-one-time `.darky-backup` before updating an existing file.
+`"F2"`; unknown actions and blank shortcuts are ignored. The app and legacy
+installer preserve unknown keys and write a one-time `.darky-backup` before
+updating an existing file.
 
 The session snapshot (`~/.config/darky/session.json`) records each tab's
 panes (working directory and title), the active pane, the split tree and the
 active tab. It is rewritten atomically whenever tabs, panes or dividers change
-and on exit, so a crash never leaves a truncated file. Missing working
+and on exit, so a crash never leaves a truncated file. When no tabs remain or
+`restoreSession` is off, the snapshot is removed instead. Missing working
 directories fall back to the shell's initial directory, and at most 32 panes
 are restored.
 
@@ -591,7 +671,7 @@ bash packaging/build-packages.sh --skip-build       # reuse target/release/darky
 bash packaging/build-packages.sh --out dist/         # output directory (DARKY_OUT)
 bash packaging/build-packages.sh --only deb,rpm      # selected formats
 bash packaging/build-packages.sh --only gpkg,nar     # aliases: gpkg=ebuild, nar=nix
-bash scripts/bump-version.sh 0.3.0                   # sync all version metadata
+bash scripts/bump-version.sh 0.3.2                   # sync all version metadata
 ```
 
 Architecture aliases are accepted (`x86_64`/`amd64`, `aarch64`/`arm64`).
@@ -630,7 +710,7 @@ packaging/
 ├── arch/PKGBUILD, .SRCINFO       # makepkg/AUR source build
 ├── alpine/APKBUILD               # Alpine source build
 ├── void/template                 # Void xbps-src template
-├── gentoo/darky-0.2.3.ebuild     # Gentoo ebuild
+├── gentoo/darky-0.3.2.ebuild     # Gentoo ebuild
 ├── solus/package.yml             # Solus ypkg definition
 ├── nix/{package.nix,flake.nix}   # Nix package and flake
 ├── portable/install.sh           # standalone tarball installer
@@ -652,20 +732,21 @@ packaging/
   `workflow_dispatch`, never on `main` pushes. It builds `x86_64` and
   `aarch64` in parallel on Ubuntu 24.04 (the glibc baseline) with cross
   Rust targets and GCC cross-linkers (the native `appimagetool` cross-builds
-  each AppImage with `ARCH` set), runs workspace tests on `x86_64`, then a
-  publish job collects both architecture artifacts, disambiguates the Gentoo
-  GPKG assets, writes a unified `SHA256SUMS` and creates the GitHub Release
-  `v<version>` with the GitHub CLI. It refuses to overwrite an existing
-  release.
+  each AppImage with `ARCH` set), runs workspace tests on `x86_64`, and builds
+  signed Android APKs for `arm64-v8a` and `x86_64` with the pinned Debian 13
+  rootfs and proot runtime. A publish job collects the 20 Linux packages and 2 Android APKs,
+  disambiguates the Gentoo GPKG assets, writes a unified `SHA256SUMS` and
+  creates the GitHub Release `v<version>` with the GitHub CLI. It refuses to
+  overwrite an existing release.
 
 To publish a new version:
 
 ```bash
-bash scripts/bump-version.sh 0.3.0
-git add -A && git commit -m "Release Darky 0.3.0"
+bash scripts/bump-version.sh 0.3.2
+git add -A && git commit -m "Release Darky 0.3.2"
 git push origin main
-git tag v0.3.0 && git push origin v0.3.0
-# or run the Release workflow manually for v0.3.0
+git tag v0.3.2 && git push origin v0.3.2
+# or run the Release workflow manually for v0.3.2
 ```
 
 `release.yml` verifies that a pushed tag matches `VERSION`; if the release
@@ -722,7 +803,7 @@ already exists it exits with an error instead of modifying it. Pushing to
 .
 ├── Cargo.toml                  # workspace: resolver 2, release LTO profile
 ├── Cargo.lock                  # locked dependency graph
-├── VERSION                     # 0.2.3 (kept in sync by bump-version.sh)
+├── VERSION                     # 0.3.2 (kept in sync by bump-version.sh)
 ├── assets/
 │   ├── icon.svg, mark.svg      # terminal + bat icon sources
 │   ├── icons/*.png             # generated PNG sizes (16–512), see gen-icons.py
@@ -753,9 +834,14 @@ already exists it exits with an error instead of modifying it. Pushing to
 │   ├── install.sh              # cargo build + per-user install
 │   ├── uninstall.sh            # remove per-user install
 │   ├── build-android.sh        # cross-build + package + sign Android APK
+│   ├── build-android-runtime.sh # cross-build pinned proot/talloc/shmem runtime
+│   ├── build-android-helper.sh # cross-build static guest `darky` helper
+│   ├── android-rootfs.py       # Debian 13 rootfs + runtime/helper asset builder
 │   ├── gen-icons.py            # rasterize icon.svg into assets/icons/*.png
 │   └── bump-version.sh         # sync version metadata
 ├── packaging/                  # multi-arch deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/appimage/tarball + android/
+│   ├── android-runtime/        # libandroid-shmem shim, NOTICE and upstream artifacts manifest
+│   └── android-helper/         # static C guest helper protocol client
 ├── vendor/glyphon/             # patched glyphon 0.12 (GLES-safe WGSL for Android)
 ├── assets/fonts/               # bundled Android fonts and OFL licences
 ├── tests/                      # headless Rust + shell packaging tests + validators
@@ -799,7 +885,7 @@ detects the desktop's light/dark preference (XDG portal, `gsettings`,
 combine the colour family with the appearance mode. `ui.rs` builds the
 renderer scene each frame: custom top bar with Breeze-style circular window
 controls, tabs, terminal viewport with selection/cursor/hyperlinks/Kitty
-images, splash, tooltips and the scrollable settings panel, plus the mobile
+images, tooltips and the scrollable settings panel, plus the mobile
 toolbar/keybar layout inside system-bar and IME insets. `darky-core::pty`
 owns PTY spawning, I/O and `/proc/<pid>/cwd` lookup; `darky-core::config`
 resolves paths (`DARKY_CONFIG`, `~/.config/darky`, migration fallback),
@@ -867,9 +953,6 @@ Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
 
 ## Troubleshooting
 
-- **The splash appears at startup** — the opt-in startup splash is enabled
-  via `"showSplash": true` in `config.json` or the Settings toggle. Set it to
-  `false` to skip the splash and open a terminal tab directly.
 - **Window is blank or fails to start on Wayland/X11** — check that your GPU
   or Mesa driver provides Vulkan or OpenGL/EGL and that `wayland`/`libxkbcommon`
   runtime libraries are installed. Force X11 with `env -u WAYLAND_DISPLAY darky` or
@@ -882,9 +965,6 @@ Rust binaries (`darky-legacy`, `darky`) via hidden `__test` helpers.
 - **I want the old shell theme setup** — build `crates/darky-legacy` and run
   `cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install`; the
   Darky app reads the theme and surface preset it writes.
-- **Large blue shape on first terminal frame** — if your shell starts
-  `fastfetch` with the legacy config (`legacy/config-startup.jsonc`, `bat.txt`),
-  the splash is showing your own shell banner; that is not a renderer artifact.
 
 ## Credits & License
 
