@@ -18,6 +18,8 @@ jobs:
         run: |
           bash -n \
             scripts/install.sh scripts/uninstall.sh scripts/bump-version.sh \
+            scripts/build-android.sh scripts/build-android-runtime.sh \
+            scripts/build-android-helper.sh \
             packaging/build-packages.sh packaging/portable/install.sh \
             packaging/debian/postinst packaging/debian/postrm \
             packaging/arch/PKGBUILD \
@@ -25,13 +27,15 @@ jobs:
             packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
       - name: Python packaging writer syntax check
-        run: python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py
+        run: python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py scripts/android-rootfs.py tests/validate_packages.py
       - name: ShellCheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck -S warning -x -f gcc \
             scripts/install.sh scripts/uninstall.sh scripts/bump-version.sh \
+            scripts/build-android.sh scripts/build-android-runtime.sh \
+            scripts/build-android-helper.sh \
             packaging/build-packages.sh packaging/portable/install.sh
           shellcheck -S error -x -f gcc \
             packaging/debian/postinst packaging/debian/postrm \

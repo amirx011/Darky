@@ -54,7 +54,7 @@ PY'
 
 ck "terminal engine implements Kitty and VT protocols" 'grep -q "kitty_keyboard" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "KITTY_KB_ASSOCIATED_TEXT" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "handle_apc" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "decode_png" "$ROOT/crates/darky-term/src/kitty_graphics.rs" && grep -q "UnderlineStyle::Curly" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"8\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"52\" =>" "$ROOT/crates/darky-term/src/terminal.rs" && grep -q "\"133\" =>" "$ROOT/crates/darky-term/src/terminal.rs"'
 ck "renderer draws text directly through wgpu and glyphon" 'grep -q "glyphon" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "wgpu" "$ROOT/crates/darky-render/src/renderer.rs" && grep -q "clip" "$ROOT/crates/darky-render/src/shaders.rs" && grep -q "Rgba8UnormSrgb" "$ROOT/crates/darky-render/src/renderer.rs"'
-ck "native UI keeps features, settings and locale laws" 'grep -q "settings_open" "$ROOT/crates/darky-app/src/ui.rs" && grep -q "splash" "$ROOT/crates/darky-app/src/lib.rs" && grep -q "detect_system_lang\|detect_lang\|LANG" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "starts_with(\"fa\")\|starts_with(\"fa\")" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "cwd" "$ROOT/crates/darky-app/src/lib.rs" && grep -q "tooltip" "$ROOT/crates/darky-app/src/ui.rs"'
+ck "native UI keeps features, settings and locale laws" 'grep -q "settings_open" "$ROOT/crates/darky-app/src/ui.rs" && ! grep -rqi "splash" "$ROOT/crates/darky-app/src" "$ROOT/crates/darky-render/src" "$ROOT/assets/presets.json" && grep -q "detect_system_lang\|detect_lang\|LANG" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "starts_with(\"fa\")\|starts_with(\"fa\")" "$ROOT/crates/darky-app/src/i18n.rs" && grep -q "cwd" "$ROOT/crates/darky-app/src/lib.rs" && grep -q "tooltip" "$ROOT/crates/darky-app/src/ui.rs"'
 ck "appearance modes, twelve colour tables and legacy link are wired" 'python3 - "$ROOT" <<'"'"'PY'"'"'
 import json, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
@@ -86,6 +86,82 @@ for size in 16 32 48 64 128 256 512; do
     ck "icon ${size}x${size}.png exists" '[ -s "$ROOT/assets/icons/${size}x${size}.png" ]'
 done
 ck "Android native packaging and cross-build entry exist" 'grep -q "android.app.NativeActivity" "$ROOT/packaging/android/AndroidManifest.xml" && grep -q "android.app.lib_name" "$ROOT/packaging/android/AndroidManifest.xml" && grep -q "darky_app" "$ROOT/packaging/android/AndroidManifest.xml" && grep -q "android_main" "$ROOT/crates/darky-app/src/android.rs" && grep -q "android-native-activity" "$ROOT/crates/darky-app/Cargo.toml" && grep -q "aapt2" "$ROOT/scripts/build-android.sh" && grep -q "apksigner" "$ROOT/scripts/build-android.sh" && [ -s "$ROOT/assets/fonts/JetBrainsMono-Regular.otf" ] && [ -s "$ROOT/assets/fonts/Vazirmatn.ttf" ] && [ -s "$ROOT/packaging/android/res/mipmap-xxxhdpi/ic_launcher.png" ]'
+ck "Android Debian guest runtime is native, pinned and bundled with notices" 'python3 - "$ROOT" <<'"'"'PY'"'"'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+manifest = (root / "packaging/android/AndroidManifest.xml").read_text()
+for permission in [
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+    "android.permission.MANAGE_EXTERNAL_STORAGE",
+    "android.permission.WAKE_LOCK",
+]:
+    assert permission in manifest, permission
+assert "android:requestLegacyExternalStorage=\"true\"" in manifest
+assert "android:hasCode=\"false\"" in manifest
+assert "targetSdkVersion" not in manifest
+for forbidden in [".java", ".kt"]:
+    assert not list((root / "packaging/android").rglob("*" + forbidden))
+    assert not list((root / "crates/darky-app").rglob("*" + forbidden))
+android_rs = (root / "crates/darky-app/src/android.rs").read_text()
+for needle in [
+    "runtime.zip", "rootfs.zip", "proot", "am.sock", "run/am.sock", "darky-dpkg-hook",
+    "MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", "requestPermissions",
+    "ensure_storage_access", "darky-clipboard-get", "darky-clipboard-set",
+    "wake_lock", "AndroidGuestPaths",
+]:
+    assert needle in android_rs, needle
+pty_rs = (root / "crates/darky-core/src/pty.rs").read_text()
+for needle in [
+    "GUEST_ROOT", "GUEST_HOME", "GUEST_STORAGE", "GUEST_PREFIX",
+    "android_guest_default_cwd", "android_guest_active", "android_guest_env",
+    "android_guest_bind_args", "android_guest_launch_parts", "run_android_guest",
+    "PROOT_LOADER", "PROOT_TMP_DIR", "PROOT_LOADER32",
+]:
+    assert needle in pty_rs, needle
+build = (root / "scripts/build-android.sh").read_text()
+assert "TARGET_SDK=28" in build
+assert "android-rootfs.py" in build
+assert "assets/android/" in build
+assert "DARKY_ANDROID_CACHE" in build
+assert "guest_abi_for" in build
+assert "not supported" in build and "aarch64 and x86_64" in build
+assert "arm64-v8a) echo \"aarch64\"" in build
+assert "\"aarch64-linux-android\": \"aarch64\"" in build
+assert not (root / ("scripts/android-" + "term" + "ux.py")).exists()
+script = (root / "scripts/android-rootfs.py").read_text()
+assert script.count("sha256") >= 4
+assert len(re.findall(r"[0-9a-f]{64}", script)) >= 1
+assert "353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747" in script
+assert "runtime.zip" in script and "rootfs.zip" in script
+assert "artifacts.txt" in script
+runtime_script = (root / "scripts/build-android-runtime.sh").read_text()
+assert "packaging/android-runtime/NOTICE.txt" in runtime_script
+assert "29248aac2a7ce10c3bd5ee5602742ec33b2532310ff9cf73b79f3c133e5a5f68" in runtime_script
+assert "dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd" in runtime_script
+notice = (root / "packaging/android-runtime/NOTICE.txt").read_text()
+for needle in ["Debian GNU/Linux 13", "proot 5.4.0", "talloc 2.4.3", "BSD-3-Clause", "GPL", "LGPL", "https://github.com/proot-me/proot", "29248aac2a7ce10c3bd5ee5602742ec33b2532310ff9cf73b79f3c133e5a5f68", "dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd", "source"]:
+    assert needle in notice, needle
+assert (root / "scripts/build-android-runtime.sh").exists()
+assert (root / "scripts/build-android-helper.sh").exists()
+assert (root / "packaging/android-helper/darky.c").exists()
+assert "libandroid-shmem" in (root / "scripts/build-android-runtime.sh").read_text()
+PY'
+ck "Android rootfs builder has valid Python syntax and CLI help" 'python3 -m py_compile "$ROOT/scripts/android-rootfs.py" && python3 "$ROOT/scripts/android-rootfs.py" --help >/dev/null'
+ck "no legacy guest references remain outside build caches" 'if grep -RIn --exclude-dir=target --exclude-dir=.git -i "term[u]x" "$ROOT"; then echo "legacy guest reference found" >&2; exit 1; fi'
+if [ -n "${DARKY_ANDROID_APK:-}" ]; then
+    ck "Android APK bundles Debian rootfs assets only" 'python3 - "$DARKY_ANDROID_APK" <<'"'"'PY'"'"'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+assert any(n.startswith("assets/android/") and n.endswith("/rootfs.zip") for n in names), names[:20]
+assert any(n.startswith("assets/android/") and n.endswith("/runtime.zip") for n in names)
+assert any(n.startswith("assets/android/") and n.endswith("/version") for n in names)
+assert not any("assets/term" + "ux/" in n for n in names)
+assert not any("term" + "ux" in n.lower() for n in names)
+PY'
+fi
 ck "legacy ecosystem is rewritten in Rust" '[ ! -e "$ROOT/legacy/install.sh" ] && [ ! -e "$ROOT/legacy/uninstall.sh" ] && [ ! -e "$ROOT/legacy/darky-state.sh" ] && [ -f "$ROOT/crates/darky-legacy/Cargo.toml" ] && grep -q "scripts/install.sh" "$ROOT/crates/darky-legacy/src/install.rs"'
 ck "legacy Cargo manifest has no Python/shell wrapper scripts" '! grep -q "\.sh" "$ROOT/crates/darky-legacy/Cargo.toml" && grep -q "darky-theme" "$ROOT/crates/darky-legacy/src/main.rs"'
 
@@ -308,7 +384,7 @@ assert "fastfetch_arch" in extras and "fastfetch_deb_url" in extras
 assert "fastfetch-linux-{arch}.deb" in extras
 assert "fastfetch-linux-amd64.deb" not in extras
 
-for name in ["main.png", "settings.png", "light-fa.png", "splash.png"]:
+for name in ["main.png", "settings.png", "light-fa.png"]:
     data = (root / "docs/screenshots" / name).read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", name
     width, height = struct.unpack(">II", data[16:24])
@@ -447,7 +523,10 @@ root = pathlib.Path(sys.argv[1])
 tests = (root / ".github/workflows/tests.yml").read_text()
 release = (root / ".github/workflows/release.yml").read_text()
 
-assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py" in tests
+assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py scripts/android-rootfs.py tests/validate_packages.py" in tests
+assert "scripts/build-android-runtime.sh" in tests
+assert "scripts/build-android-helper.sh" in tests
+assert "scripts/android-rootfs.py" in tests
 assert "EmbarkStudios/cargo-deny-action@v2" in tests
 assert "command: check licenses bans sources" in tests
 assert "cargo install cargo-deny --locked" not in tests
@@ -469,7 +548,10 @@ assert "workflow_dispatch:" in header
 assert "branches" not in header
 assert "workflow_run" not in release
 assert "contents: write" in release
-assert "needs: build" in release
+assert re.search(r"^  android:\s*$", body, re.M)
+assert re.search(r"needs:\s*\[build,\s*android\]", release)
+assert "android-actions/setup-android@v3" in release
+assert re.search(r"scripts/build-android\.sh\s+\\\s*\n\s*--release", release)
 assert "Check tag matches VERSION" in release
 assert "already exists" in release and "gh release create" in release
 assert "gh release upload" not in release and "gh release edit" not in release
@@ -479,10 +561,17 @@ for needle in [
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
     "gcc-aarch64-linux-gnu",
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
-    "pattern: packages-*", "darky-${version}-1.gpkg.tar",
-    "sha256sum", "Expected 20 release assets",
+    "pattern: packages-*", "pattern: android-*", "darky-${version}-1.gpkg.tar",
+    "abi: arm64-v8a", "abi: x86_64",
+    "rust_target: aarch64-linux-android", "rust_target: x86_64-linux-android",
+    "ndk;28.2.13676358",
+    "sha256sum", "Expected 22 release assets",
+    "proot", "qemu-user-static",
+    "actions/cache@v4", "~/.cache/darky/android",
+    "scripts/android-rootfs.py",
 ]:
     assert needle in release, f"release.yml missing {needle}"
+assert ("scripts/android-" + "term" + "ux.py") not in tests and ("scripts/android-" + "term" + "ux.py") not in release
 assert "cargo test --workspace" in release
 assert "packaging/build-packages.sh" in release
 for forbidden in ["webkit2gtk", "npm", "tauri"]:
