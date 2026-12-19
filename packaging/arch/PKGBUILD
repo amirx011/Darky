@@ -11,7 +11,7 @@ depends=('wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libx11' 'libxcurs
 makedepends=('rust' 'cargo')
 optdepends=('ttf-jetbrains-mono-nerd: coding font with ligatures and icons' 'wl-clipboard: Wayland clipboard integration')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.4.0.tar.gz")
-sha256sums=('35d7c4b6cd8dd072191b5cb6248fb7d944b248d185983c469c29eab53236fe40')
+sha256sums=('a5b83e3ed16d8dfdab20fc14c6a53aa344549c8bdf637769e24f348e17afa3a4')
 
 build() {
   cd "$srcdir/Darky-$pkgver"
