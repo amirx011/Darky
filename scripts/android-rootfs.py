@@ -48,6 +48,17 @@ BASE_IMAGE = (
 ROOTFS_FORMAT_REVISION = 2
 RUNTIME_REVISION = 5
 HELPER_REVISION = 1
+# The host-side proot used to prepare a freshly exported Debian base is built
+# from the same pinned sources as the Android runtime. Ubuntu 24.04's proot
+# 5.1.0 does not translate faccessat2(2), which dpkg and newer glibc call on
+# arm64 guests.
+HOST_PROOT_REVISION = 2
+PROOT_VERSION = "5.4.0"
+PROOT_URL = f"https://github.com/proot-me/proot/archive/refs/tags/v{PROOT_VERSION}.tar.gz"
+PROOT_SHA256 = "29248aac2a7ce10c3bd5ee5602742ec33b2532310ff9cf73b79f3c133e5a5f68"
+TALLOC_VERSION = "2.4.3"
+TALLOC_URL = f"https://download.samba.org/pub/talloc/talloc-{TALLOC_VERSION}.tar.gz"
+TALLOC_SHA256 = "dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd"
 BASE_PACKAGES = (
     "bash",
     "coreutils",
@@ -174,6 +185,42 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def log(message: str) -> None:
     print(f"android-rootfs: {message}", file=sys.stderr)
+
+
+def fetch_verified(url: str, expected: str, dest: pathlib.Path, offline: bool) -> None:
+    if dest.is_file():
+        actual = sha256_file(dest)
+        if actual == expected:
+            return
+        if offline:
+            raise SystemExit(
+                f"android-rootfs: checksum mismatch for cached {dest}: expected {expected}, got {actual}"
+            )
+        log(f"cached source {dest.name} failed checksum; re-downloading")
+        dest.unlink()
+    if offline:
+        raise SystemExit(f"android-rootfs: missing cached source {dest} ({url})")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".download")
+    remove_path(tmp)
+    log(f"downloading {url}")
+    try:
+        subprocess.run(
+            ["curl", "-fsSL", "--retry", "3", "--connect-timeout", "30", url, "-o", str(tmp)],
+            check=True,
+        )
+    except FileNotFoundError as err:
+        raise SystemExit("android-rootfs: curl is required to download pinned sources") from err
+    except subprocess.CalledProcessError as err:
+        remove_path(tmp)
+        raise SystemExit(f"android-rootfs: download failed: {url}") from err
+    actual = sha256_file(tmp)
+    if actual != expected:
+        remove_path(tmp)
+        raise SystemExit(
+            f"android-rootfs: checksum mismatch for {url}: expected {expected}, got {actual}"
+        )
+    tmp.replace(dest)
 
 
 def remove_path(path: pathlib.Path) -> None:
@@ -329,19 +376,157 @@ def base_tree_ready(tree: pathlib.Path) -> bool:
     )
 
 
-def host_proot() -> str:
+def run_build_step(
+    argv: list[str],
+    cwd: pathlib.Path,
+    env: dict[str, str],
+    log_path: pathlib.Path,
+    label: str,
+) -> None:
+    with log_path.open("w", encoding="utf-8", errors="replace") as handle:
+        result = subprocess.run(argv, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-60:]:
+            print(f"android-rootfs: {line}", file=sys.stderr)
+        raise SystemExit(f"android-rootfs: {label} failed")
+
+
+def ensure_host_proot(cache: pathlib.Path, offline: bool) -> pathlib.Path:
+    dest_dir = cache / "host-proot"
+    binary = dest_dir / "bin" / "proot"
+    marker = dest_dir / "source.txt"
+    marker_text = (
+        f"revision={HOST_PROOT_REVISION}\n"
+        f"proot={PROOT_VERSION}\n"
+        f"proot_sha256={PROOT_SHA256}\n"
+        f"talloc={TALLOC_VERSION}\n"
+        f"talloc_sha256={TALLOC_SHA256}\n"
+    )
+    try:
+        if (
+            binary.is_file()
+            and os.access(binary, os.X_OK)
+            and (dest_dir / "lib" / "libtalloc.so.2").is_file()
+            and marker.read_text(encoding="utf-8") == marker_text
+        ):
+            return binary
+    except OSError:
+        pass
+    if offline:
+        raise SystemExit(
+            "android-rootfs: cached host proot is missing; cannot build it in --offline mode"
+        )
+    for tool in ("gcc", "make", "tar"):
+        if not shutil.which(tool):
+            raise SystemExit(f"android-rootfs: {tool} is required to build the host proot helper")
+    sources = cache / "sources"
+    proot_tar = sources / f"proot-{PROOT_VERSION}.tar.gz"
+    talloc_tar = sources / f"talloc-{TALLOC_VERSION}.tar.gz"
+    fetch_verified(PROOT_URL, PROOT_SHA256, proot_tar, offline)
+    fetch_verified(TALLOC_URL, TALLOC_SHA256, talloc_tar, offline)
+    log(f"building host proot {PROOT_VERSION} into cache")
+    work = cache / f".host-proot.tmp-{os.getpid()}"
+    remove_path(work)
+    work.mkdir(parents=True)
+    try:
+        for archive in (proot_tar, talloc_tar):
+            run_build_step(
+                ["tar", "-xzf", str(archive), "-C", str(work)],
+                work,
+                os.environ.copy(),
+                work / "extract.log",
+                f"extracting {archive.name}",
+            )
+        talloc_src = work / f"talloc-{TALLOC_VERSION}"
+        proot_src = work / f"proot-{PROOT_VERSION}"
+        env = os.environ.copy()
+        env["SOURCE_DATE_EPOCH"] = "1797465600"
+        jobs = str(os.cpu_count() or 2)
+        run_build_step(
+            [
+                "./configure",
+                "--disable-python",
+                "--disable-rpath",
+                "--without-gettext",
+                "--disable-symbol-versions",
+                f"--prefix={work / 'talloc-prefix'}",
+            ],
+            talloc_src,
+            env,
+            work / "talloc-configure.log",
+            "host talloc configure",
+        )
+        run_build_step(
+            ["make", f"-j{jobs}"],
+            talloc_src,
+            env,
+            work / "talloc-make.log",
+            "host talloc build",
+        )
+        talloc_bin = talloc_src / "bin" / "default"
+        makefile = proot_src / "src" / "GNUmakefile"
+        makefile_text = makefile.read_text(encoding="utf-8")
+        # GNU ld separates code and rodata segments by default, which breaks
+        # the tiny high-address proot loader's PC-relative relocations.  Keep
+        # the upstream -Ttext layout and disable segment separation.
+        old_link = "-Wl$(BUILD_ID_NONE),-Ttext=$(LOADER_ADDRESS$1),-z,noexecstack"
+        new_link = "-Wl$(BUILD_ID_NONE),-Ttext=$(LOADER_ADDRESS$1),-z,noseparate-code,-z,noexecstack"
+        if old_link not in makefile_text:
+            raise SystemExit("android-rootfs: expected proot loader link rule not found")
+        makefile.write_text(makefile_text.replace(old_link, new_link), encoding="utf-8")
+        run_build_step(
+            [
+                "make",
+                "-f",
+                "GNUmakefile",
+                f"-j{jobs}",
+                "CC=gcc",
+                "LD=gcc",
+                "STRIP=strip",
+                "HAS_SWIG=",
+                f"GIT_VERSION=v{PROOT_VERSION}",
+                "GIT_COMMIT=source",
+                f"CFLAGS=-O2 -g0 -Wall -Wextra -I{talloc_src} -I{talloc_bin}",
+                "CPPFLAGS=-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -I. -I../lib/uthash/include",
+                (
+                    f"LDFLAGS=-L{talloc_bin} -ltalloc "
+                    "-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-z,noexecstack"
+                ),
+                "proot",
+            ],
+            proot_src / "src",
+            env,
+            work / "proot-make.log",
+            "host proot build",
+        )
+        built = proot_src / "src" / "proot"
+        talloc_so = talloc_bin / "libtalloc.so.2"
+        if not built.is_file() or not talloc_so.is_file():
+            raise SystemExit("android-rootfs: host proot build did not produce its outputs")
+        (work / "bin").mkdir()
+        (work / "lib").mkdir()
+        shutil.copy2(built, work / "bin" / "proot")
+        shutil.copy2(talloc_so, work / "lib" / "libtalloc.so.2")
+        os.chmod(work / "bin" / "proot", 0o755)
+        (work / "source.txt").write_text(marker_text, encoding="utf-8")
+        for child in list(work.iterdir()):
+            if child.name not in ("bin", "lib", "source.txt"):
+                remove_path(child)
+        remove_path(dest_dir)
+        work.rename(dest_dir)
+    finally:
+        remove_path(work)
+    return dest_dir / "bin" / "proot"
+
+
+def host_proot(cache: pathlib.Path, offline: bool) -> str:
     override = os.environ.get("DARKY_HOST_PROOT", "").strip()
     if override:
         if os.access(override, os.X_OK):
             return override
         raise SystemExit(f"android-rootfs: DARKY_HOST_PROOT is not executable: {override}")
-    found = shutil.which("proot")
-    if found:
-        return found
-    raise SystemExit(
-        "android-rootfs: host proot is required to add packages to a freshly "
-        "exported Debian base (install proot or set DARKY_HOST_PROOT)"
-    )
+    return str(ensure_host_proot(cache, offline))
 
 
 def host_qemu_for(debian_arch: str) -> str | None:
@@ -385,11 +570,13 @@ def run_rootfs_command(
     subprocess.run(command, env=env, check=True)
 
 
-def prepare_base_packages(tree: pathlib.Path, debian_arch: str) -> None:
+def prepare_base_packages(
+    tree: pathlib.Path, debian_arch: str, cache: pathlib.Path, offline: bool
+) -> None:
     missing = base_packages_missing(tree)
     if not missing:
         return
-    proot = host_proot()
+    proot = host_proot(cache, offline)
     qemu = host_qemu_for(debian_arch)
     log(f"installing Debian base packages ({debian_arch}): {' '.join(missing)}")
     write_file(
@@ -403,19 +590,30 @@ def prepare_base_packages(tree: pathlib.Path, debian_arch: str) -> None:
     for rel in ("dev", "proc", "sys", "tmp", "root"):
         (tree / rel).mkdir(parents=True, exist_ok=True)
     os.chmod(tree / "tmp", 0o1777)
-    run_rootfs_command(proot, tree, qemu, ["/usr/bin/apt-get", "update"])
-    run_rootfs_command(
-        proot,
-        tree,
-        qemu,
-        [
-            "/usr/bin/apt-get",
-            "install",
-            "-y",
-            "--no-install-recommends",
-            *BASE_PACKAGES,
-        ],
-    )
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            run_rootfs_command(proot, tree, qemu, ["/usr/bin/apt-get", "update"])
+            run_rootfs_command(
+                proot,
+                tree,
+                qemu,
+                [
+                    "/usr/bin/apt-get",
+                    "install",
+                    "-y",
+                    "--no-install-recommends",
+                    *BASE_PACKAGES,
+                ],
+            )
+            break
+        except subprocess.CalledProcessError:
+            if attempt == attempts:
+                raise
+            log(
+                "retrying Debian base package setup after transient failure "
+                f"(attempt {attempt}/{attempts})"
+            )
     for rel in ("var/lib/apt/lists", "var/cache/apt", "tmp"):
         clear_directory(tree / rel)
     (tree / "var/cache/apt/archives/partial").mkdir(parents=True, exist_ok=True)
@@ -450,7 +648,7 @@ def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pa
                 f"android-rootfs: cached Debian base for {debian_arch} is missing "
                 f"packages ({missing}); cannot install them in --offline mode"
             )
-        prepare_base_packages(tree, debian_arch)
+        prepare_base_packages(tree, debian_arch, cache, offline)
         return tree
     if offline:
         raise SystemExit(
@@ -507,7 +705,7 @@ def ensure_base_tree(cache: pathlib.Path, debian_arch: str, offline: bool) -> pa
             and (tmp / "bin/bash").exists()
         ):
             raise SystemExit("android-rootfs: exported Debian base is incomplete")
-        prepare_base_packages(tmp, debian_arch)
+        prepare_base_packages(tmp, debian_arch, cache, offline)
     if not base_tree_ready(tmp):
         raise SystemExit("android-rootfs: exported Debian base is incomplete")
     old = base_dir / ".rootfs.old"

@@ -137,6 +137,14 @@ assert len(re.findall(r"[0-9a-f]{64}", script)) >= 1
 assert "353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747" in script
 assert "runtime.zip" in script and "rootfs.zip" in script
 assert "artifacts.txt" in script
+for needle in [
+    "HOST_PROOT_REVISION = 2",
+    "PROOT_VERSION = \"5.4.0\"",
+    "TALLOC_VERSION = \"2.4.3\"",
+    "ensure_host_proot",
+    "noseparate-code",
+]:
+    assert needle in script, needle
 runtime_script = (root / "scripts/build-android-runtime.sh").read_text()
 assert "packaging/android-runtime/NOTICE.txt" in runtime_script
 assert "29248aac2a7ce10c3bd5ee5602742ec33b2532310ff9cf73b79f3c133e5a5f68" in runtime_script
@@ -566,7 +574,7 @@ for needle in [
     "rust_target: aarch64-linux-android", "rust_target: x86_64-linux-android",
     "ndk;28.2.13676358",
     "sha256sum", "Expected 22 release assets",
-    "proot", "qemu-user-static",
+    "proot", "qemu-user-static", "build-essential",
     "actions/cache@v4", "~/.cache/darky/android",
     "scripts/android-rootfs.py",
 ]:
