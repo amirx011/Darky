@@ -6,9 +6,9 @@ description: >
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
-  version: 0.3.2
-  head_commit: ca38c59
-  updated: 2026-12-19
+  version: 0.4.0
+  head_commit: 9d21ecd
+  updated: 2026-12-20
 ---
 
 # Darky — engineering skill, architecture and work report
@@ -108,9 +108,10 @@ or underneath earlier UI text.
 Darky/
 ├── Cargo.toml                  workspace (resolver 2)
 ├── Cargo.lock
-├── VERSION                     "0.3.2"
+├── VERSION                     "0.4.0"
 ├── deny.toml                   licence/source policy
 ├── README.md                   overview, install, configuration, shortcuts
+├── RELEASE_NOTES.md            current release and migration/rewrite notice
 ├── DESIGN.md                   renderer decisions and roadmap
 ├── points.md                   developer notes
 ├── docs/
@@ -491,6 +492,7 @@ Rules:
 | Stage 6 | `a69d98b` | appearance mode (light/dark/system) separated from six colour families, Teal/Rose tables + 12 Starship palettes, Breeze circular window buttons, unified bat-terminal logo + icon pipeline, Darky-legacy repo + links | 101 workspace tests |
 | Stage 7 | this commit | three-architecture packaging for deb/rpm/arch/apk/xbps/gpkg/eopkg/nix/AppImage/tarball, pure-Python writers, Alpine/Void/Gentoo/Solus/Nix definitions, pinned host-native appimagetool cross builds (no qemu), tag/dispatch-only release matrix, Fastfetch arch mapping, refreshed screenshots and docs | 103 workspace tests |
 | Stage 8 | working tree (post-v0.2.2) | DECALN + full-height IL/DL underflow fixes after the 1000-case VM audit; campaign archived in `docs/qa/vm-test-campaign/` | 141 workspace tests |
+| Stage 9 | 0.4.0 migration | Debian 13 Android guest through proot, pinned runtime and static helper protocol, Debian `apt` shell installs, official Starship, OSC 7 integration, Android release APK matrix and clean release history | workspace gates + emulator/desktop smoke |
 
 Final validation (Stage 7):
 
@@ -513,11 +515,13 @@ The formatting, lint and shell-check tools were installed under
 `ShellCheck`) the first time these gates were run; `shellcheck` checks the
 same two command sets as CI.
 
-Release note: `v0.4.0` replaces the legacy Android userland with a bundled
+Release note: `v0.4.0` replaces the previous Android userland with a bundled
 Debian 13 (trixie) minimal root filesystem executed through proot, a static
 native `darky` helper protocol, Debian `apt` shell installs, pinned Starship
 1.28.0, OSC 7 integration for bash/zsh/fish and Debian/FHS guest paths. All
-desktop behaviour and Linux packaging stay unchanged.
+desktop behaviour and Linux packaging stay unchanged. Repository history was
+rewritten for this release; existing clones must re-clone or reset to
+`origin/main`, and old tags/releases are retired.
 
 ---
 

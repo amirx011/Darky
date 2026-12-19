@@ -120,7 +120,7 @@ jobs:
       - name: Install Debian guest rootfs build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y proot qemu-user-static make curl file
+          sudo apt-get install -y proot qemu-user-static make curl file patch podman
 
       - name: Cache Debian guest assets and upstream sources
         uses: actions/cache@v4
@@ -258,7 +258,9 @@ jobs:
             echo "Release $tag already exists; bump VERSION instead of overwriting it" >&2
             exit 1
           fi
+          notes="$(cat RELEASE_NOTES.md)"
           gh release create "$tag" release/* \
             --title "Darky ${version}" \
             --target "${GITHUB_SHA}" \
+            --notes "$notes" \
             --generate-notes

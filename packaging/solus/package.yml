@@ -1,11 +1,11 @@
 # yaml-language-server: $schema=/usr/share/ypkg/schema/schema.json
 name       : darky
-version    : 0.3.2
+version    : 0.4.0
 release    : 1
 # Refresh the source hash after pushing the tag for a new version; ypkg
 # verifies the SHA256 of the downloaded archive and rejects placeholders.
 source     :
-    - https://github.com/amirx011/Darky/archive/refs/tags/v0.3.2.tar.gz : 35d7c4b6cd8dd072191b5cb6248fb7d944b248d185983c469c29eab53236fe40
+    - https://github.com/amirx011/Darky/archive/refs/tags/v0.4.0.tar.gz : 35d7c4b6cd8dd072191b5cb6248fb7d944b248d185983c469c29eab53236fe40
 homepage   : https://github.com/amirx011/Darky
 license    : MIT
 component  : system.utils
