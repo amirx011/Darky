@@ -1,0 +1,1402 @@
+diff --git a/src/GNUmakefile b/src/GNUmakefile
+index 168a044..5064772 100644
+--- a/src/GNUmakefile
++++ b/src/GNUmakefile
+@@ -58,6 +58,7 @@ OBJECTS += \
+ 	tracee/mem.o		\
+ 	tracee/reg.o		\
+ 	tracee/event.o		\
++	tracee/android_seccomp.o	\
+ 	ptrace/ptrace.o		\
+ 	ptrace/user.o		\
+ 	ptrace/wait.o		\
+diff --git a/src/extension/link2symlink/link2symlink.c b/src/extension/link2symlink/link2symlink.c
+index 3484da5..f3d728b 100644
+--- a/src/extension/link2symlink/link2symlink.c
++++ b/src/extension/link2symlink/link2symlink.c
+@@ -1,20 +1,27 @@
+ #include <stdio.h>     /* rename(2), */
++#include <stdarg.h>
++#include <fcntl.h>
++#include <sys/syscall.h>
+ #include <stdlib.h>    /* atoi */
+ #include <unistd.h>    /* symlink(2), symlinkat(2), readlink(2), lstat(2), unlink(2), unlinkat(2)*/
+ #include <string.h>    /* str*, strrchr, strcat, strcpy, strncpy, strncmp */
+ #include <sys/types.h> /* lstat(2), */
+ #include <sys/stat.h>  /* lstat(2), */
++#include <sys/sysmacros.h> /* major(3), minor(3), */
+ #include <errno.h>     /* E*, */
+ #include <limits.h>    /* PATH_MAX, */
++#include <dirent.h>    /* DT_*, IFTODT */
+ 
+ #include "extension/extension.h"
+ #include "tracee/tracee.h"
+ #include "tracee/mem.h"
+ #include "syscall/syscall.h"
+ #include "syscall/sysnum.h"
++#include "syscall/chain.h"
+ #include "path/path.h"
+ #include "arch.h"
+ #include "attribute.h"
++#include "cli/note.h"
+ 
+ #define PREFIX ".l2s."
+ #define DELETED_SUFFIX " (deleted)"
+@@ -29,7 +36,7 @@ static int my_readlink(const char symlink[PATH_MAX], char value[PATH_MAX])
+ 
+ 	size = readlink(symlink, value, PATH_MAX);
+ 	if (size < 0)
+-		return size;
++		return -errno;
+ 	if (size >= PATH_MAX)
+ 		return -ENAMETOOLONG;
+ 	value[size] = '\0';
+@@ -68,7 +75,7 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg)
+ 	/* Sanity check: directories can't be linked.  */
+ 	status = lstat(original, &statl);
+ 	if (status < 0)
+-		return status;
++		return -errno;
+ 	if (S_ISDIR(statl.st_mode))
+ 		return -EPERM;
+ 
+@@ -116,17 +123,17 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg)
+ 		strcat(final, ".0002");
+ 		status = rename(original, final);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 
+ 		/* Symlink the intermediate to the final file.  */
+ 		status = symlink(final, intermediate);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 
+ 		/* Symlink the original path to the intermediate one.  */
+-			status = symlink(intermediate, original);
+-			if (status < 0)
+-			return status;
++		status = symlink(intermediate, original);
++		if (status < 0)
++			return -errno;
+ 	} else {
+ 		/*Move the original content to new location, by incrementing count at end of path. */
+ 		size = my_readlink(intermediate, final);
+@@ -141,15 +148,15 @@ static int move_and_symlink_path(Tracee *tracee, Reg sysarg)
+ 
+ 		status = rename(final, new_final);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 		strcpy(final, new_final);
+ 		/* Symlink the intermediate to the final file.  */
+ 		status = unlink(intermediate);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 		status = symlink(final, intermediate);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 	}
+ 
+ 	status = set_sysarg_path(tracee, intermediate, sysarg);
+@@ -220,27 +227,307 @@ static int decrement_link_count(Tracee *tracee, Reg sysarg)
+ 
+ 		status = rename(final, new_final);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 
+ 		strcpy(final, new_final);
+ 
+ 		/* Symlink the intermediate to the final file.  */
+ 		status = unlink(intermediate);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 
+ 		status = symlink(final, intermediate);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 	} else {
+ 		/* If it is the last, delete the intermediate and final */
+ 		status = unlink(intermediate);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 		status = unlink(final);
+ 		if (status < 0)
+-			return status;
++			return -errno;
++	}
++
++	return 0;
++}
++
++
++static unsigned char l2s_dtype(mode_t mode)
++{
++	if (S_ISREG(mode))
++		return DT_REG;
++	if (S_ISDIR(mode))
++		return DT_DIR;
++	if (S_ISLNK(mode))
++		return DT_LNK;
++	if (S_ISFIFO(mode))
++		return DT_FIFO;
++	if (S_ISSOCK(mode))
++		return DT_SOCK;
++	if (S_ISCHR(mode))
++		return DT_CHR;
++	if (S_ISBLK(mode))
++		return DT_BLK;
++	return DT_UNKNOWN;
++}
++
++/* Return true if the host path @path (with kernel d_type @type, or
++ * DT_UNKNOWN) is an internal .l2s chain entry: the intermediate symlink
++ * or the numbered final data file.  Those must not be visible to the
++ * guest; see handle_getdents_exit(). */
++static bool is_l2s_internal(const char path[PATH_MAX], unsigned char type)
++{
++	const char *base;
++	const char *target_base;
++	const char *suffix;
++	char target[PATH_MAX];
++	char stem[PATH_MAX];
++	char *dot;
++	struct stat statl;
++	size_t base_len;
++
++	base = strrchr(path, '/');
++	base = (base == NULL ? path : base + 1);
++	if (strncmp(base, PREFIX, strlen(PREFIX)) != 0)
++		return false;
++
++	if (type == DT_UNKNOWN) {
++		if (lstat(path, &statl) < 0)
++			return false;
++		type = l2s_dtype(statl.st_mode);
++	}
++
++	if (type == DT_LNK) {
++		/* Intermediate: points to a sibling final file named
++		 * "<intermediate>.<digits>". */
++		if (my_readlink(path, target) < 0)
++			return false;
++		target_base = strrchr(target, '/');
++		target_base = (target_base == NULL ? target : target_base + 1);
++		base_len = strlen(base);
++		if (strncmp(target_base, base, base_len) != 0
++		    || target_base[base_len] != '.')
++			return false;
++		suffix = target_base + base_len + 1;
++		if (*suffix == '\0')
++			return false;
++		for (; *suffix != '\0'; suffix++)
++			if (*suffix < '0' || *suffix > '9')
++				return false;
++		if (lstat(target, &statl) < 0 || S_ISLNK(statl.st_mode))
++			return false;
++		return true;
++	}
++
++	if (type == DT_REG) {
++		/* Final: strip the ".<digits>" count suffix and verify the
++		 * matching intermediate symlink in the same directory points
++		 * back to this file. */
++		if (strlen(path) >= PATH_MAX)
++			return false;
++		strcpy(stem, path);
++		dot = strrchr(stem, '.');
++		if (dot == NULL || dot <= stem)
++			return false;
++		dot++;
++		if (*dot == '\0')
++			return false;
++		for (; *dot != '\0'; dot++)
++			if (*dot < '0' || *dot > '9')
++				return false;
++		dot = strrchr(stem, '.');
++		*dot = '\0';
++		if (my_readlink(stem, target) < 0)
++			return false;
++		return strcmp(target, path) == 0;
++	}
++
++	return false;
++}
++
++/* Return true if @target names an internal .l2s chain intermediate. */
++static bool is_l2s_intermediate(const char target[PATH_MAX])
++{
++	const char *base;
++	struct stat statl;
++
++	base = strrchr(target, '/');
++	base = (base == NULL ? target : base + 1);
++	if (strncmp(base, PREFIX, strlen(PREFIX)) != 0)
++		return false;
++	if (lstat(target, &statl) < 0 || !S_ISLNK(statl.st_mode))
++		return false;
++	return is_l2s_internal(target, DT_LNK);
++}
++
++/* Return the d_type lstat(2) should report for a guest-visible name,
++ * resolving l2s faked hard links to their final data file. */
++static int get_faked_d_type(const char path[PATH_MAX], unsigned char type)
++{
++	char intermediate[PATH_MAX];
++	char final[PATH_MAX];
++	struct stat statl;
++
++	if (type != DT_LNK)
++		return type;
++	if (my_readlink(path, intermediate) < 0)
++		return type;
++	if (!is_l2s_intermediate(intermediate))
++		return type;
++	if (my_readlink(intermediate, final) < 0)
++		return type;
++	if (lstat(final, &statl) < 0)
++		return type;
++	return l2s_dtype(statl.st_mode);
++}
++
++/* Rewrite the getdents(2)/getdents64(2) result to hide l2s internal
++ * entries and report the faked type for hard links.  Return 0. */
++static int handle_getdents_exit(Tracee *tracee)
++{
++	char directory[PATH_MAX];
++	char path[PATH_MAX];
++	bool directory_known = false;
++	bool dirent64;
++	size_t reclen_offset;
++	size_t name_offset;
++	size_t type_offset;
++	size_t first_modified;
++	size_t offset;
++	size_t length;
++	size_t kept;
++	unsigned short reclen;
++	unsigned char type;
++	const char *name;
++	char *buffer;
++	word_t address;
++	int status;
++	int fd;
++
++	status = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
++	if (status <= 0)
++		return 0;
++	length = (size_t) status;
++
++	fd = (int) peek_reg(tracee, ORIGINAL, SYSARG_1);
++	address = peek_reg(tracee, ORIGINAL, SYSARG_2);
++
++	dirent64 = (get_sysnum(tracee, ORIGINAL) == PR_getdents64);
++	if (dirent64) {
++		reclen_offset = 16;
++		name_offset = 19;
+ 	}
++	else {
++		reclen_offset = 2 * sizeof_word(tracee);
++		name_offset = reclen_offset + 2;
++	}
++
++	buffer = talloc_size(tracee->ctx, length);
++	if (buffer == NULL)
++		return 0;
++
++	status = read_data(tracee, buffer, address, length);
++	if (status < 0)
++		return 0;
++
++	first_modified = length;
++	kept = 0;
++
++	for (offset = 0; offset + name_offset < length; offset += reclen) {
++		bool left_out = false;
++		int new_type = -1;
++
++		memcpy(&reclen, buffer + offset + reclen_offset,
++		       sizeof(reclen));
++
++		if (reclen < name_offset + 2 || reclen > length - offset)
++			break;
++
++		type_offset = (dirent64 ? 18 : reclen - 1u);
++		type = (unsigned char) buffer[offset + type_offset];
++
++		name = buffer + offset + name_offset;
++		if (memchr(name, '\0', reclen - name_offset) == NULL)
++			break;
++
++		if (type == DT_LNK
++		    || strncmp(name, PREFIX, strlen(PREFIX)) == 0) {
++			if (!directory_known) {
++				status = readlink_proc_pid_fd(tracee->pid, fd,
++							      directory);
++				if (status < 0 || directory[0] != '/')
++					break;
++				if (strcmp(directory, "/") == 0)
++					directory[0] = '\0';
++				directory_known = true;
++			}
++
++			status = snprintf(path, sizeof(path), "%s/%s",
++					  directory, name);
++			if (status >= 0 && (size_t) status < sizeof(path)) {
++				if (is_l2s_internal(path, type))
++					left_out = true;
++				else if (type == DT_LNK) {
++					new_type = get_faked_d_type(path, type);
++					if (new_type == (int) type)
++						new_type = -1;
++				}
++			}
++		}
++
++		if (left_out) {
++			if (first_modified == length)
++				first_modified = kept;
++			continue;
++		}
++
++		if (kept != offset) {
++			memmove(buffer + kept, buffer + offset, reclen);
++			if (first_modified == length)
++				first_modified = kept;
++		}
++
++		if (new_type >= 0) {
++			buffer[kept + type_offset] = (char) new_type;
++			if (first_modified == length)
++				first_modified = kept + type_offset;
++		}
++
++		kept += reclen;
++	}
++
++	if (offset < length) {
++		if (kept != offset)
++			memmove(buffer + kept, buffer + offset, length - offset);
++		kept += length - offset;
++	}
++
++	if (first_modified == length)
++		return 0;
++
++	if (kept == 0) {
++		status = register_chained_syscall(tracee,
++						  get_sysnum(tracee, ORIGINAL),
++						  peek_reg(tracee, ORIGINAL, SYSARG_1),
++						  peek_reg(tracee, ORIGINAL, SYSARG_2),
++						  peek_reg(tracee, ORIGINAL, SYSARG_3),
++						  0, 0, 0);
++		if (status < 0)
++			VERBOSE(tracee, 1, "link2symlink: can't list the directory further, status=%d", status);
++		return 0;
++	}
++
++	if (kept > first_modified) {
++		status = write_data(tracee, address + first_modified,
++				    buffer + first_modified,
++				    kept - first_modified);
++		if (status < 0)
++			return 0;
++	}
++
++	if (kept != length)
++		poke_reg(tracee, SYSARG_RESULT, kept);
+ 
+ 	return 0;
+ }
+@@ -255,6 +542,9 @@ static int handle_sysexit_end(Tracee *tracee)
+ 
+ 	sysnum = get_sysnum(tracee, ORIGINAL);
+ 
++	if (sysnum == PR_getdents || sysnum == PR_getdents64)
++		return handle_getdents_exit(tracee);
++
+ 	switch (sysnum) {
+ 
+ 	case PR_fstatat64:                 //int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
+@@ -342,7 +632,7 @@ static int handle_sysexit_end(Tracee *tracee)
+ 
+ 		final_proc: status = lstat(final,&finalStat);
+ 		if (status < 0)
+-			return status;
++			return -errno;
+ 
+ 		finalStat.st_nlink = atoi(final + strlen(final) - 4);
+ 
+@@ -354,7 +644,36 @@ static int handle_sysexit_end(Tracee *tracee)
+ 		else
+ 			sysarg_stat = SYSARG_2;
+ 
+-		status = write_data(tracee, peek_reg(tracee, ORIGINAL,  sysarg_stat), &finalStat, sizeof(finalStat));
++		if (sysnum == PR_statx) {
++			struct statx finalStatx;
++
++			memset(&finalStatx, 0, sizeof(finalStatx));
++			finalStatx.stx_mask = STATX_BASIC_STATS;
++			finalStatx.stx_blksize = finalStat.st_blksize;
++			finalStatx.stx_nlink = finalStat.st_nlink;
++			finalStatx.stx_uid = finalStat.st_uid;
++			finalStatx.stx_gid = finalStat.st_gid;
++			finalStatx.stx_mode = finalStat.st_mode;
++			finalStatx.stx_ino = finalStat.st_ino;
++			finalStatx.stx_size = finalStat.st_size;
++			finalStatx.stx_blocks = finalStat.st_blocks;
++			finalStatx.stx_atime.tv_sec = finalStat.st_atim.tv_sec;
++			finalStatx.stx_atime.tv_nsec = finalStat.st_atim.tv_nsec;
++			finalStatx.stx_mtime.tv_sec = finalStat.st_mtim.tv_sec;
++			finalStatx.stx_mtime.tv_nsec = finalStat.st_mtim.tv_nsec;
++			finalStatx.stx_ctime.tv_sec = finalStat.st_ctim.tv_sec;
++			finalStatx.stx_ctime.tv_nsec = finalStat.st_ctim.tv_nsec;
++			finalStatx.stx_rdev_major = major(finalStat.st_rdev);
++			finalStatx.stx_rdev_minor = minor(finalStat.st_rdev);
++			finalStatx.stx_dev_major = major(finalStat.st_dev);
++			finalStatx.stx_dev_minor = minor(finalStat.st_dev);
++
++			status = write_data(tracee, peek_reg(tracee, ORIGINAL, sysarg_stat),
++					    &finalStatx, sizeof(finalStatx));
++		}
++		else
++			status = write_data(tracee, peek_reg(tracee, ORIGINAL, sysarg_stat),
++					    &finalStat, sizeof(finalStat));
+ 		if (status < 0)
+ 			return status;
+ 
+@@ -370,13 +689,27 @@ static int handle_sysexit_end(Tracee *tracee)
+  * When @translated_path is a faked hard-link, replace it with the
+  * point it (internally) points to.
+  */
+-static void translated_path(char translated_path[PATH_MAX])
++static void translated_path(Tracee *tracee, char translated_path[PATH_MAX])
+ {
+ 	char path2[PATH_MAX];
+ 	char path[PATH_MAX];
+ 	char *component;
++	Sysnum sysnum;
+ 	int status;
+ 
++	/* Do not resolve faked hard links for syscalls that operate on
++	 * the link name itself: the extension needs to see the symlink
++	 * at the enter stage to update the link count. */
++	sysnum = get_sysnum(tracee, ORIGINAL);
++	if (   sysnum == PR_unlink
++	    || sysnum == PR_unlinkat
++	    || sysnum == PR_link
++	    || sysnum == PR_linkat
++	    || sysnum == PR_rename
++	    || sysnum == PR_renameat
++	    || sysnum == PR_renameat2)
++		return;
++
+ 	status = my_readlink(translated_path, path);
+ 	if (status < 0)
+ 		return;
+@@ -435,6 +768,8 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
+ 			{ PR_stat64,		FILTER_SYSEXIT },
+ 			{ PR_rename,		FILTER_SYSEXIT },
+ 			{ PR_renameat,		FILTER_SYSEXIT },
++			{ PR_getdents,		FILTER_SYSEXIT },
++			{ PR_getdents64,	FILTER_SYSEXIT },
+ 			FILTERED_SYSNUM_END,
+ 		};
+ 		extension->filtered_sysnums = filtered_sysnums;
+@@ -548,7 +883,7 @@ int link2symlink_callback(Extension *extension, ExtensionEvent event,
+ 	}
+ 
+ 	case TRANSLATED_PATH:
+-		translated_path((char *) data1);
++		translated_path(TRACEE(extension), (char *) data1);
+ 		return 0;
+ 
+ 	default:
+diff --git a/src/syscall/enter.c b/src/syscall/enter.c
+index 6bee61a..df8c956 100644
+--- a/src/syscall/enter.c
++++ b/src/syscall/enter.c
+@@ -28,6 +28,8 @@
+ #include <limits.h>      /* PATH_MAX, */
+ #include <string.h>      /* strcpy */
+ #include <sys/prctl.h>   /* PR_SET_DUMPABLE */
++#include <sys/socket.h>  /* AF_NETLINK, AF_UNIX, SOCK_* */
++#include <linux/netlink.h> /* NETLINK_AUDIT */
+ #include "syscall/syscall.h"
+ #include "syscall/sysnum.h"
+ #include "syscall/socket.h"
+@@ -580,6 +582,26 @@ int translate_syscall_enter(Tracee *tracee)
+ 			status = 0;
+ 		}
+ 		break;
++
++	case PR_socket: {
++		/* Android SELinux denies NETLINK_AUDIT sockets.  Tools such
++		 * as shadow's groupadd abort when they cannot open the audit
++		 * interface; substitute an unconnected AF_UNIX datagram socket
++		 * so audit logging attempts fail harmlessly. */
++		word_t domain = peek_reg(tracee, CURRENT, SYSARG_1);
++		word_t type = peek_reg(tracee, CURRENT, SYSARG_2);
++		word_t protocol = peek_reg(tracee, CURRENT, SYSARG_3);
++
++		if (domain == AF_NETLINK
++		    && (type & 0xf) == SOCK_RAW
++		    && protocol == NETLINK_AUDIT) {
++			poke_reg(tracee, SYSARG_1, AF_UNIX);
++			poke_reg(tracee, SYSARG_2, SOCK_DGRAM);
++			poke_reg(tracee, SYSARG_3, 0);
++		}
++		status = 0;
++		break;
++	}
+ 	}
+ 
+ end:
+diff --git a/src/syscall/syscall.c b/src/syscall/syscall.c
+index 8991a40..9e15a3b 100644
+--- a/src/syscall/syscall.c
++++ b/src/syscall/syscall.c
+@@ -111,16 +111,27 @@ void translate_syscall(Tracee *tracee)
+ 		return;
+ 
+ 	if (is_enter_stage) {
++		tracee->syscall_exit_translated = false;
+ 		/* Never restore original register values at the end
+ 		 * of this stage.  */
+ 		tracee->restore_original_regs = false;
+ 
+ 		print_current_regs(tracee, 3, "sysenter start");
+ 
++		/* A syscall that PRoot synthesized (and whose arguments were
++		 * already translated) was restarted after an outer seccomp trap.
++		 * Do not translate it a second time: its arguments point to
++		 * host paths now, not to guest paths.  Keep the ORIGINAL bank
++		 * from the tracee's pre-rewrite syscall for the exit stage.  */
++		if (tracee->skip_next_syscall_translation) {
++			tracee->skip_next_syscall_translation = false;
++			tracee->restart_how = PTRACE_SYSCALL;
++			status = 0;
++		}
+ 		/* Translate the syscall only if it was actually
+ 		 * requested by the tracee, it is not a syscall
+ 		 * chained by PRoot.  */
+-		if (tracee->chain.syscalls == NULL) {
++		else if (tracee->chain.syscalls == NULL) {
+ 			save_current_regs(tracee, ORIGINAL);
+ 			status = translate_syscall_enter(tracee);
+ 			save_current_regs(tracee, MODIFIED);
+@@ -166,6 +177,7 @@ void translate_syscall(Tracee *tracee)
+ 
+ 		/* Reset the tracee's status. */
+ 		tracee->status = 0;
++		tracee->syscall_exit_translated = true;
+ 
+ 		/* Insert the next chained syscall, if any.  */
+ 		if (tracee->chain.syscalls != NULL)
+diff --git a/src/tracee/android_seccomp.c b/src/tracee/android_seccomp.c
+new file mode 100644
+index 0000000..c8ad239
+--- /dev/null
++++ b/src/tracee/android_seccomp.c
+@@ -0,0 +1,493 @@
++/* -*- c-set-style: "K&R"; c-basic-offset: 8 -*-
++ *
++ * Compatibility with the Android application seccomp policy.  The policy
++ * traps legacy syscalls that glibc still uses (notably access(2) on
++ * x86_64) and syscalls that are unavailable on older kernels.  PRoot
++ * translates these trapped calls to the modern equivalents before
++ * restarting them.
++ */
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/time.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/vfs.h>
++#include <utime.h>
++
++#include "arch.h"
++#include "cli/note.h"
++#include "syscall/sysnum.h"
++#include "syscall/syscall.h"
++#include "tracee/android_seccomp.h"
++#include "tracee/mem.h"
++#include "tracee/reg.h"
++#include "tracee/tracee.h"
++
++static int set_tracee_data(Tracee *tracee, const void *data, word_t size, Reg reg)
++{
++	word_t address;
++	int status;
++
++	address = alloc_mem(tracee, size);
++	if (address == 0)
++		return -EFAULT;
++
++	status = write_data(tracee, address, data, size);
++	if (status < 0)
++		return status;
++
++	poke_reg(tracee, reg, address);
++	return 0;
++}
++
++static void restart_syscall_after_seccomp(Tracee *tracee, bool already_translated)
++{
++	word_t instr_pointer;
++
++	/* Restore the original pre-rewrite registers once the replacement
++	 * syscall completes, and suppress signals until then. */
++	tracee->restore_original_regs_after_seccomp_event = true;
++	tracee->skip_next_syscall_translation = already_translated;
++	tracee->restart_how = PTRACE_SYSCALL;
++
++	/* Move the instruction pointer back to the syscall instruction. */
++	instr_pointer = peek_reg(tracee, CURRENT, INSTR_POINTER);
++	poke_reg(tracee, INSTR_POINTER, instr_pointer - SYSTRAP_SIZE);
++
++	/* On x86, the syscall number is fetched from the accumulator. */
++#if defined(ARCH_X86_64)
++	tracee->_regs[CURRENT].rax = tracee->_regs[CURRENT].orig_rax;
++#elif defined(ARCH_X86)
++	tracee->_regs[CURRENT].eax = tracee->_regs[CURRENT].orig_eax;
++#elif defined(ARCH_ARM64)
++	/* Ensure the general register bank carries the new syscall number
++	 * written to regs[8] by set_sysnum(). */
++	tracee->_regs_were_changed = true;
++#endif
++
++	push_specific_regs(tracee, false);
++}
++
++static void set_result_after_seccomp(Tracee *tracee, word_t result)
++{
++	VERBOSE(tracee, 3, "Setting result after SIGSYS to 0x%lx", result);
++	/* Do not leak the translated argument registers copied from the
++	 * MODIFIED bank back to the tracee when no replacement syscall is
++	 * restarted. */
++	memcpy(&tracee->_regs[CURRENT], &tracee->_regs[ORIGINAL_SECCOMP_REWRITE],
++	       sizeof(tracee->_regs[CURRENT]));
++	poke_reg(tracee, SYSARG_RESULT, result);
++	tracee->_regs_were_changed = true;
++	push_specific_regs(tracee, false);
++}
++
++int handle_outer_seccomp_event(Tracee *tracee, const siginfo_t *info,
++			       bool entry_translated)
++{
++	int ret = 0;
++	Sysnum sysnum;
++	bool already_translated;
++	word_t a1, a2, a3, a4, a5;
++
++	/* Reset status so the next syscall stop is treated as an entry. */
++	tracee->status = 0;
++	tracee->restore_original_regs = false;
++
++	ret = fetch_regs(tracee);
++	if (ret < 0) {
++		VERBOSE(tracee, 1, "Couldn't fetch regs on seccomp SIGSYS");
++		tracee->restore_sysarg1_after_sigsys = false;
++		return SIGSYS;
++	}
++
++#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
++	if (tracee->restore_sysarg1_after_sigsys
++	    && get_sysnum(tracee, ORIGINAL) == get_sysnum(tracee, CURRENT))
++		poke_reg(tracee, SYSARG_1, peek_reg(tracee, ORIGINAL, SYSARG_1));
++#endif
++	tracee->restore_sysarg1_after_sigsys = false;
++
++	/* The kernel does not always preserve the trapped syscall number in
++	 * orig_rax by the time SIGSYS is delivered (notably after a previous
++	 * path-translation exit stage).  siginfo carries the authoritative
++	 * syscall number; restore it into the register bank before decoding. */
++	if (info != NULL && info->si_syscall >= 0)
++		poke_reg(tracee, SYSARG_NUM, (word_t) (unsigned int) info->si_syscall);
++
++	/* The syscall was already translated (and any extension enter-stage
++	 * side effects ran) before the outer seccomp filter trapped it.  The
++	 * fake sysexit above restored the untranslated ORIGINAL registers,
++	 * while the translated argument pointers live in the MODIFIED bank.
++	 * Reuse them and skip the enter stage when the rewritten syscall is
++	 * restarted, so extensions such as --link2symlink are not applied a
++	 * second time.
++	 *
++	 * Some Android kernels report the syscall-exit stop before delivering
++	 * SIGSYS, so tracee->status is already 0 by the time we get here.
++	 * syscall_exit_translated remembers that the last enter stage ran;
++	 * match the trapped syscall number against the translated syscall in
++	 * MODIFIED to be sure this SIGSYS belongs to it. */
++	already_translated = entry_translated;
++	if (!already_translated
++	    && tracee->syscall_exit_translated
++	    && info != NULL
++	    && detranslate_sysnum(get_abi(tracee),
++				  get_sysnum(tracee, MODIFIED))
++	       == (word_t) (unsigned int) info->si_syscall)
++		already_translated = true;
++	tracee->syscall_exit_translated = false;
++
++	/* Save the original registers for restoration after the replacement
++	 * syscall exits. */
++	save_current_regs(tracee, ORIGINAL_SECCOMP_REWRITE);
++
++	if (already_translated) {
++		memcpy(&tracee->_regs[CURRENT], &tracee->_regs[MODIFIED],
++		       sizeof(tracee->_regs[CURRENT]));
++		poke_reg(tracee, SYSARG_NUM, (word_t) (unsigned int) info->si_syscall);
++		tracee->_regs_were_changed = true;
++	}
++
++	print_current_regs(tracee, 3, "seccomp SIGSYS");
++
++	sysnum = get_sysnum(tracee, CURRENT);
++
++	switch (sysnum) {
++	case PR_open:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		a3 = peek_reg(tracee, CURRENT, SYSARG_3);
++		set_sysnum(tracee, PR_openat);
++		poke_reg(tracee, SYSARG_4, a3);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_creat:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_openat);
++		poke_reg(tracee, SYSARG_4, a2);
++		poke_reg(tracee, SYSARG_3, O_WRONLY | O_CREAT | O_TRUNC);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_accept:
++		set_sysnum(tracee, PR_accept4);
++		poke_reg(tracee, SYSARG_4, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_setgroups:
++	case PR_setgroups32:
++		set_result_after_seccomp(tracee, 0);
++		break;
++
++	case PR_getpgrp:
++		set_result_after_seccomp(tracee, getpgid(tracee->pid));
++		break;
++
++	case PR_symlink:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_symlinkat);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, AT_FDCWD);
++		poke_reg(tracee, SYSARG_1, a1);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_link:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_linkat);
++		poke_reg(tracee, SYSARG_5, 0);
++		poke_reg(tracee, SYSARG_4, a2);
++		poke_reg(tracee, SYSARG_3, AT_FDCWD);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_chmod:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_fchmodat);
++		poke_reg(tracee, SYSARG_4, 0);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_chown:
++	case PR_lchown:
++	case PR_chown32:
++	case PR_lchown32:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		a3 = peek_reg(tracee, CURRENT, SYSARG_3);
++		set_sysnum(tracee, PR_fchownat);
++		poke_reg(tracee, SYSARG_5,
++			 (sysnum == PR_lchown || sysnum == PR_lchown32)
++			 ? AT_SYMLINK_NOFOLLOW : 0);
++		poke_reg(tracee, SYSARG_4, a3);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_unlink:
++	case PR_rmdir:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		set_sysnum(tracee, PR_unlinkat);
++		poke_reg(tracee, SYSARG_3, sysnum == PR_rmdir ? AT_REMOVEDIR : 0);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_waitpid:
++		set_sysnum(tracee, PR_wait4);
++		poke_reg(tracee, SYSARG_4, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_utimes: {
++		struct timeval times[2];
++		struct timespec timens[2];
++		word_t old_times = peek_reg(tracee, CURRENT, SYSARG_2);
++
++		memset(timens, 0, sizeof(timens));
++		if (old_times != 0) {
++			ret = read_data(tracee, times, old_times, sizeof(times));
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++			timens[0].tv_sec = (time_t)times[0].tv_sec;
++			timens[0].tv_nsec = (long)times[0].tv_usec * 1000;
++			timens[1].tv_sec = (time_t)times[1].tv_sec;
++			timens[1].tv_nsec = (long)times[1].tv_usec * 1000;
++		}
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		set_sysnum(tracee, PR_utimensat);
++		if (old_times != 0) {
++			ret = set_tracee_data(tracee, timens, sizeof(timens), SYSARG_3);
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++		} else {
++			poke_reg(tracee, SYSARG_3, 0);
++		}
++		poke_reg(tracee, SYSARG_4, 0);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++	}
++
++	case PR_utime: {
++		struct utimbuf times;
++		struct timespec timens[2];
++		word_t old_times = peek_reg(tracee, CURRENT, SYSARG_2);
++
++		memset(timens, 0, sizeof(timens));
++		if (old_times != 0) {
++			ret = read_data(tracee, &times, old_times, sizeof(times));
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++			timens[0].tv_sec = (time_t)times.actime;
++			timens[1].tv_sec = (time_t)times.modtime;
++		}
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		set_sysnum(tracee, PR_utimensat);
++		if (old_times != 0) {
++			ret = set_tracee_data(tracee, timens, sizeof(timens), SYSARG_3);
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++		} else {
++			poke_reg(tracee, SYSARG_3, 0);
++		}
++		poke_reg(tracee, SYSARG_4, 0);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++	}
++
++	case PR_stat:
++	case PR_lstat:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_newfstatat);
++		poke_reg(tracee, SYSARG_4, sysnum == PR_lstat ? AT_SYMLINK_NOFOLLOW : 0);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_pipe:
++		set_sysnum(tracee, PR_pipe2);
++		poke_reg(tracee, SYSARG_2, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_dup2:
++		set_sysnum(tracee, PR_dup3);
++		poke_reg(tracee, SYSARG_3, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_access:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_faccessat);
++		poke_reg(tracee, SYSARG_4, 0);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_mkdir:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_mkdirat);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_rename:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		set_sysnum(tracee, PR_renameat);
++		poke_reg(tracee, SYSARG_4, a2);
++		poke_reg(tracee, SYSARG_3, AT_FDCWD);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_readlink:
++		a1 = peek_reg(tracee, CURRENT, SYSARG_1);
++		a2 = peek_reg(tracee, CURRENT, SYSARG_2);
++		a3 = peek_reg(tracee, CURRENT, SYSARG_3);
++		set_sysnum(tracee, PR_readlinkat);
++		poke_reg(tracee, SYSARG_4, a3);
++		poke_reg(tracee, SYSARG_3, a2);
++		poke_reg(tracee, SYSARG_2, a1);
++		poke_reg(tracee, SYSARG_1, AT_FDCWD);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_select: {
++		word_t timeval_arg = peek_reg(tracee, CURRENT, SYSARG_5);
++		word_t timespec_arg = 0;
++
++		if (timeval_arg != 0) {
++			struct timeval tv;
++			struct timespec ts;
++
++			ret = read_data(tracee, &tv, timeval_arg, sizeof(tv));
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++			if (tv.tv_usec >= 1000000 || tv.tv_usec < 0) {
++				set_result_after_seccomp(tracee, -EINVAL);
++				break;
++			}
++			ts.tv_sec = tv.tv_sec;
++			ts.tv_nsec = tv.tv_usec * 1000;
++			timespec_arg = alloc_mem(tracee, sizeof(ts));
++			if (timespec_arg == 0) {
++				set_result_after_seccomp(tracee, -ENOMEM);
++				break;
++			}
++			ret = write_data(tracee, timespec_arg, &ts, sizeof(ts));
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++		}
++		set_sysnum(tracee, PR_pselect6);
++		poke_reg(tracee, SYSARG_5, timespec_arg);
++		poke_reg(tracee, SYSARG_6, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++	}
++
++	case PR_poll: {
++		int ms = (int)peek_reg(tracee, CURRENT, SYSARG_3);
++		word_t timespec_arg = 0;
++
++		if (ms >= 0) {
++			struct timespec ts;
++			ts.tv_sec = ms / 1000;
++			ts.tv_nsec = (ms % 1000) * 1000000L;
++			timespec_arg = alloc_mem(tracee, sizeof(ts));
++			if (timespec_arg == 0) {
++				set_result_after_seccomp(tracee, -ENOMEM);
++				break;
++			}
++			ret = write_data(tracee, timespec_arg, &ts, sizeof(ts));
++			if (ret < 0) {
++				set_result_after_seccomp(tracee, ret);
++				break;
++			}
++		}
++		set_sysnum(tracee, PR_ppoll);
++		poke_reg(tracee, SYSARG_3, timespec_arg);
++		poke_reg(tracee, SYSARG_4, 0);
++		poke_reg(tracee, SYSARG_5, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++	}
++
++	case PR_epoll_wait:
++		set_sysnum(tracee, PR_epoll_pwait);
++		poke_reg(tracee, SYSARG_5, 0);
++		poke_reg(tracee, SYSARG_6, 0);
++		restart_syscall_after_seccomp(tracee, already_translated);
++		break;
++
++	case PR_time: {
++		time_t now = time(NULL);
++		word_t addr = peek_reg(tracee, CURRENT, SYSARG_1);
++		if (addr != 0) {
++			errno = 0;
++			poke_word(tracee, addr, now);
++			if (errno != 0) {
++				set_result_after_seccomp(tracee, -errno);
++				break;
++			}
++		}
++		set_result_after_seccomp(tracee, (word_t)now);
++		break;
++	}
++
++	default:
++		/* Match the kernel's behavior for an unsupported syscall rather
++		 * than letting the outer seccomp trap terminate the guest. */
++		set_result_after_seccomp(tracee, -ENOSYS);
++		break;
++	}
++
++	return 0;
++}
+diff --git a/src/tracee/android_seccomp.h b/src/tracee/android_seccomp.h
+new file mode 100644
+index 0000000..eb18789
+--- /dev/null
++++ b/src/tracee/android_seccomp.h
+@@ -0,0 +1,12 @@
++/* Outer (Android app) seccomp policy compatibility. */
++#ifndef TRACEE_ANDROID_SECCOMP_H
++#define TRACEE_ANDROID_SECCOMP_H
++
++#include <signal.h>
++#include <stdbool.h>
++#include "tracee/tracee.h"
++
++int handle_outer_seccomp_event(Tracee *tracee, const siginfo_t *info,
++			       bool entry_translated);
++
++#endif /* TRACEE_ANDROID_SECCOMP_H */
+diff --git a/src/tracee/event.c b/src/tracee/event.c
+index ce59f07..8e5ebd7 100644
+--- a/src/tracee/event.c
++++ b/src/tracee/event.c
+@@ -38,6 +38,7 @@
+ #include <linux/version.h> /* KERNEL_VERSION, */
+ 
+ #include "tracee/event.h"
++#include "tracee/android_seccomp.h"
+ #include "cli/note.h"
+ #include "path/path.h"
+ #include "path/binding.h"
+@@ -546,9 +547,17 @@ static int handle_tracee_event_kernel_4_8(Tracee *tracee, int tracee_status)
+ 					tracee->sysexit_pending = false;
+ 				}
+ 				/* Fall through.  */
+-			case DISABLED:
++			case DISABLED: {
++				bool was_sysenter = IS_IN_SYSENTER(tracee);
++
+ 				translate_syscall(tracee);
+ 
++				if (was_sysenter)
++					tracee->skip_next_seccomp_signal =
++						(get_sysnum(tracee, CURRENT) == PR_void);
++				else
++					tracee->skip_next_seccomp_signal = false;
++
+ 				/* This syscall has disabled seccomp.  */
+ 				if (tracee->seccomp == DISABLING) {
+ 					tracee->restart_how = PTRACE_SYSCALL;
+@@ -556,6 +565,7 @@ static int handle_tracee_event_kernel_4_8(Tracee *tracee, int tracee_status)
+ 				}
+ 
+ 				break;
++			}
+ 
+ 			case DISABLING:
+ 				/* Seccomp was disabled by the
+@@ -601,6 +611,43 @@ static int handle_tracee_event_kernel_4_8(Tracee *tracee, int tracee_status)
+ 			}
+ 			break;
+ 
++		case SIGSYS: {
++			siginfo_t siginfo;
++
++			memset(&siginfo, 0, sizeof(siginfo));
++			if (ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &siginfo) < 0
++			    || siginfo.si_code != SYS_SECCOMP) {
++				/* Not from an outer seccomp filter: deliver as-is. */
++				break;
++			}
++
++			/* A trapped syscall was not executed.  On kernels that
++			 * report the syscall-exit stop before delivering SIGSYS,
++			 * run the exit stage now so PRoot's emulation/result
++			 * handling stays consistent. */
++			{
++				bool entry_translated = !IS_IN_SYSENTER(tracee);
++
++				if (entry_translated) {
++					VERBOSE(tracee, 1, "Handling syscall exit from SIGSYS");
++					translate_syscall(tracee);
++					tracee->restore_sysarg1_after_sigsys = true;
++				}
++
++				if (tracee->skip_next_seccomp_signal
++				    || siginfo.si_syscall == (int) SYSCALL_AVOIDER) {
++					VERBOSE(tracee, 4, "suppressed SIGSYS after void syscall");
++					tracee->skip_next_seccomp_signal = false;
++					tracee->restore_sysarg1_after_sigsys = false;
++					signal = 0;
++				} else {
++					signal = handle_outer_seccomp_event(tracee, &siginfo,
++									    entry_translated);
++				}
++			}
++			break;
++		}
++
+ 		default:
+ 			/* Deliver this signal as-is.  */
+ 			break;
+@@ -734,9 +781,17 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 					tracee->sysexit_pending = false;
+ 				}
+ 				/* Fall through.  */
+-			case DISABLED:
++			case DISABLED: {
++				bool was_sysenter = IS_IN_SYSENTER(tracee);
++
+ 				translate_syscall(tracee);
+ 
++				if (was_sysenter)
++					tracee->skip_next_seccomp_signal =
++						(get_sysnum(tracee, CURRENT) == PR_void);
++				else
++					tracee->skip_next_seccomp_signal = false;
++
+ 				/* This syscall has disabled seccomp.  */
+ 				if (tracee->seccomp == DISABLING) {
+ 					tracee->restart_how = PTRACE_SYSCALL;
+@@ -744,6 +799,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 				}
+ 
+ 				break;
++			}
+ 
+ 			case DISABLING:
+ 				/* Seccomp was disabled by the
+@@ -830,6 +886,43 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 			}
+ 			break;
+ 
++		case SIGSYS: {
++			siginfo_t siginfo;
++
++			memset(&siginfo, 0, sizeof(siginfo));
++			if (ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &siginfo) < 0
++			    || siginfo.si_code != SYS_SECCOMP) {
++				/* Not from an outer seccomp filter: deliver as-is. */
++				break;
++			}
++
++			/* A trapped syscall was not executed.  On kernels that
++			 * report the syscall-exit stop before delivering SIGSYS,
++			 * run the exit stage now so PRoot's emulation/result
++			 * handling stays consistent. */
++			{
++				bool entry_translated = !IS_IN_SYSENTER(tracee);
++
++				if (entry_translated) {
++					VERBOSE(tracee, 1, "Handling syscall exit from SIGSYS");
++					translate_syscall(tracee);
++					tracee->restore_sysarg1_after_sigsys = true;
++				}
++
++				if (tracee->skip_next_seccomp_signal
++				    || siginfo.si_syscall == (int) SYSCALL_AVOIDER) {
++					VERBOSE(tracee, 4, "suppressed SIGSYS after void syscall");
++					tracee->skip_next_seccomp_signal = false;
++					tracee->restore_sysarg1_after_sigsys = false;
++					signal = 0;
++				} else {
++					signal = handle_outer_seccomp_event(tracee, &siginfo,
++									    entry_translated);
++				}
++			}
++			break;
++		}
++
+ 		default:
+ 			/* Deliver this signal as-is.  */
+ 			break;
+diff --git a/src/tracee/reg.c b/src/tracee/reg.c
+index a0c1784..9589e40 100644
+--- a/src/tracee/reg.c
++++ b/src/tracee/reg.c
+@@ -267,15 +267,21 @@ int fetch_regs(Tracee *tracee)
+  * back to the process, if necessary.  This function returns -errno if
+  * an error occured, 0 otherwise.
+  */
+-int push_regs(Tracee *tracee)
++int push_specific_regs(Tracee *tracee, bool including_sysnum)
+ {
+ 	int status;
+ 
+-	if (tracee->_regs_were_changed) {
++	if (tracee->_regs_were_changed
++	    || (tracee->restore_original_regs && tracee->restore_original_regs_after_seccomp_event)) {
+ 		/* At the very end of a syscall, with regard to the
+ 		 * entry, only the result register can be modified by
+ 		 * PRoot.  */
+ 		if (tracee->restore_original_regs) {
++			RegVersion restore_from = ORIGINAL;
++			if (tracee->restore_original_regs_after_seccomp_event) {
++				restore_from = ORIGINAL_SECCOMP_REWRITE;
++				tracee->restore_original_regs_after_seccomp_event = false;
++			}
+ 			/* Restore the sysarg register only if it is
+ 			 * not the same as the result register.  Note:
+ 			 * it's never the case on x86 architectures,
+@@ -283,13 +289,18 @@ int push_regs(Tracee *tracee)
+ 			 * would introduce useless complexity because
+ 			 * of the multiple ABI support.  */
+ #if defined(ARCH_X86) || defined(ARCH_X86_64)
+-#    define		RESTORE(sysarg)	(REG(tracee, CURRENT, sysarg) = REG(tracee, ORIGINAL, sysarg))
++#    define		RESTORE(sysarg)	(REG(tracee, CURRENT, sysarg) = REG(tracee, restore_from, sysarg))
+ #else
+ #    define	 	RESTORE(sysarg) (void) (reg_offset[SYSARG_RESULT] != reg_offset[sysarg] && \
+-				(REG(tracee, CURRENT, sysarg) = REG(tracee, ORIGINAL, sysarg)))
++				(REG(tracee, CURRENT, sysarg) = REG(tracee, restore_from, sysarg)))
+ #endif
+ 
+-			RESTORE(SYSARG_NUM);
++			/* Keep the syscall number that was actually executed:
++			 * restoring the pre-rewrite number here would make a
++			 * following SIGSYS look like the legacy syscall again
++			 * and cause an endless rewrite loop. */
++			if (restore_from == ORIGINAL)
++				RESTORE(SYSARG_NUM);
+ 			RESTORE(SYSARG_1);
+ 			RESTORE(SYSARG_2);
+ 			RESTORE(SYSARG_3);
+@@ -306,7 +317,7 @@ int push_regs(Tracee *tracee)
+ 		/* Update syscall number if needed.  On arm64, a new
+ 		 * subcommand has been added to PTRACE_{S,G}ETREGSET
+ 		 * to allow write/read of current sycall number.  */
+-		if (current_sysnum != REG(tracee, ORIGINAL, SYSARG_NUM)) {
++		if (including_sysnum && current_sysnum != REG(tracee, ORIGINAL, SYSARG_NUM)) {
+ 			regs.iov_base = &current_sysnum;
+ 			regs.iov_len = sizeof(current_sysnum);
+ 			status = ptrace(PTRACE_SETREGSET, tracee->pid, NT_ARM_SYSTEM_CALL, &regs);
+@@ -325,7 +336,7 @@ int push_regs(Tracee *tracee)
+ 		 * change effectively the syscall number during a
+ 		 * ptrace-stop.  */
+ 		word_t current_sysnum = REG(tracee, CURRENT, SYSARG_NUM);
+-		if (current_sysnum != REG(tracee, ORIGINAL, SYSARG_NUM)) {
++		if (including_sysnum && current_sysnum != REG(tracee, ORIGINAL, SYSARG_NUM)) {
+ 			status = ptrace(PTRACE_SET_SYSCALL, tracee->pid, 0, current_sysnum);
+ 			if (status < 0)
+ 				note(tracee, WARNING, SYSTEM, "can't set the syscall number");
+@@ -340,3 +351,8 @@ int push_regs(Tracee *tracee)
+ 
+ 	return 0;
+ }
++
++int push_regs(Tracee *tracee)
++{
++	return push_specific_regs(tracee, true);
++}
+diff --git a/src/tracee/reg.h b/src/tracee/reg.h
+index 1656b67..98fb358 100644
+--- a/src/tracee/reg.h
++++ b/src/tracee/reg.h
+@@ -44,6 +44,7 @@ typedef enum {
+ 
+ extern int fetch_regs(Tracee *tracee);
+ extern int push_regs(Tracee *tracee);
++extern int push_specific_regs(Tracee *tracee, bool including_sysnum);
+ 
+ extern word_t peek_reg(const Tracee *tracee, RegVersion version, Reg reg);
+ extern void poke_reg(Tracee *tracee, Reg reg, word_t value);
+diff --git a/src/tracee/tracee.h b/src/tracee/tracee.h
+index 3e71e7d..c6ab82b 100644
+--- a/src/tracee/tracee.h
++++ b/src/tracee/tracee.h
+@@ -44,6 +44,7 @@ typedef enum {
+ 	CURRENT  = 0,
+ 	ORIGINAL = 1,
+ 	MODIFIED = 2,
++	ORIGINAL_SECCOMP_REWRITE = 3,
+ 	NB_REG_VERSION
+ } RegVersion;
+ 
+@@ -159,6 +160,27 @@ typedef struct tracee {
+ 	struct user_regs_struct _regs[NB_REG_VERSION];
+ 	bool _regs_were_changed;
+ 	bool restore_original_regs;
++	bool restore_original_regs_after_seccomp_event;
++
++	/* True when the next syscall was synthesized by PRoot (an extension
++	 * rewrote the syscall number) and restarted after a seccomp trap.  Its
++	 * arguments are already translated, so the enter stage must not run
++	 * again. */
++	bool skip_next_syscall_translation;
++
++	/* True when the last translated syscall already reached its exit
++	 * stage.  On kernels that report that exit stop before delivering
++	 * SIGSYS, this tells the seccomp handler that the trapped syscall
++	 * was already translated and its arguments live in MODIFIED. */
++	bool syscall_exit_translated;
++
++	/* True when next SIGSYS caused by an outer seccomp filter should be
++	 * swallowed without touching registers (PRoot voided the syscall). */
++	bool skip_next_seccomp_signal;
++
++	/* On ARM/ARM64, SYSARG_RESULT aliases SYSARG_1; restore the latter
++	 * after a synthesized sysexit from a seccomp trap. */
++	bool restore_sysarg1_after_sigsys;
+ 
+ 	/* State for the special handling of SIGSTOP.  */
+ 	enum {

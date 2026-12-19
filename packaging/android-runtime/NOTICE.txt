@@ -1,0 +1,73 @@
+Darky Android guest runtime — third-party notices and source offer
+=================================================================
+
+Darky is licensed under the MIT License (see the repository LICENSE file).
+The Android APK bundles a Debian 13 (trixie) minimal root filesystem and a
+small host runtime used to execute it through proot. These components are
+separate works under their own licenses; they are not linked into Darky's
+MIT-licensed Rust source.
+
+Bundled components and source offers
+------------------------------------
+
+1. Debian GNU/Linux 13 (trixie) root filesystem
+   Project: https://www.debian.org/
+   Packages: official Debian main archive (trixie, trixie-updates,
+   trixie-security), minimal base set including apt, dpkg, bash, coreutils,
+   base-files, debian-archive-keyring and their dependencies.
+   License information for every installed package is preserved in
+   /usr/share/doc/<package>/copyright inside the root filesystem.
+   Corresponding source is available from the official Debian archive and
+   snapshot service at https://snapshot.debian.org/ under the DFSG-free
+   licenses of each package (including GPL, LGPL, BSD and MIT variants).
+
+2. proot 5.4.0
+   Project: https://github.com/proot-me/proot
+   Source: https://github.com/proot-me/proot/archive/refs/tags/v5.4.0.tar.gz
+   SHA-256: 29248aac2a7ce10c3bd5ee5602742ec33b2532310ff9cf73b79f3c133e5a5f68
+   License: GPL-2.0-or-later (see the COPYING file in the source archive).
+   Corresponding source is the upstream tagged source archive above.
+   The build applies one linker flag change (--image-base instead of -Ttext)
+   for the Android NDK linker and an Android seccomp compatibility patch
+   (packaging/android-runtime/patches/proot-android-seccomp.patch) that
+   rewrites legacy syscalls trapped by Android application seccomp filters
+   to their *at equivalents and returns ENOSYS for other blocked syscalls.
+   The patched source is GPL-2.0-or-later and is offered together with the
+   patch in the Darky source repository.
+
+3. talloc 2.4.3
+   Project: https://talloc.samba.org/
+   Source: https://download.samba.org/pub/talloc/talloc-2.4.3.tar.gz
+   SHA-256: dc46c40b9f46bb34dd97fe41f548b0e8b247b77a918576733c528e83abd854dd
+   License: LGPL-3.0-or-later (see the COPYING file in the source archive).
+   Corresponding source is the upstream source archive above.
+
+4. Shared-memory shim (libandroid-shmem 0.5, vendored)
+   Source: packaging/android-runtime/libandroid-shmem in the Darky repository
+   License: BSD-3-Clause
+   Copyright (c) 2013, Sergii Pylypenko
+   Copyright (c) 2017, Fredrik Fornwall
+   All rights reserved.
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the conditions in the LICENSE
+   file are met: source redistributions retain this notice, binary
+   redistributions reproduce it in the documentation, and the names of the
+   copyright holders are not used to endorse derived products without prior
+   written permission. The software is provided "AS IS" without warranty of
+   any kind. The full license text is included in
+   packaging/android-runtime/libandroid-shmem/LICENSE and in the runtime
+   archive's artifacts.txt source manifest.
+
+Runtime archive contents
+------------------------
+
+The runtime archive contains:
+  bin/proot
+  libexec/proot/loader
+  lib/libtalloc.so.2
+  lib/libandroid-shmem.so
+  share/doc/darky-android/THIRD_PARTY_NOTICES.txt
+  share/doc/darky-android/artifacts.txt
+
+artifacts.txt records the exact upstream source URLs, versions and SHA-256
+checksums for this build, together with checksums of the compiled artifacts.
