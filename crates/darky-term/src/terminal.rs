@@ -2319,6 +2319,21 @@ impl Terminal {
                 || special
                 || input.event_type != KeyEventType::Press)
         {
+            // Under disambiguate-only mode the plain Enter, Tab and
+            // Backspace keys keep their legacy encoding; only modified
+            // presses or the "report all keys" flag use CSI-u. This matters
+            // for full-screen shells like fish that enable disambiguation.
+            if (flags & KITTY_KB_ALL_KEYS) == 0
+                && !has_mods
+                && input.event_type == KeyEventType::Press
+            {
+                match input.code {
+                    KITTY_KEY_ENTER => return b"\r".to_vec(),
+                    KITTY_KEY_TAB => return b"\t".to_vec(),
+                    KITTY_KEY_BACKSPACE => return vec![0x7f],
+                    _ => {}
+                }
+            }
             return encode_kitty_key(input, flags);
         }
         if let Some(text) = &input.text {

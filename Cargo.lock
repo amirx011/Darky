@@ -382,7 +382,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "darky"
-version = "0.2.3"
+version = "0.3.2"
 dependencies = [
  "android_logger",
  "arboard",
@@ -390,18 +390,21 @@ dependencies = [
  "darky-render",
  "darky-term",
  "jni",
+ "libc",
  "log",
+ "ndk",
  "png",
  "pollster",
  "regex",
  "serde_json",
  "wgpu",
  "winit",
+ "zip",
 ]
 
 [[package]]
 name = "darky-core"
-version = "0.2.3"
+version = "0.3.2"
 dependencies = [
  "libc",
  "portable-pty",
@@ -410,14 +413,14 @@ dependencies = [
 
 [[package]]
 name = "darky-legacy"
-version = "0.2.3"
+version = "0.3.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "darky-render"
-version = "0.2.3"
+version = "0.3.2"
 dependencies = [
  "bytemuck",
  "darky-term",
@@ -429,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "darky-term"
-version = "0.2.3"
+version = "0.3.2"
 dependencies = [
  "base64",
  "png",
@@ -663,8 +666,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1110,6 +1115,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases 0.2.2",
+ "libc",
+]
+
+[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1460,7 +1477,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
- "nix",
+ "nix 0.28.0",
  "serial2",
  "shared_library",
  "shell-words",
@@ -2137,6 +2154,12 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
 ]
+
+[[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "unicode-bidi"
@@ -3157,6 +3180,23 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zip"
+version = "9.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23f17fbc870bfac28c6228aed7d6e6df352e26bf7015c4313727e16a7a01ce5e"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "getrandom",
+ "indexmap",
+ "libc",
+ "memchr",
+ "nix 0.31.3",
+ "typed-path",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

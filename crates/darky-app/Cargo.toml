@@ -1,6 +1,6 @@
 [package]
 name = "darky"
-version = "0.2.3"
+version = "0.3.2"
 rust-version = "1.90"
 edition = "2021"
 description = "Darky — a native GPU-accelerated terminal emulator"
@@ -16,9 +16,9 @@ name = "darky"
 path = "src/main.rs"
 
 [dependencies]
-darky-core = { path = "../darky-core", version = "0.2.3" }
-darky-term = { path = "../darky-term", version = "0.2.3" }
-darky-render = { path = "../darky-render", version = "0.2.3" }
+darky-core = { path = "../darky-core", version = "0.3.2" }
+darky-term = { path = "../darky-term", version = "0.3.2" }
+darky-render = { path = "../darky-render", version = "0.3.2" }
 winit = { version = "=0.31.0-beta.5", features = ["android-native-activity"] }
 wgpu = "30"
 pollster = "0.4"
@@ -33,3 +33,6 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 log = "0.4"
 android_logger = "0.14"
 jni = "0.22"
+ndk = "0.9"
+libc = "0.2"
+zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

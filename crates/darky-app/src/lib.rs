@@ -19,8 +19,11 @@ impl Clipboard {
         Ok(Self)
     }
     fn set_text(&mut self, text: String) -> Result<(), String> {
-        android::clipboard_store(&text);
-        Ok(())
+        if android::clipboard_store(&text) {
+            Ok(())
+        } else {
+            Err("Android clipboard unavailable".to_string())
+        }
     }
     fn get_text(&mut self) -> Result<String, String> {
         android::clipboard_load().ok_or_else(|| "clipboard unavailable".to_string())
@@ -37,7 +40,7 @@ use darky_term::terminal::{
     KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
 };
 use darky_term::{
-    CursorShape, Image, KeyEventType, KeyInput, MouseEncoding, MouseMode, Rgb, Terminal,
+    CursorShape, Image, KeyEventType, KeyInput, Line, MouseEncoding, MouseMode, Rgb, Terminal,
 };
 use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, VecDeque};
@@ -46,8 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
-    MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplashInfo,
-    SplitHandleUi, UiState, LOGO_BIG_ID, LOGO_SMALL_ID,
+    MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle,
+    SliderKind, SplitHandleUi, UiState, LOGO_SMALL_ID,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -96,11 +99,38 @@ type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>
 
 /// Pixels scrolled per wheel notch in the settings panel.
 const SETTINGS_WHEEL_STEP: f32 = 96.0;
+/// Hold duration before a stationary finger turns into text selection.
+const TOUCH_LONG_PRESS: Duration = Duration::from_millis(450);
+/// How long copy/paste status feedback stays on screen.
+const TOAST_DURATION: Duration = Duration::from_millis(1800);
 
 /// Next scroll offset for the settings panel. Kept pure so the speed and
 /// clamping rules are covered by unit tests.
 fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) -> f32 {
     (current - delta_lines * SETTINGS_WHEEL_STEP * scale).clamp(0.0, max.max(0.0))
+}
+
+/// Scroll the settings panel by a raw pixel drag (touch or touchpad).
+/// Positive `delta_y` moves the finger down and therefore scrolls content up.
+fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) -> f32 {
+    let max = if max.is_finite() { max.max(0.0) } else { 0.0 };
+    let next = current - delta_y;
+    if next.is_finite() {
+        next.clamp(0.0, max)
+    } else {
+        current.clamp(0.0, max)
+    }
+}
+
+/// Map a winit wheel/touchpad event to a settings scroll offset. Line
+/// deltas keep the DPI-aware notch step; pixel deltas track the content 1:1
+/// instead of being amplified through the wheel-line conversion.
+fn settings_scroll_from_delta(current: f32, delta: MouseScrollDelta, scale: f32, max: f32) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => settings_scroll_target(current, y, scale, max),
+        MouseScrollDelta::PixelDelta(pos) => settings_scroll_by_pixels(current, pos.y as f32, max),
+        _ => current.clamp(0.0, max.max(0.0)),
+    }
 }
 
 struct Tab {
@@ -338,42 +368,6 @@ struct Gpu {
     transparent: bool,
 }
 
-struct SplashState {
-    start: Instant,
-    dismiss_at: Option<Instant>,
-    alpha_at_dismiss: f32,
-}
-
-impl SplashState {
-    fn new(now: Instant) -> Self {
-        Self {
-            start: now,
-            dismiss_at: None,
-            alpha_at_dismiss: 1.0,
-        }
-    }
-
-    fn alpha(&self, now: Instant) -> Option<f32> {
-        if let Some(dismiss) = self.dismiss_at {
-            let t = now.saturating_duration_since(dismiss).as_secs_f32();
-            let alpha = self.alpha_at_dismiss * (1.0 - t / 0.28);
-            if alpha <= 0.0 {
-                None
-            } else {
-                Some(alpha.clamp(0.0, 1.0))
-            }
-        } else {
-            let t = now.saturating_duration_since(self.start).as_secs_f32();
-            if t >= 2.2 {
-                return None;
-            }
-            let enter = (t / 0.22).clamp(0.0, 1.0);
-            let exit = ((2.2 - t) / 0.30).clamp(0.0, 1.0);
-            Some(enter.min(exit))
-        }
-    }
-}
-
 struct App {
     proxy: EventLoopProxy,
     presets: PresetFile,
@@ -398,7 +392,6 @@ struct App {
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
     logos: Vec<Image>,
-    splash: Option<SplashState>,
     clipboard: Option<Clipboard>,
     modifiers: ModifiersState,
     save_deadline: Option<Instant>,
@@ -407,7 +400,12 @@ struct App {
     next_cwd_poll: Instant,
     last_input: Instant,
     last_drawn_blink_phase: bool,
+    toast_until: Option<Instant>,
     selection_drag: bool,
+    /// Becomes true once a drag has actually made a range or a double/triple
+    /// click selected a word/line, so a single click does not become selection.
+    selection_drag_keep: bool,
+    selection_handle_drag: Option<SelectionHandle>,
     mouse_button_down: Option<u8>,
     last_mouse_cell: Option<(usize, usize)>,
     last_click: Option<(Instant, (usize, usize), u8)>,
@@ -453,6 +451,7 @@ enum TouchMode {
     Tap,
     Scroll,
     Select,
+    Mouse,
 }
 
 #[derive(Clone, Debug)]
@@ -460,10 +459,18 @@ struct TouchGesture {
     finger: FingerId,
     start: (f32, f32),
     last: (f32, f32),
+    started: Instant,
     moved: bool,
+    long_press: bool,
     mode: TouchMode,
     cell: Option<(usize, usize)>,
     anchor: Option<(usize, usize)>,
+    /// Word selected by a long press; dragging extends from this whole range.
+    initial_selection: Option<Selection>,
+    /// The terminal requested mouse reporting when the finger went down.
+    mouse_passthrough: bool,
+    /// Mouse press has been sent for this gesture.
+    mouse_sent: bool,
     /// Drag started on a scrollable settings/panel surface rather than the terminal.
     panel: bool,
 }
@@ -619,11 +626,6 @@ impl App {
         let now = Instant::now();
         let config_stamp = config_stamp();
 
-        let splash = if config.show_splash {
-            Some(SplashState::new(now))
-        } else {
-            None
-        };
         let save_dirty = false;
 
         let ui = UiState::default();
@@ -632,12 +634,6 @@ impl App {
         if let Some(img) = logo_image(
             LOGO_SMALL_ID,
             include_bytes!("../../../assets/icons/128x128.png"),
-        ) {
-            logos.push(img);
-        }
-        if let Some(img) = logo_image(
-            LOGO_BIG_ID,
-            include_bytes!("../../../assets/icons/512x512.png"),
         ) {
             logos.push(img);
         }
@@ -665,7 +661,6 @@ impl App {
             gpu: None,
             renderer: None,
             logos,
-            splash,
             clipboard: Clipboard::new().ok(),
             modifiers: ModifiersState::empty(),
             save_deadline: if save_dirty {
@@ -678,7 +673,10 @@ impl App {
             next_cwd_poll: now + Duration::from_millis(450),
             last_input: now,
             last_drawn_blink_phase: true,
+            toast_until: None,
             selection_drag: false,
+            selection_drag_keep: false,
+            selection_handle_drag: None,
             mouse_button_down: None,
             last_mouse_cell: None,
             last_click: None,
@@ -777,14 +775,25 @@ impl App {
         (elapsed / 530).is_multiple_of(2)
     }
 
-    fn clipboard_store(&mut self, text: String) {
+    fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.ui.toast = Some((text.into(), is_error));
+        self.toast_until = Some(Instant::now() + TOAST_DURATION);
+        self.request_redraw();
+    }
+
+    fn clipboard_store(&mut self, text: String) -> bool {
         if self.clipboard.is_none() {
             self.clipboard = Clipboard::new().ok();
         }
-        if let Some(clipboard) = &mut self.clipboard {
-            if let Err(err) = clipboard.set_text(text) {
-                eprintln!("darky: clipboard write failed: {err}");
-            }
+        match &mut self.clipboard {
+            Some(clipboard) => match clipboard.set_text(text) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: clipboard write failed: {err}");
+                    false
+                }
+            },
+            None => false,
         }
     }
 
@@ -993,6 +1002,8 @@ impl App {
             self.group_focus.insert(tab.group, tab.id);
         }
         self.selection_drag = false;
+        self.selection_drag_keep = false;
+        self.selection_handle_drag = None;
         self.split_drag = None;
         if self.search_open {
             self.recompute_search();
@@ -1009,6 +1020,8 @@ impl App {
             if self.active != index {
                 self.active = index;
                 self.selection_drag = false;
+                self.selection_drag_keep = false;
+                self.selection_handle_drag = None;
                 self.mouse_button_down = None;
                 self.last_input = Instant::now();
                 if self.search_open {
@@ -1108,7 +1121,7 @@ impl App {
             }
         }
         for text in osc52_texts(clipboard_requests, self.config.allow_osc52) {
-            self.clipboard_store(text);
+            let _ = self.clipboard_store(text);
         }
     }
 
@@ -1195,13 +1208,19 @@ impl App {
 
     fn poll_cwds(&mut self) -> bool {
         let mut changed = false;
+        // proot virtualizes guest `cd` without updating the traced shell's
+        // kernel cwd, so /proc polling is useless under the Android guest.
+        // The injected shell integration reports OSC 7 instead.
+        let use_proc_cwd = !darky_core::pty::android_guest_active();
         for tab in &mut self.tabs {
-            if let Some(pty_id) = tab.pty {
-                if let Ok(cwd) = self.pty.cwd(pty_id) {
-                    if !cwd.is_empty() && cwd != tab.cwd {
-                        tab.cwd = cwd;
-                        tab.title = directory_title(&tab.cwd);
-                        changed = true;
+            if use_proc_cwd {
+                if let Some(pty_id) = tab.pty {
+                    if let Ok(cwd) = self.pty.cwd(pty_id) {
+                        if !cwd.is_empty() && cwd != tab.cwd {
+                            tab.cwd = cwd;
+                            tab.title = directory_title(&tab.cwd);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1297,24 +1316,47 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
+        let msg = messages(self.lang);
         let text = self
             .tabs
             .get(self.active)
             .and_then(|tab| self.selection_text(tab));
         if let Some(text) = text {
-            self.clipboard_store(text);
+            if self.clipboard_store(text) {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.selection = None;
+                }
+                self.show_toast(msg.copied, false);
+                self.request_redraw();
+            } else {
+                self.show_toast(msg.copy_failed, true);
+            }
+        } else {
+            self.show_toast(msg.nothing_to_copy, true);
+        }
+    }
+
+    fn select_all(&mut self) {
+        let range = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| select_all_range(&tab.terminal));
+        if let Some(selection) = range {
             if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.selection = None;
+                tab.selection = Some(selection);
             }
             self.request_redraw();
         }
     }
 
     fn paste_into_terminal(&mut self) {
+        let msg = messages(self.lang);
         let Some(text) = self.clipboard_fetch() else {
+            self.show_toast(msg.clipboard_empty, true);
             return;
         };
         if text.is_empty() {
+            self.show_toast(msg.clipboard_empty, true);
             return;
         }
         let bracketed = self
@@ -1488,6 +1530,8 @@ impl App {
             self.search_matches.clear();
             self.search_current = 0;
         }
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(self.search_open);
         self.request_redraw();
     }
 
@@ -1559,7 +1603,7 @@ impl App {
         }
     }
 
-    const PALETTE_COMMANDS: [PaletteCmd; 22] = [
+    const PALETTE_COMMANDS: [PaletteCmd; 23] = [
         PaletteCmd {
             id: "new_tab",
             label: "New tab",
@@ -1625,6 +1669,10 @@ impl App {
             label: "Copy selection",
         },
         PaletteCmd {
+            id: "select_all",
+            label: "Select all",
+        },
+        PaletteCmd {
             id: "focus_left",
             label: "Focus pane left",
         },
@@ -1656,6 +1704,7 @@ impl App {
         self.palette_filtered = Self::PALETTE_COMMANDS
             .iter()
             .copied()
+            .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
             .map(|mut cmd| {
                 if let Some(label) = i18n::palette_label(lang, cmd.id) {
                     cmd.label = label;
@@ -1682,12 +1731,16 @@ impl App {
         self.palette_query.clear();
         self.palette_selected = 0;
         self.refresh_palette();
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(true);
         self.request_redraw();
     }
 
     fn close_palette(&mut self) {
         self.palette_open = false;
         self.palette_query.clear();
+        #[cfg(target_os = "android")]
+        self.set_soft_keyboard(false);
         self.request_redraw();
     }
 
@@ -1808,18 +1861,22 @@ impl App {
             "zoom_out" => self.zoom_font(-1.0),
             "zoom_reset" => self.set_font_size(self.presets.defaults.font_size),
             "font_next" => {
-                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                let current = self.config.font_family.as_str();
-                let next = match FONTS.iter().position(|f| *f == current) {
-                    Some(i) => FONTS[(i + 1) % FONTS.len()],
-                    None => "JetBrainsMono Nerd Font",
-                };
-                self.config.font_family = next.to_string();
-                self.apply_config();
-                self.schedule_save();
+                if !cfg!(target_os = "android") {
+                    const FONTS: [&str; 3] =
+                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                    let current = self.config.font_family.as_str();
+                    let next = match FONTS.iter().position(|f| *f == current) {
+                        Some(i) => FONTS[(i + 1) % FONTS.len()],
+                        None => "JetBrainsMono Nerd Font",
+                    };
+                    self.config.font_family = next.to_string();
+                    self.apply_config();
+                    self.schedule_save();
+                }
             }
             "paste" => self.paste_into_terminal(),
             "copy" => self.copy_selection(),
+            "select_all" => self.select_all(),
             "focus_left" => self.focus_pane_dir(-1, 0),
             "focus_right" => self.focus_pane_dir(1, 0),
             "focus_up" => self.focus_pane_dir(0, -1),
@@ -1854,7 +1911,7 @@ impl App {
         let cwd = active_tab.cwd.clone();
         let (cols, rows) =
             split_pane_size(active_tab.terminal.cols, active_tab.terminal.rows, axis);
-        let cwd_opt = if std::path::Path::new(&cwd).is_dir() {
+        let cwd_opt = if darky_core::pty::cwd_exists(&cwd) {
             Some(cwd)
         } else {
             None
@@ -1972,7 +2029,10 @@ impl App {
     }
 
     fn save_session(&self) {
-        if self.tabs.is_empty() {
+        if !self.config.restore_session || self.tabs.is_empty() {
+            if let Err(err) = app_config::remove_session() {
+                eprintln!("darky: could not clear session: {err}");
+            }
             return;
         }
         let groups = self.group_ids();
@@ -2050,7 +2110,7 @@ impl App {
                 .map(|pane| {
                     pane.get("cwd")
                         .and_then(|v| v.as_str())
-                        .filter(|p| std::path::Path::new(p).is_dir())
+                        .filter(|p| darky_core::pty::cwd_exists(p))
                         .map(str::to_string)
                 })
                 .collect();
@@ -2171,6 +2231,7 @@ impl App {
         let msg = messages(self.lang);
         if id == "system" {
             self.config.shell.clear();
+            darky_core::pty::set_android_guest_shell(None);
             self.ui.shell_pending = None;
             self.ui.settings_notice = Some((fmt_arg(msg.shell_selected, msg.shell_system), false));
             self.schedule_save();
@@ -2180,6 +2241,7 @@ impl App {
         match integrations::find_shell(id) {
             Some(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
+                darky_core::pty::set_android_guest_shell(Some(&self.config.shell));
                 self.ui.shell_pending = None;
                 self.ui.settings_notice = Some((
                     fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
@@ -2231,6 +2293,7 @@ impl App {
         match outcome {
             Ok(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
+                darky_core::pty::set_android_guest_shell(Some(&self.config.shell));
                 self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
                 if integrations::find_starship().is_some() {
                     let _ = integrations::enable_starship_prompt(&self.config.shell);
@@ -2470,15 +2533,18 @@ impl App {
                 self.update_slider(kind, hit.rect, _x);
             }
             HitAction::FontFamily => {
-                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                let current = self.config.font_family.as_str();
-                let next = match FONTS.iter().position(|f| *f == current) {
-                    Some(i) => FONTS[(i + 1) % FONTS.len()],
-                    None => "JetBrainsMono Nerd Font",
-                };
-                self.config.font_family = next.to_string();
-                self.apply_config();
-                self.schedule_save();
+                if !cfg!(target_os = "android") {
+                    const FONTS: [&str; 3] =
+                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                    let current = self.config.font_family.as_str();
+                    let next = match FONTS.iter().position(|f| *f == current) {
+                        Some(i) => FONTS[(i + 1) % FONTS.len()],
+                        None => "JetBrainsMono Nerd Font",
+                    };
+                    self.config.font_family = next.to_string();
+                    self.apply_config();
+                    self.schedule_save();
+                }
             }
             HitAction::ShellSelect(id) => self.select_shell(&id),
             HitAction::ShellInstallConfirm => self.confirm_shell_install(),
@@ -2487,15 +2553,25 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Noop => {}
-            HitAction::SplashToggle => {
-                self.config.show_splash = !self.config.show_splash;
-                self.apply_config();
+            HitAction::RestoreSessionToggle => {
+                self.config.restore_session = !self.config.restore_session;
+                if !self.config.restore_session {
+                    if let Err(err) = app_config::remove_session() {
+                        eprintln!("darky: could not clear session: {err}");
+                    }
+                } else {
+                    self.save_session();
+                }
                 self.schedule_save();
+                self.request_redraw();
             }
             HitAction::Reset => {
                 let defaults = Config::defaults(&self.presets);
                 self.config = defaults;
-                // Reset also restores the legacy Starship palette on disk.
+                if let Err(err) = app_config::remove_session() {
+                    eprintln!("darky: could not clear session: {err}");
+                }
+                // Reset also restores the active Starship palette on disk.
                 let _ = integrations::apply_starship_palette(
                     &integrations::starship_config_path(),
                     &self.config.starship_theme,
@@ -2507,6 +2583,17 @@ impl App {
                 self.apply_config();
                 self.schedule_save();
             }
+            HitAction::CopySelection => self.copy_selection(),
+            HitAction::SelectAll => self.select_all(),
+            HitAction::SearchToggle => self.toggle_search(),
+            HitAction::PaletteToggle => {
+                if self.palette_open {
+                    self.close_palette();
+                } else {
+                    self.open_palette();
+                }
+            }
+            HitAction::SelectionHandle(_) => {}
             HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
         }
     }
@@ -2625,17 +2712,6 @@ impl App {
                 } else {
                     let _ = event_loop;
                     self.request_redraw();
-                }
-            }
-        }
-    }
-
-    fn dismiss_splash(&mut self, now: Instant) {
-        if let Some(splash) = &mut self.splash {
-            if splash.dismiss_at.is_none() {
-                if let Some(alpha) = splash.alpha(now) {
-                    splash.dismiss_at = Some(now);
-                    splash.alpha_at_dismiss = alpha;
                 }
             }
         }
@@ -2775,15 +2851,24 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
-        if event.state == ElementState::Pressed && self.splash.is_some() {
-            self.dismiss_splash(Instant::now());
-            return;
-        }
         #[cfg(target_os = "android")]
         if event.state == ElementState::Pressed
             && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
         {
-            if self.ui.mobile_keyboard {
+            if self.pending_paste.is_some() {
+                self.cancel_paste();
+                self.set_soft_keyboard(false);
+            } else if self.palette_open {
+                self.close_palette();
+            } else if self.search_open {
+                self.toggle_search();
+            } else if self.ui.theme_menu_open || self.ui.starship_menu_open {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            } else if self.ui.settings_open {
+                self.close_settings();
+            } else if self.ui.mobile_keyboard {
                 self.set_soft_keyboard(false);
             } else {
                 self.flush_save();
@@ -2889,10 +2974,6 @@ impl App {
 
     fn handle_ime_commit(&mut self, text: &str) {
         self.ui.preedit.clear();
-        if self.splash.is_some() {
-            self.dismiss_splash(Instant::now());
-            return;
-        }
         if self.ui.shell_pending.is_some()
             || self.ui.shell_installing.is_some()
             || self.ui.theme_menu_open
@@ -2985,6 +3066,69 @@ impl App {
             .floor()
             .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
         Some((row, col))
+    }
+
+    /// Like `grid_cell`, but clamps to the nearest visible cell when the
+    /// finger or mouse leaves the grid while extending a selection.
+    fn grid_cell_clamped(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let grid = self.ui.grid?;
+        if grid.cols == 0 || grid.rows == 0 {
+            return None;
+        }
+        let col = ((x - grid.origin_x) / grid.cell_w)
+            .floor()
+            .clamp(0.0, grid.cols.saturating_sub(1) as f32) as usize;
+        let row = ((y - grid.origin_y) / grid.cell_h)
+            .floor()
+            .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
+        Some((row, col))
+    }
+
+    fn selection_handle_at(&self, x: f32, y: f32) -> Option<SelectionHandle> {
+        let mut best: Option<(SelectionHandle, f32)> = None;
+        for hit in &self.ui.hits {
+            if let HitAction::SelectionHandle(kind) = &hit.action {
+                if hit.rect.contains(x, y) {
+                    let dx = x - hit.rect.center_x();
+                    let dy = y - hit.rect.center_y();
+                    let dist = dx * dx + dy * dy;
+                    if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                        best = Some((*kind, dist));
+                    }
+                }
+            }
+        }
+        best.map(|(kind, _)| kind)
+    }
+
+    fn drag_selection_handle(&mut self, kind: SelectionHandle, x: f32, y: f32) {
+        let Some((row, col)) = self.grid_cell_clamped(x, y) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let abs = tab.terminal.absolute_row(row);
+        let Some(selection) = tab.selection else {
+            return;
+        };
+        let (mut start, mut end) = selection.normalized();
+        match kind {
+            SelectionHandle::Start => {
+                start = (abs, col).min(end);
+            }
+            SelectionHandle::End => {
+                end = (abs, col).max(start);
+            }
+        }
+        let next = Selection {
+            anchor: start,
+            head: end,
+        };
+        if tab.selection != Some(next) {
+            tab.selection = Some(next);
+            self.request_redraw();
+        }
     }
 
     fn mouse_report_cell(&self, x: f32, y: f32) -> Option<(usize, usize)> {
@@ -3085,11 +3229,6 @@ impl App {
             None
         });
 
-        if state == ElementState::Pressed && self.splash.is_some() {
-            self.dismiss_splash(now);
-            return;
-        }
-
         if let Some(finger_id) = touch_finger {
             if self.handle_touch_button(state, finger_id, x, y, event_loop) {
                 return;
@@ -3119,6 +3258,15 @@ impl App {
                         self.close_palette();
                     }
                     return;
+                }
+                if button == Some(MouseButton::Left) {
+                    if let Some(kind) = self.ui.hit_at(x, y).and_then(|hit| match &hit.action {
+                        HitAction::SelectionHandle(_) => self.selection_handle_at(x, y),
+                        _ => None,
+                    }) {
+                        self.selection_handle_drag = Some(kind);
+                        return;
+                    }
                 }
                 if button == Some(MouseButton::Left) {
                     if let Some(dir) = self.resize_direction(x, y) {
@@ -3238,41 +3386,22 @@ impl App {
                                     let Some(line) = line else {
                                         return;
                                     };
-                                    if count >= 3 {
-                                        ((abs, 0), (abs, line.cells.len().saturating_sub(1)))
-                                    } else {
-                                        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                                        let clicked =
-                                            line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
-                                        if !is_word(clicked) {
-                                            ((abs, col), (abs, col))
-                                        } else {
-                                            let mut start = col;
-                                            while start > 0
-                                                && line
-                                                    .cells
-                                                    .get(start - 1)
-                                                    .is_some_and(|c| is_word(c.ch))
-                                            {
-                                                start -= 1;
-                                            }
-                                            let mut end = col;
-                                            while line
-                                                .cells
-                                                .get(end + 1)
-                                                .is_some_and(|c| is_word(c.ch))
-                                            {
-                                                end += 1;
-                                            }
-                                            ((abs, start), (abs, end))
+                                    let selection = if count >= 3 {
+                                        Selection {
+                                            anchor: (abs, 0),
+                                            head: (abs, line.cells.len().saturating_sub(1)),
                                         }
-                                    }
+                                    } else {
+                                        word_selection_in_line(&line, abs, col)
+                                    };
+                                    (selection.anchor, selection.head)
                                 } else {
                                     ((abs, col), (abs, col))
                                 };
                                 tab.selection = Some(Selection { anchor, head });
                             }
                             self.selection_drag = true;
+                            self.selection_drag_keep = count >= 2;
                             self.request_redraw();
                         }
                     }
@@ -3284,15 +3413,19 @@ impl App {
                     self.request_redraw();
                     return;
                 }
+                if self.selection_handle_drag.take().is_some() {
+                    self.request_redraw();
+                }
                 if self.ui.drag_slider.take().is_some() {
                     self.request_redraw();
                 }
                 if self.selection_drag && button == Some(MouseButton::Left) {
                     self.selection_drag = false;
-                    let empty = self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.selection.is_some_and(|sel| sel.anchor == sel.head));
+                    let keep = std::mem::take(&mut self.selection_drag_keep);
+                    let empty = !keep
+                        && self.tabs.get(self.active).is_some_and(|tab| {
+                            tab.selection.is_some_and(|sel| sel.anchor == sel.head)
+                        });
                     if empty {
                         if let Some(tab) = self.tabs.get_mut(self.active) {
                             tab.selection = None;
@@ -3387,30 +3520,39 @@ impl App {
         finger_id: FingerId,
         x: f32,
         y: f32,
-        _event_loop: &dyn ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
     ) -> bool {
         if self.pending_paste.is_some() || self.palette_open {
             return false;
         }
         match state {
             ElementState::Pressed => {
-                // A drag on an empty part of a panel (settings) scrolls it;
-                // taps on registered controls fall through to normal clicks.
-                if self.ui.settings_open
-                    && self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
-                    && self.ui.hit_at(x, y).is_none()
-                {
-                    self.touch = Some(TouchGesture {
-                        finger: finger_id,
-                        start: (x, y),
-                        last: (x, y),
-                        moved: false,
-                        mode: TouchMode::Tap,
-                        cell: None,
-                        anchor: None,
-                        panel: true,
-                    });
-                    return true;
+                // Touch controls defer activation to release so a drag
+                // anywhere on the settings panel scrolls it. Sliders are the
+                // exception: they need immediate press-and-drag adjustment.
+                if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
+                    let slider_hit = self
+                        .ui
+                        .hit_at(x, y)
+                        .is_some_and(|hit| matches!(hit.action, HitAction::Slider(_)));
+                    if !slider_hit {
+                        self.touch = Some(TouchGesture {
+                            finger: finger_id,
+                            start: (x, y),
+                            last: (x, y),
+                            started: Instant::now(),
+                            moved: false,
+                            long_press: false,
+                            mode: TouchMode::Tap,
+                            cell: None,
+                            anchor: None,
+                            initial_selection: None,
+                            mouse_passthrough: false,
+                            mouse_sent: false,
+                            panel: true,
+                        });
+                        return true;
+                    }
                 }
                 if self.ui.hit_at(x, y).is_some()
                     || self.ui.topbar_rect.is_some_and(|r| r.contains(x, y))
@@ -3423,16 +3565,17 @@ impl App {
                 }
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
+                if self.focus_pane_at(x, y) {
+                    // The pane grid updates on the next frame; consume this tap
+                    // as the focus tap so it cannot select in the old pane.
+                    return true;
+                }
                 let mouse_mode = self
                     .tabs
                     .get(self.active)
                     .map(|tab| tab.terminal.mouse_mode);
-                if mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
-                    && !self.modifiers.shift_key()
-                {
-                    return false;
-                }
-                self.focus_pane_at(x, y);
+                let mouse_passthrough = mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
+                    && !self.modifiers.shift_key();
                 let cell = self.grid_cell(x, y);
                 let anchor = cell.and_then(|(row, col)| {
                     self.tabs
@@ -3443,10 +3586,15 @@ impl App {
                     finger: finger_id,
                     start: (x, y),
                     last: (x, y),
+                    started: Instant::now(),
                     moved: false,
+                    long_press: false,
                     mode: TouchMode::Tap,
                     cell,
                     anchor,
+                    initial_selection: None,
+                    mouse_passthrough,
+                    mouse_sent: false,
                     panel: false,
                 });
                 true
@@ -3459,11 +3607,32 @@ impl App {
                     self.touch = Some(touch);
                     return false;
                 }
-                if !touch.moved {
-                    if !touch.panel {
-                        self.handle_touch_tap(touch.cell, Instant::now());
+                let now = Instant::now();
+                if touch.panel {
+                    if !touch.moved {
+                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
+                            self.handle_hit(hit, touch.start.0, touch.start.1, event_loop);
+                        }
                     }
-                } else {
+                } else if touch.long_press {
+                    // Long-press selection is already live; keep it visible so
+                    // the handles and Copy toolbar can be used.
+                } else if touch.mouse_sent {
+                    if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
+                        self.send_mouse_report(0, MouseReport::Release, col, row);
+                        self.last_mouse_cell = Some((col, row));
+                    }
+                    self.mouse_button_down = None;
+                } else if touch.mouse_passthrough && !touch.moved {
+                    if let Some((row, col)) = touch.cell {
+                        self.send_mouse_report(0, MouseReport::Press, col, row);
+                        self.send_mouse_report(0, MouseReport::Release, col, row);
+                        self.last_input = now;
+                        self.last_mouse_cell = Some((col, row));
+                    }
+                } else if !touch.moved {
+                    self.handle_touch_tap(touch.cell, now);
+                } else if touch.mode == TouchMode::Select {
                     let empty = self
                         .tabs
                         .get(self.active)
@@ -3473,8 +3642,8 @@ impl App {
                             tab.selection = None;
                         }
                     }
-                    self.request_redraw();
                 }
+                self.request_redraw();
                 true
             }
         }
@@ -3500,68 +3669,71 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let abs = tab.terminal.absolute_row(row);
         if count < 2 {
             tab.selection = None;
         } else if count >= 3 {
-            let end = tab
-                .terminal
-                .view_line(row, tab.terminal.scroll_offset)
-                .map(|line| line.cells.len().saturating_sub(1))
-                .unwrap_or(0);
-            tab.selection = Some(Selection {
-                anchor: (abs, 0),
-                head: (abs, end),
-            });
+            tab.selection = line_selection_at(&tab.terminal, row);
         } else {
-            let line = tab
-                .terminal
-                .view_line(row, tab.terminal.scroll_offset)
-                .cloned();
-            let Some(line) = line else {
-                return;
-            };
-            let is_word = |c: char| c.is_alphanumeric() || c == '_';
-            let clicked = line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
-            if !is_word(clicked) {
-                tab.selection = Some(Selection {
-                    anchor: (abs, col),
-                    head: (abs, col),
-                });
-            } else {
-                let mut start = col;
-                while start > 0 && line.cells.get(start - 1).is_some_and(|c| is_word(c.ch)) {
-                    start -= 1;
-                }
-                let mut end = col;
-                while line.cells.get(end + 1).is_some_and(|c| is_word(c.ch)) {
-                    end += 1;
-                }
-                tab.selection = Some(Selection {
-                    anchor: (abs, start),
-                    head: (abs, end),
-                });
-            }
+            tab.selection = word_selection_at(&tab.terminal, row, col);
         }
+        self.request_redraw();
+    }
+
+    /// Turn a stationary press on the terminal into word selection. Runs from
+    /// `about_to_wait` once the finger has been held for `TOUCH_LONG_PRESS`.
+    fn trigger_touch_long_press(&mut self) {
+        let Some((row, col)) = self
+            .touch
+            .as_ref()
+            .filter(|touch| !touch.panel && !touch.moved && !touch.long_press)
+            .and_then(|touch| touch.cell)
+        else {
+            return;
+        };
+        let Some(selection) = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| word_selection_at(&tab.terminal, row, col))
+        else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection = Some(selection);
+        }
+        if let Some(touch) = self.touch.as_mut() {
+            touch.long_press = true;
+            touch.mode = TouchMode::Select;
+            touch.anchor = Some(selection.anchor);
+            touch.initial_selection = Some(selection);
+        }
+        self.last_input = Instant::now();
         self.request_redraw();
     }
 
     fn handle_touch_moved(&mut self, finger_id: FingerId, x: f32, y: f32) {
         let slop = 8.0 * self.ui_scale();
-        let Some(touch) = self.touch.as_mut() else {
+        let Some(mut touch) = self.touch.take() else {
             return;
         };
         if touch.finger != finger_id {
+            self.touch = Some(touch);
             return;
         }
         let dx = x - touch.start.0;
         let dy = y - touch.start.1;
         if !touch.moved {
             if dx.abs() < slop && dy.abs() < slop {
+                self.touch = Some(touch);
                 return;
             }
             touch.moved = true;
-            touch.mode = if touch.panel || dy.abs() >= dx.abs() {
+            touch.mode = if touch.long_press {
+                TouchMode::Select
+            } else if touch.panel {
+                TouchMode::Scroll
+            } else if touch.mouse_passthrough {
+                TouchMode::Mouse
+            } else if dy.abs() >= dx.abs() {
                 TouchMode::Scroll
             } else {
                 TouchMode::Select
@@ -3570,42 +3742,75 @@ impl App {
         let delta_y = y - touch.last.1;
         touch.last = (x, y);
         let mode = touch.mode;
-        let anchor = touch.anchor;
         let panel = touch.panel;
-        let start = touch.start;
         match mode {
             TouchMode::Scroll => {
-                if delta_y != 0.0 {
-                    let (wx, wy) = if panel { start } else { (x, y) };
+                if panel {
+                    if delta_y != 0.0 {
+                        let next = settings_scroll_by_pixels(
+                            self.ui.settings_scroll,
+                            delta_y,
+                            self.ui.max_settings_scroll,
+                        );
+                        if (next - self.ui.settings_scroll).abs() > 0.001 {
+                            self.ui.settings_scroll = next;
+                            self.request_redraw();
+                        }
+                    }
+                } else if delta_y != 0.0 {
                     self.handle_wheel(
                         MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta_y as f64)),
-                        wx,
-                        wy,
+                        x,
+                        y,
                     );
                 }
             }
+            TouchMode::Mouse => {
+                if !touch.mouse_sent {
+                    if let Some((row, col)) = touch.cell {
+                        self.send_mouse_report(0, MouseReport::Press, col, row);
+                        self.mouse_button_down = Some(0);
+                        self.last_mouse_cell = Some((col, row));
+                        touch.mouse_sent = true;
+                    }
+                }
+                if touch.mouse_sent {
+                    if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
+                        if self.last_mouse_cell != Some((col, row)) {
+                            self.last_mouse_cell = Some((col, row));
+                            self.send_mouse_report(0, MouseReport::Motion, col, row);
+                        }
+                    }
+                }
+            }
             TouchMode::Select => {
-                let Some(anchor) = anchor else {
-                    return;
-                };
-                let head = self.grid_cell(x, y).and_then(|(row, col)| {
+                let head = self.grid_cell_clamped(x, y).and_then(|(row, col)| {
                     self.tabs
                         .get(self.active)
                         .map(|tab| (tab.terminal.absolute_row(row), col))
                 });
-                let Some(head) = head else {
-                    return;
-                };
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.selection = Some(Selection { anchor, head });
+                if let Some(head) = head {
+                    let next = touch_selection_update(touch.initial_selection, touch.anchor, head);
+                    if let Some(selection) = next {
+                        if let Some(tab) = self.tabs.get_mut(self.active) {
+                            if tab.selection != Some(selection) {
+                                tab.selection = Some(selection);
+                                self.request_redraw();
+                            }
+                        }
+                    }
                 }
-                self.request_redraw();
             }
             TouchMode::Tap => {}
         }
+        self.touch = Some(touch);
     }
 
     fn handle_pointer_moved(&mut self, x: f32, y: f32) {
+        if let Some(kind) = self.selection_handle_drag {
+            self.drag_selection_handle(kind, x, y);
+            return;
+        }
         if self.split_drag.is_some() {
             self.apply_split_drag(x, y);
         }
@@ -3649,12 +3854,13 @@ impl App {
         }
 
         if self.selection_drag {
-            if let Some((row, col)) = self.grid_cell(x, y) {
+            if let Some((row, col)) = self.grid_cell_clamped(x, y) {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     let abs = tab.terminal.absolute_row(row);
                     if let Some(selection) = &mut tab.selection {
                         if selection.head != (abs, col) {
                             selection.head = (abs, col);
+                            self.selection_drag_keep = true;
                             redraw = true;
                         }
                     }
@@ -3690,9 +3896,6 @@ impl App {
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
-        if self.splash.is_some() {
-            return;
-        }
         if self.pending_paste.is_some()
             || self.palette_open
             || self.ui.shell_pending.is_some()
@@ -3712,18 +3915,15 @@ impl App {
         if self.ui.settings_open {
             if let Some(panel) = self.ui.panel_rect {
                 if panel.contains(x, y) {
-                    let dy = wheel_lines(delta);
-                    if dy != 0.0 {
-                        let next = settings_scroll_target(
-                            self.ui.settings_scroll,
-                            dy,
-                            self.ui_scale(),
-                            self.ui.max_settings_scroll,
-                        );
-                        if (next - self.ui.settings_scroll).abs() > 0.01 {
-                            self.ui.settings_scroll = next;
-                            self.request_redraw();
-                        }
+                    let next = settings_scroll_from_delta(
+                        self.ui.settings_scroll,
+                        delta,
+                        self.ui_scale(),
+                        self.ui.max_settings_scroll,
+                    );
+                    if (next - self.ui.settings_scroll).abs() > 0.01 {
+                        self.ui.settings_scroll = next;
+                        self.request_redraw();
                     }
                     return;
                 }
@@ -3859,9 +4059,6 @@ impl App {
         }
         let scale = window.scale_factor() as f32;
         let now = Instant::now();
-        if self.splash.is_some() && self.splash.as_ref().unwrap().alpha(now).is_none() {
-            self.splash = None;
-        }
         let rtl = i18n::is_rtl(self.lang);
         let insets = self.surface_insets(size.width, size.height);
         #[cfg(target_os = "android")]
@@ -3923,18 +4120,6 @@ impl App {
         let blink_on = self.blink_on(now);
         self.last_drawn_blink_phase = blink_on;
 
-        let splash_info = self.splash.as_ref().and_then(|splash| {
-            splash.alpha(now).map(|alpha| {
-                let size = 112.0 * scale;
-                let cx = layout.width * 0.5;
-                let cy = layout.height * 0.5 - 56.0 * scale;
-                SplashInfo {
-                    logo: Rect::new(cx - size * 0.5, cy - size * 0.5, size, size),
-                    alpha,
-                }
-            })
-        });
-
         self.scene.clear();
         let groups = self.group_ids();
         let rep_indices: Vec<usize> = (0..groups.len())
@@ -3991,6 +4176,10 @@ impl App {
         } else {
             None
         };
+        let active_selection = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| view_selection(&tab.terminal, tab.selection));
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
@@ -4002,6 +4191,7 @@ impl App {
                 Some(self.search_current)
             },
             split_handles: &self.last_handles,
+            selection: active_selection,
         };
         let panes: Vec<PaneView> = self
             .last_panes
@@ -4033,7 +4223,6 @@ impl App {
                 active_entry,
                 &panes,
                 blink_on,
-                splash_info,
                 overlays,
             );
             builder.build();
@@ -4172,13 +4361,14 @@ impl ApplicationHandler for App {
                     return;
                 }
             };
-        // Android phones commonly expose a GLES adapter whose per-stage
-        // storage-buffer limit is below wgpu's full desktop defaults; the
+        // Android phones and GLES drivers commonly expose an adapter whose
+        // compute/storage limits are below wgpu's full desktop defaults; the
         // renderer only needs uniform buffers and 2D textures.
         #[cfg(target_os = "android")]
-        let required_limits = wgpu::Limits::downlevel_defaults()
+        let required_limits = wgpu::Limits::downlevel_webgl2_defaults()
             .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+            .using_alignment(adapter.limits())
+            .or_worse_values_from(&adapter.limits());
         #[cfg(not(target_os = "android"))]
         let required_limits = wgpu::Limits::default();
         let (device, queue) =
@@ -4229,6 +4419,8 @@ impl ApplicationHandler for App {
         }
 
         self.apply_config();
+        #[cfg(target_os = "android")]
+        crate::android::ensure_storage_access();
         // Size the first terminal to the real surface before spawning a shell
         // so the child never sees a startup SIGWINCH/clear-prompt race.
         if let Some(window) = self.window.as_ref() {
@@ -4380,12 +4572,21 @@ impl ApplicationHandler for App {
                     || (cfg!(target_os = "android")
                         && matches!(kind, winit::event::PointerKind::Unknown));
                 if is_touch {
-                    self.touch = None;
+                    if let Some(touch) = self.touch.take() {
+                        if touch.mouse_sent {
+                            if let Some((row, col)) = touch.cell {
+                                self.send_mouse_report(0, MouseReport::Release, col, row);
+                            }
+                            self.mouse_button_down = None;
+                        }
+                    }
                 }
                 if self.ui.hover.take().is_some() {
                     self.request_redraw();
                 }
                 self.selection_drag = false;
+                self.selection_drag_keep = false;
+                self.selection_handle_drag = None;
             }
             WindowEvent::PointerButton {
                 state,
@@ -4474,6 +4675,27 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         let mut wake = now + Duration::from_secs(2);
 
+        if let Some(touch) = &self.touch {
+            if !touch.panel && !touch.moved && !touch.long_press {
+                let deadline = touch.started + TOUCH_LONG_PRESS;
+                if now >= deadline {
+                    self.trigger_touch_long_press();
+                } else {
+                    wake = wake.min(deadline);
+                }
+            }
+        }
+
+        if let Some(until) = self.toast_until {
+            if now >= until {
+                self.toast_until = None;
+                self.ui.toast = None;
+                self.request_redraw();
+            } else {
+                wake = wake.min(until);
+            }
+        }
+
         if !self.tabs.is_empty() && now >= self.next_cwd_poll {
             if self.poll_cwds() {
                 self.request_redraw();
@@ -4496,16 +4718,6 @@ impl ApplicationHandler for App {
             self.request_redraw();
         }
         wake = wake.min(self.next_config_poll);
-
-        if self.splash.is_some() {
-            if self.splash.as_ref().unwrap().alpha(now).is_none() {
-                self.splash = None;
-                self.request_redraw();
-            } else {
-                self.request_redraw();
-                wake = wake.min(now + Duration::from_millis(16));
-            }
-        }
 
         if let Some(started) = self.sync_started {
             let deadline = started + Duration::from_millis(150);
@@ -4885,7 +5097,11 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
         }
     }
     if code.is_none() {
-        if let Some(ch) = unmod_char {
+        // Android reports Enter/Tab/Escape/Backspace as control characters
+        // in key_without_modifiers; let the named-key recovery above win so
+        // Kitty encoding uses the real functional key code (e.g. 13 for
+        // Enter, not 10).
+        if let Some(ch) = unmod_char.filter(|ch| !ch.is_control()) {
             let lower = ch.to_lowercase().next().unwrap_or(ch);
             code = Some(lower as u32);
             if shift {
@@ -4993,6 +5209,103 @@ fn osc52_texts(requests: Vec<Vec<u8>>, allow: bool) -> Vec<String> {
         .into_iter()
         .filter_map(|data| String::from_utf8(data).ok())
         .collect()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | ':' | '@' | '~')
+}
+
+fn word_selection_in_line(line: &Line, abs: usize, col: usize) -> Selection {
+    let mut col = col.min(line.cells.len().saturating_sub(1));
+    if col > 0 && line.cells.get(col).is_some_and(|c| c.is_spacer()) {
+        col -= 1;
+    }
+    let clicked = line.cells.get(col).map(|c| c.ch).unwrap_or(' ');
+    if !is_word_char(clicked) {
+        return Selection {
+            anchor: (abs, col),
+            head: (abs, col),
+        };
+    }
+    let mut start = col;
+    while start > 0
+        && line
+            .cells
+            .get(start - 1)
+            .is_some_and(|c| !c.is_spacer() && is_word_char(c.ch))
+    {
+        start -= 1;
+    }
+    let mut end = col;
+    while line
+        .cells
+        .get(end + 1)
+        .is_some_and(|c| !c.is_spacer() && is_word_char(c.ch))
+    {
+        end += 1;
+    }
+    Selection {
+        anchor: (abs, start),
+        head: (abs, end),
+    }
+}
+
+fn word_selection_at(term: &Terminal, row: usize, col: usize) -> Option<Selection> {
+    let line = term.view_line(row, term.scroll_offset)?;
+    Some(word_selection_in_line(line, term.absolute_row(row), col))
+}
+
+fn line_selection_at(term: &Terminal, row: usize) -> Option<Selection> {
+    let line = term.view_line(row, term.scroll_offset)?;
+    let abs = term.absolute_row(row);
+    Some(Selection {
+        anchor: (abs, 0),
+        head: (abs, line.cells.len().saturating_sub(1)),
+    })
+}
+
+fn line_has_text(line: &Line) -> bool {
+    line.cells
+        .iter()
+        .any(|c| !c.is_spacer() && !c.ch.is_whitespace())
+}
+
+fn select_all_range(term: &Terminal) -> Option<Selection> {
+    let lines = term.searchable_lines();
+    let first = lines.iter().position(|(_, line)| line_has_text(line))?;
+    let last = lines.iter().rposition(|(_, line)| line_has_text(line))?;
+    let (first_row, _) = lines[first];
+    let (last_row, last_line) = lines[last];
+    let end_col = last_line.cells.len().saturating_sub(1);
+    Some(Selection {
+        anchor: (first_row as usize, 0),
+        head: (last_row as usize, end_col),
+    })
+}
+
+fn touch_selection_update(
+    initial: Option<Selection>,
+    anchor: Option<(usize, usize)>,
+    head: (usize, usize),
+) -> Option<Selection> {
+    if let Some(initial) = initial {
+        let (start, end) = initial.normalized();
+        if head >= start && head <= end {
+            Some(Selection {
+                anchor: start,
+                head: end,
+            })
+        } else if head < start {
+            Some(Selection { anchor: end, head })
+        } else {
+            Some(Selection {
+                anchor: start,
+                head,
+            })
+        }
+    } else {
+        anchor.map(|anchor| Selection { anchor, head })
+    }
 }
 
 fn selection_text_for(term: &Terminal, selection: Option<Selection>) -> Option<String> {
@@ -5603,28 +5916,24 @@ fn open_url(url: &str) {
     if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
         return;
     }
-    let url = url.to_string();
-    let _ = std::thread::Builder::new()
-        .name("darky-open-url".into())
-        .spawn(move || {
-            #[cfg(target_os = "android")]
-            let mut command = {
-                let mut cmd = std::process::Command::new("am");
-                cmd.args(["start", "-a", "android.intent.action.VIEW", "-d", &url]);
-                cmd
-            };
-            #[cfg(not(target_os = "android"))]
-            let mut command = {
-                let mut cmd = std::process::Command::new("xdg-open");
-                cmd.arg(&url);
-                cmd
-            };
-            let _ = command
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
+    #[cfg(target_os = "android")]
+    {
+        crate::android::open_url(url);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let url = url.to_string();
+        let _ = std::thread::Builder::new()
+            .name("darky-open-url".into())
+            .spawn(move || {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(&url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+    }
 }
 
 pub fn run_desktop() {
@@ -5952,6 +6261,99 @@ mod tests {
     }
 
     #[test]
+    fn word_line_and_select_all_helpers_cover_terminal_text() {
+        let mut term = Terminal::new(24, 3, 100);
+        term.feed(b"alpha_beta gamma!\r\nsecond line\r\nthird line");
+        let word = word_selection_at(&term, 0, 8).expect("word");
+        assert_eq!(word.anchor, (0, 0));
+        assert_eq!(word.head, (0, 9));
+        assert_eq!(
+            selection_text_for(&term, Some(word)).as_deref(),
+            Some("alpha_beta")
+        );
+
+        let punct = word_selection_at(&term, 0, 16).expect("punct");
+        assert_eq!(punct.anchor, (0, 16));
+        assert_eq!(punct.head, (0, 16));
+        assert_eq!(selection_text_for(&term, Some(punct)).as_deref(), Some("!"));
+
+        let line = line_selection_at(&term, 1).expect("line");
+        assert_eq!(
+            selection_text_for(&term, Some(line)).as_deref(),
+            Some("second line")
+        );
+
+        let all = select_all_range(&term).expect("select all");
+        assert_eq!(
+            selection_text_for(&term, Some(all)).as_deref(),
+            Some("alpha_beta gamma!\nsecond line\nthird line")
+        );
+
+        let mut scrolled = Terminal::new(10, 2, 100);
+        scrolled.feed(b"one\r\ntwo\r\nthree\r\nfour");
+        let all = select_all_range(&scrolled).expect("select all scrolled");
+        assert_eq!(
+            selection_text_for(&scrolled, Some(all)).as_deref(),
+            Some("one\ntwo\nthree\nfour")
+        );
+
+        // Trailing blank rows on a mostly empty screen are not copied.
+        let mut sparse = Terminal::new(20, 3, 100);
+        sparse.feed(b"hi");
+        let all = select_all_range(&sparse).expect("select all sparse");
+        assert_eq!(
+            selection_text_for(&sparse, Some(all)).as_deref(),
+            Some("hi")
+        );
+
+        // Paths and URLs select as one word.
+        let mut url_term = Terminal::new(40, 3, 100);
+        url_term.feed(b"https://example.com/a_b");
+        let url = word_selection_at(&url_term, 0, 12).expect("url");
+        assert_eq!(
+            selection_text_for(&url_term, Some(url)).as_deref(),
+            Some("https://example.com/a_b")
+        );
+    }
+
+    #[test]
+    fn long_press_drag_preserves_word_and_extends_both_directions() {
+        let word = Selection {
+            anchor: (5, 4),
+            head: (5, 9),
+        };
+        // A small drag inside the word keeps the whole word selected.
+        assert_eq!(
+            touch_selection_update(Some(word), Some(word.anchor), (5, 7)),
+            Some(word)
+        );
+        // Dragging past the end extends right from the word start.
+        assert_eq!(
+            touch_selection_update(Some(word), Some(word.anchor), (6, 2)),
+            Some(Selection {
+                anchor: (5, 4),
+                head: (6, 2)
+            })
+        );
+        // Dragging before the word keeps the word and extends left.
+        assert_eq!(
+            touch_selection_update(Some(word), Some(word.anchor), (5, 1)),
+            Some(Selection {
+                anchor: (5, 9),
+                head: (5, 1)
+            })
+        );
+        // Ordinary selection drags still use the pressed cell as the anchor.
+        assert_eq!(
+            touch_selection_update(None, Some((2, 3)), (4, 5)),
+            Some(Selection {
+                anchor: (2, 3),
+                head: (4, 5)
+            })
+        );
+    }
+
+    #[test]
     fn search_keeps_the_500_newest_matches_in_order() {
         let mut term = Terminal::new(8, 2, 2000);
         for i in 0..600 {
@@ -6039,6 +6441,25 @@ mod tests {
         assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
         assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
         assert_eq!(settings_scroll_target(10.0, 1.0, 1.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn settings_pixel_scroll_tracks_raw_pixels_without_amplification() {
+        // Touch/panel drags and touchpad pixel deltas move the panel one
+        // pixel per pixel, independent of DPI scale.
+        let drag = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -120.0));
+        assert_eq!(settings_scroll_from_delta(0.0, drag, 2.75, 500.0), 120.0);
+        assert_eq!(settings_scroll_by_pixels(120.0, 120.0, 500.0), 0.0);
+        // Small deltas are not rounded away or ignored.
+        let fine = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -3.0));
+        assert_eq!(settings_scroll_from_delta(10.0, fine, 3.0, 500.0), 13.0);
+        // Line deltas keep the DPI-aware notch step.
+        let notch = MouseScrollDelta::LineDelta(0.0, -1.0);
+        assert_eq!(settings_scroll_from_delta(0.0, notch, 2.0, 500.0), 192.0);
+        // Pixel and drag scrolling clamp at both ends.
+        assert_eq!(settings_scroll_by_pixels(0.0, 50.0, 200.0), 0.0);
+        assert_eq!(settings_scroll_by_pixels(180.0, -50.0, 200.0), 200.0);
+        assert_eq!(settings_scroll_by_pixels(10.0, -50.0, -1.0), 0.0);
     }
 
     #[test]

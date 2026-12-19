@@ -41,7 +41,6 @@ pub struct Defaults {
     pub cursor_blink: bool,
     pub shell: String,
     pub starship_theme: String,
-    pub show_splash: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -111,8 +110,6 @@ pub struct Config {
     pub shell: String,
     /// Starship palette name (`darky-blue`, `darky-purple`, ...).
     pub starship_theme: String,
-    /// Show the branded splash animation on startup (off by default).
-    pub show_splash: bool,
     pub close_on_exit: bool,
     /// User-overridable shortcuts, keyed by action name.
     pub keybindings: std::collections::BTreeMap<String, String>,
@@ -256,10 +253,9 @@ impl Config {
             cursor_blink: d.cursor_blink,
             shell: d.shell.clone(),
             starship_theme: d.starship_theme.clone(),
-            show_splash: d.show_splash,
             close_on_exit: false,
             keybindings: default_keybindings(),
-            restore_session: true,
+            restore_session: false,
             confirm_paste: true,
             allow_osc52: false,
         }
@@ -350,9 +346,6 @@ impl Config {
                 cfg.starship_theme = v.to_string();
             }
         }
-        if let Some(v) = obj.get("showSplash").and_then(|v| v.as_bool()) {
-            cfg.show_splash = v;
-        }
         if let Some(v) = obj.get("closeOnExit").and_then(|v| v.as_bool()) {
             cfg.close_on_exit = v;
         }
@@ -404,7 +397,6 @@ impl Config {
             "cursorBlink": self.cursor_blink,
             "shell": self.shell,
             "starshipTheme": self.starship_theme,
-            "showSplash": self.show_splash,
             "closeOnExit": self.close_on_exit,
             "restoreSession": self.restore_session,
             "confirmPaste": self.confirm_paste,
@@ -584,6 +576,7 @@ mod tests {
         assert!(!parsed.confirm_paste);
         assert!(parsed.allow_osc52);
         assert!(!Config::defaults(&p).allow_osc52);
+        assert!(!Config::defaults(&p).restore_session);
         let unknown = Config::from_json(r#"{"theme":"blue","futureKey":{"nested":true}}"#, &p);
         let merged =
             unknown.to_json_merged(Some(r#"{"theme":"blue","futureKey":{"nested":true}}"#));

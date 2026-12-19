@@ -1,6 +1,6 @@
 [package]
 name = "darky-legacy"
-version = "0.2.3"
+version = "0.3.2"
 rust-version = "1.90"
 edition = "2021"
 description = "Rust implementation of the legacy Darky shell-theme installer"

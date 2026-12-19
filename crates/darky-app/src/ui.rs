@@ -14,7 +14,6 @@ use darky_term::{Color, CursorShape, Terminal};
 use std::collections::HashMap;
 
 pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
-pub const LOGO_BIG_ID: u32 = 0xFFFF_FFE1;
 /// Archived desktop edition of Darky, linked from settings.
 pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
 
@@ -95,6 +94,12 @@ impl SliderKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionHandle {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobileKey {
     Esc,
     Ctrl,
@@ -116,7 +121,7 @@ pub enum HitAction {
     SelectTab(usize),
     SettingsToggle,
     SettingsClose,
-    SplashToggle,
+    RestoreSessionToggle,
     WinMin,
     WinMax,
     WinClose,
@@ -140,6 +145,11 @@ pub enum HitAction {
     SearchBar,
     SearchCase,
     SearchRegex,
+    CopySelection,
+    SelectAll,
+    SearchToggle,
+    PaletteToggle,
+    SelectionHandle(SelectionHandle),
     MobileKey(MobileKey),
 }
 
@@ -194,6 +204,8 @@ pub struct UiState {
     pub mobile_alt: bool,
     /// Whether the Android soft keyboard is currently requested.
     pub mobile_keyboard: bool,
+    /// Short-lived status message: `(text, is_error)`.
+    pub toast: Option<(String, bool)>,
 }
 
 impl UiState {
@@ -441,6 +453,13 @@ fn col(rgb: [u8; 3], alpha: f32) -> [f32; 4] {
     [c[0], c[1], c[2], alpha]
 }
 
+fn selection_colors(theme: &ThemeDef) -> ([u8; 3], [u8; 3]) {
+    (
+        hex_to_rgb(&theme.selection_background),
+        hex_to_rgb(&theme.selection_foreground),
+    )
+}
+
 #[derive(Clone, Copy)]
 struct Colors {
     bg: [u8; 3],
@@ -509,11 +528,6 @@ impl Colors {
             },
         }
     }
-}
-
-pub struct SplashInfo {
-    pub logo: Rect,
-    pub alpha: f32,
 }
 
 /// How a terminal run is shaped. ASCII cells are monospace and can share one
@@ -618,6 +632,8 @@ pub struct FrameOverlays<'a> {
     pub search_matches: &'a [SearchMatch],
     pub search_current: Option<usize>,
     pub split_handles: &'a [SplitHandleUi],
+    /// Visible selection of the focused pane, relative to the viewport.
+    pub selection: Option<Selection>,
 }
 
 pub struct FrameBuilder<'a> {
@@ -634,7 +650,6 @@ pub struct FrameBuilder<'a> {
     pub active: usize,
     pub panes: &'a [PaneView<'a>],
     pub blink_on: bool,
-    pub splash: Option<SplashInfo>,
     pub overlays: FrameOverlays<'a>,
     colors: Colors,
     new_hits: Vec<HitBox>,
@@ -661,7 +676,6 @@ impl<'a> FrameBuilder<'a> {
         active: usize,
         panes: &'a [PaneView<'a>],
         blink_on: bool,
-        splash: Option<SplashInfo>,
         overlays: FrameOverlays<'a>,
     ) -> Self {
         let colors = Colors::new(theme);
@@ -679,7 +693,6 @@ impl<'a> FrameBuilder<'a> {
             active,
             panes,
             blink_on,
-            splash,
             overlays,
             colors,
             new_hits: Vec::new(),
@@ -875,16 +888,6 @@ impl<'a> FrameBuilder<'a> {
         self.ui.tooltip_rect = None;
         self.ui.grid = None;
 
-        if let Some(splash) = &self.splash {
-            let info = SplashInfo {
-                logo: splash.logo,
-                alpha: splash.alpha,
-            };
-            self.draw_splash(full, &info);
-            self.ui.hits = std::mem::take(&mut self.new_hits);
-            return;
-        }
-
         self.ui_layer = false;
         if self.layout.mobile {
             self.quad(
@@ -919,6 +922,9 @@ impl<'a> FrameBuilder<'a> {
         if self.layout.mobile {
             self.draw_keybar();
         }
+        if let Some(selection) = self.overlays.selection {
+            self.draw_selection_overlay(selection);
+        }
         if let Some(panel) = self.layout.panel {
             self.draw_settings(panel);
         }
@@ -937,6 +943,7 @@ impl<'a> FrameBuilder<'a> {
             self.overlay_layer = false;
         }
         self.draw_tooltip();
+        self.draw_toast();
         self.ui_layer = false;
         // Rounded window outline.
         let border_w = 1.0 * self.s();
@@ -947,66 +954,6 @@ impl<'a> FrameBuilder<'a> {
                 .bordered(border_w, self.colors.window_border),
         );
         self.ui.hits = std::mem::take(&mut self.new_hits);
-    }
-
-    fn draw_splash(&mut self, full: Rect, info: &SplashInfo) {
-        let s = self.s();
-        let c = self.colors;
-        let bg = col(c.bg, info.alpha);
-        self.quad(full.x, full.y, full.w, full.h, bg);
-        // Soft accent halo behind the logo.
-        let halo_w = 340.0 * s;
-        let halo_h = 340.0 * s;
-        let halo_x = full.center_x() - halo_w * 0.5;
-        let halo_y = full.center_y() - 190.0 * s - halo_h * 0.35;
-        self.push_quad(
-            Quad::rect(
-                halo_x,
-                halo_y,
-                halo_w,
-                halo_h,
-                col(c.accent, 0.05 * info.alpha),
-            )
-            .rounded(170.0 * s),
-        );
-        let logo = info.logo;
-        self.scene.images.push(ImageDraw {
-            image_id: LOGO_BIG_ID as u64,
-            x: logo.x,
-            y: logo.y,
-            w: logo.w,
-            h: logo.h,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            alpha: info.alpha,
-            clip: [0.0, 0.0, self.layout.width, self.layout.height],
-        });
-        let title = "Darky";
-        let title_size = 28.0 * s;
-        let title_w = self.measure_w(title, FontFamily::Ui, title_size);
-        let title_y = logo.bottom() + 14.0 * s;
-        self.text(
-            full.center_x() - title_w * 0.5,
-            title_y,
-            title_size,
-            col(c.fg, info.alpha),
-            FontFamily::Ui,
-            title,
-            true,
-            None,
-        );
-        let tag = self.msg().splash_tagline;
-        let tag_size = 12.0 * s;
-        let tag_w = self.measure_w(tag, FontFamily::Ui, tag_size);
-        self.text(
-            full.center_x() - tag_w * 0.5,
-            title_y + 42.0 * s,
-            tag_size,
-            col(c.fg, 0.64 * info.alpha),
-            FontFamily::Ui,
-            tag,
-            false,
-            None,
-        );
     }
 
     fn draw_topbar(&mut self) {
@@ -1273,16 +1220,121 @@ impl<'a> FrameBuilder<'a> {
         }
         self.register(new_rect, HitAction::NewTab, None);
 
+        // Android has no hardware shortcuts, so give touch users direct access
+        // to scrollback search and the command palette in the toolbar.
+        let mut last_icon_x = new_x;
+        if mobile {
+            let btn_gap = 4.0 * s;
+            let search_x = if rtl {
+                last_icon_x + icon_btn + btn_gap
+            } else {
+                last_icon_x - btn_gap - icon_btn
+            };
+            let search_rect = Rect::new(search_x, btn_y, icon_btn, icon_btn);
+            let search_hover = self.hovered(&search_rect);
+            if self.overlays.search.is_some() {
+                self.rounded(
+                    search_rect.x,
+                    search_rect.y,
+                    search_rect.w,
+                    search_rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if search_hover {
+                self.rounded(
+                    search_rect.x,
+                    search_rect.y,
+                    search_rect.w,
+                    search_rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let color = if self.overlays.search.is_some() {
+                col(self.colors.accent, 1.0)
+            } else if search_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            let cx = search_rect.center_x() - 1.5 * s;
+            let cy = search_rect.center_y() - 1.5 * s;
+            let radius = 4.6 * s;
+            self.bordered(
+                cx - radius,
+                cy - radius,
+                radius * 2.0,
+                radius * 2.0,
+                radius,
+                [0.0, 0.0, 0.0, 0.0],
+                1.7 * s,
+                color,
+            );
+            self.line(
+                cx + radius * 0.72,
+                cy + radius * 0.72,
+                cx + radius * 1.75 + 1.6 * s,
+                cy + radius * 1.75 + 1.6 * s,
+                1.7 * s,
+                color,
+            );
+            self.register(search_rect, HitAction::SearchToggle, None);
+            last_icon_x = search_x;
+
+            let palette_x = if rtl {
+                last_icon_x + icon_btn + btn_gap
+            } else {
+                last_icon_x - btn_gap - icon_btn
+            };
+            let palette_rect = Rect::new(palette_x, btn_y, icon_btn, icon_btn);
+            let palette_hover = self.hovered(&palette_rect);
+            if self.overlays.palette.is_some() {
+                self.rounded(
+                    palette_rect.x,
+                    palette_rect.y,
+                    palette_rect.w,
+                    palette_rect.h,
+                    8.0 * s,
+                    self.colors.accent_bg,
+                );
+            } else if palette_hover {
+                self.rounded(
+                    palette_rect.x,
+                    palette_rect.y,
+                    palette_rect.w,
+                    palette_rect.h,
+                    8.0 * s,
+                    self.colors.control_bg_hover,
+                );
+            }
+            let color = if self.overlays.palette.is_some() {
+                col(self.colors.accent, 1.0)
+            } else if palette_hover {
+                col(self.colors.fg, 1.0)
+            } else {
+                self.colors.muted
+            };
+            let lw = 13.0 * s;
+            let lx = palette_rect.center_x() - lw * 0.5;
+            for i in 0..3 {
+                let ly = palette_rect.center_y() - 4.5 * s + i as f32 * 4.5 * s;
+                self.rounded(lx, ly - 1.0 * s, lw, 2.0 * s, 1.0 * s, color);
+            }
+            self.register(palette_rect, HitAction::PaletteToggle, None);
+            last_icon_x = palette_x;
+        }
+
         // Tabs.
         let tabs_left = if rtl {
-            new_x + icon_btn + 8.0 * s
+            last_icon_x + icon_btn + 8.0 * s
         } else {
             ox + margin
         };
         let tabs_right = if rtl {
             ox + w - margin
         } else {
-            new_x - 8.0 * s
+            last_icon_x - 8.0 * s
         };
         let tabs_region = Rect::new(tabs_left, tool_y, (tabs_right - tabs_left).max(0.0), tool_h);
         self.draw_tabs(tabs_region);
@@ -1560,6 +1612,7 @@ impl<'a> FrameBuilder<'a> {
         self.quad(bar.x, bar.y, bar.w, bar.h, col(tool_bg, 1.0));
         self.quad(bar.x, bar.y, bar.w, 1.0 * s, c.control_border);
 
+        let msg = self.msg();
         let keys: [(MobileKey, &str); 11] = [
             (MobileKey::Esc, "Esc"),
             (MobileKey::Ctrl, "Ctrl"),
@@ -1569,8 +1622,8 @@ impl<'a> FrameBuilder<'a> {
             (MobileKey::Up, "\u{2191}"),
             (MobileKey::Down, "\u{2193}"),
             (MobileKey::Right, "\u{2192}"),
-            (MobileKey::Copy, "Copy"),
-            (MobileKey::Paste, "Paste"),
+            (MobileKey::Copy, msg.copy_action),
+            (MobileKey::Paste, msg.paste_action),
             (MobileKey::Keyboard, "Kbd"),
         ];
         let margin = 5.0 * s;
@@ -1704,10 +1757,7 @@ impl<'a> FrameBuilder<'a> {
         let scroll = term.scroll_offset;
         let cursor = term.cursor_position();
         let cursor_color = term.theme_cursor();
-        // Matches the web build's xterm theme: selection is a translucent
-        // cursor-color wash with an explicit selection foreground.
-        let sel_bg = cursor_color;
-        let sel_fg = hex_to_rgb(&self.theme.selection_foreground);
+        let (sel_bg, sel_fg) = selection_colors(self.theme);
 
         // Kitty graphics placements.
         let mut placements: Vec<_> = term.graphics.placements.iter().collect();
@@ -1858,7 +1908,7 @@ impl<'a> FrameBuilder<'a> {
                     self.quad(x, row_y, cw, cell_h, col(bg_rgb, 1.0));
                 }
                 if selected {
-                    self.quad(x, row_y, cw, cell_h, col(sel_bg, 0.32));
+                    self.quad(x, row_y, cw, cell_h, col(sel_bg, 1.0));
                 }
                 // Scrollback search highlights (current match is warmer).
                 if focused && !self.overlays.search_matches.is_empty() {
@@ -2095,6 +2145,236 @@ impl<'a> FrameBuilder<'a> {
                 }
             }
         }
+    }
+
+    fn draw_selection_overlay(&mut self, selection: Selection) {
+        if !self.layout.mobile
+            || self.ui.settings_open
+            || self.overlays.paste_confirm
+            || self.overlays.palette.is_some()
+        {
+            return;
+        }
+        let Some(grid) = self.ui.grid else {
+            return;
+        };
+        if grid.cols == 0 || grid.rows == 0 {
+            return;
+        }
+        let (start, end) = selection.normalized();
+        if start.0 >= grid.rows || end.0 >= grid.rows {
+            return;
+        }
+        let s = self.s();
+        let accent = self.colors.accent;
+        let ox = grid.origin_x;
+        let oy = grid.origin_y;
+        let cw = grid.cell_w;
+        let ch = grid.cell_h;
+        let start_col = start.1.min(grid.cols.saturating_sub(1)) as f32;
+        let end_col = end.1.min(grid.cols.saturating_sub(1)) as f32;
+        let start_cell_x = ox + start_col * cw;
+        let end_cell_x = ox + (end_col + 1.0) * cw;
+        let start_bottom = oy + (start.0 as f32 + 1.0) * ch;
+        let end_bottom = oy + (end.0 as f32 + 1.0) * ch;
+        let radius = 7.0 * s;
+        let stem = 8.0 * s;
+        let margin = radius + 2.0 * s;
+        let clamp_x = |x: f32| {
+            x.clamp(
+                grid.clip.x + margin,
+                (grid.clip.right() - margin).max(grid.clip.x + margin),
+            )
+        };
+        let clamp_y = |y: f32| {
+            y.clamp(
+                grid.clip.y + margin,
+                (grid.clip.bottom() - margin).max(grid.clip.y + margin),
+            )
+        };
+        let start_knob = (clamp_x(start_cell_x), clamp_y(start_bottom + stem));
+        let end_knob = (clamp_x(end_cell_x), clamp_y(end_bottom + stem));
+
+        // Draw the stems first so the round handles sit on top.
+        let stem_w = 2.5 * s;
+        for (cell_bottom, knob) in [(start_bottom, start_knob), (end_bottom, end_knob)] {
+            if knob.1 > cell_bottom + 1.0 {
+                let h = knob.1 - cell_bottom + 0.5 * s;
+                self.quad(
+                    knob.0 - stem_w * 0.5,
+                    cell_bottom - 0.5 * s,
+                    stem_w,
+                    h,
+                    col(accent, 0.95),
+                );
+            }
+        }
+        let hit = radius + 8.0 * s;
+        for (knob, kind) in [
+            (start_knob, SelectionHandle::Start),
+            (end_knob, SelectionHandle::End),
+        ] {
+            self.bordered(
+                knob.0 - radius,
+                knob.1 - radius,
+                radius * 2.0,
+                radius * 2.0,
+                radius,
+                col(accent, 1.0),
+                1.5 * s,
+                col(self.colors.bg, 0.9),
+            );
+            self.register(
+                Rect::new(knob.0 - hit, knob.1 - hit, hit * 2.0, hit * 2.0),
+                HitAction::SelectionHandle(kind),
+                None,
+            );
+        }
+
+        let msg = self.msg();
+        let items: [(&'static str, bool); 2] = if self.layout.rtl {
+            [(msg.select_all, false), (msg.copy_action, true)]
+        } else {
+            [(msg.copy_action, true), (msg.select_all, false)]
+        };
+        let font = 12.0 * s;
+        let pad_x = 14.0 * s;
+        let gap = 4.0 * s;
+        let btn_h = 32.0 * s;
+        let container_pad = 4.0 * s;
+        let widths = [
+            self.measure_w(items[0].0, FontFamily::Ui, font) + 2.0 * pad_x,
+            self.measure_w(items[1].0, FontFamily::Ui, font) + 2.0 * pad_x,
+        ];
+        let tb_w = widths[0] + widths[1] + gap + 2.0 * container_pad;
+        let tb_h = btn_h + 2.0 * container_pad;
+        let min_y = grid.clip.y + 4.0 * s;
+        let max_y = (grid.clip.bottom() - tb_h - 4.0 * s).max(min_y);
+        let sel_top = oy + start.0 as f32 * ch;
+        let sel_bottom = oy + (end.0 as f32 + 1.0) * ch;
+        let above = sel_top - tb_h - 12.0 * s;
+        let below = sel_bottom + 14.0 * s;
+        let ty = if above >= min_y {
+            above.min(max_y).max(min_y)
+        } else if below <= max_y {
+            below.max(min_y)
+        } else {
+            below.clamp(min_y, max_y)
+        };
+        let cx = if start.0 == end.0 {
+            (start_cell_x + end_cell_x) * 0.5
+        } else {
+            grid.clip.center_x()
+        };
+        let tx = (cx - tb_w * 0.5).clamp(
+            grid.clip.x + 6.0 * s,
+            (grid.clip.right() - tb_w - 6.0 * s).max(grid.clip.x + 6.0 * s),
+        );
+        self.bordered(
+            tx,
+            ty,
+            tb_w,
+            tb_h,
+            11.0 * s,
+            col(self.colors.panel_bg, 0.98),
+            1.0 * s,
+            self.colors.control_border,
+        );
+        let mut bx = tx + container_pad;
+        for (index, (label, is_copy)) in items.iter().enumerate() {
+            let rect = Rect::new(bx, ty + container_pad, widths[index], btn_h);
+            let hovered = self.hovered(&rect);
+            let fill = if *is_copy {
+                if hovered {
+                    col(accent, 0.30)
+                } else {
+                    col(accent, 0.20)
+                }
+            } else if hovered {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            };
+            self.rounded(rect.x, rect.y, rect.w, rect.h, 8.0 * s, fill);
+            let text_color = if *is_copy {
+                col(accent, 1.0)
+            } else {
+                col(self.colors.fg, 0.95)
+            };
+            let tw = self.measure_w(label, FontFamily::Ui, font);
+            let line_h = font * 1.35;
+            self.text(
+                rect.x + (rect.w - tw) * 0.5,
+                rect.y + (rect.h - line_h) * 0.5,
+                font,
+                text_color,
+                FontFamily::Ui,
+                label,
+                *is_copy,
+                None,
+            );
+            let action = if *is_copy {
+                HitAction::CopySelection
+            } else {
+                HitAction::SelectAll
+            };
+            self.register(rect, action, None);
+            bx += widths[index] + gap;
+        }
+    }
+
+    fn draw_toast(&mut self) {
+        let Some((text, is_error)) = self.ui.toast.clone() else {
+            return;
+        };
+        let s = self.s();
+        let font = 12.5 * s;
+        let max_w = (self.layout.width - 32.0 * s).max(80.0);
+        let shown = self.elide(&text, FontFamily::Ui, font, max_w);
+        let tw = self.measure_w(&shown, FontFamily::Ui, font);
+        let pad_x = 16.0 * s;
+        let h = 36.0 * s;
+        let w = (tw + 2.0 * pad_x)
+            .min(self.layout.width - 16.0 * s)
+            .max(48.0 * s);
+        let x = (self.layout.width - w) * 0.5;
+        let bottom_limit = if self.layout.mobile {
+            self.layout.keybar.y
+        } else {
+            self.layout.height
+        };
+        let y = (bottom_limit - h - 14.0 * s).max(self.layout.insets.top + 8.0 * s);
+        let border = if is_error {
+            [0.95, 0.45, 0.45, 0.85]
+        } else {
+            self.colors.control_border
+        };
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            10.0 * s,
+            col(self.colors.panel_bg, 0.98),
+            1.0 * s,
+            border,
+        );
+        let color = if is_error {
+            [1.0, 0.68, 0.68, 1.0]
+        } else {
+            col(self.colors.fg, 0.96)
+        };
+        let line_h = font * 1.35;
+        self.text(
+            x + (w - tw) * 0.5,
+            y + (h - line_h) * 0.5,
+            font,
+            color,
+            FontFamily::Ui,
+            &shown,
+            false,
+            Some((x + 8.0 * s, y, x + w - 8.0 * s, y + h)),
+        );
     }
 
     fn draw_split_handles(&mut self) {
@@ -2751,67 +3031,69 @@ impl<'a> FrameBuilder<'a> {
         y += 18.0 * s;
         let row_h = 32.0 * s;
         let label_w = 120.0 * s;
-        let font_label = msg.font_family;
-        self.row_label(
-            y, label_x, rtl, font_label, body_size, fg, small_size, clip, row_h,
-        );
-        let btn_w = (inner_w - label_w).max(80.0 * s);
-        let btn_x = if rtl {
-            inner_x
-        } else {
-            inner_x + inner_w - btn_w
-        };
-        let ff_rect = Rect::new(btn_x, y, btn_w, row_h);
-        let ff_raw = if self.config.font_family == "monospace" {
-            msg.font_system.to_string()
-        } else {
-            self.config.font_family.clone()
-        };
-        let ff_text = self.elide(
-            &ff_raw,
-            FontFamily::Ui,
-            11.0 * s,
-            (btn_w - 34.0 * s).max(10.0),
-        );
-        let ff_hover = self.hovered(&ff_rect);
-        self.bordered(
-            ff_rect.x,
-            ff_rect.y,
-            ff_rect.w,
-            ff_rect.h,
-            8.0 * s,
-            if ff_hover {
-                self.colors.control_bg_hover
+        if !cfg!(target_os = "android") {
+            let font_label = msg.font_family;
+            self.row_label(
+                y, label_x, rtl, font_label, body_size, fg, small_size, clip, row_h,
+            );
+            let btn_w = (inner_w - label_w).max(80.0 * s);
+            let btn_x = if rtl {
+                inner_x
             } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            self.colors.control_border,
-        );
-        let ff_inner = ff_rect.inset(9.0 * s, 0.0);
-        let ff_clip = ff_rect.inset(4.0 * s, 0.0);
-        self.text_aligned(
-            ff_inner,
-            &ff_text,
-            11.0 * s,
-            fg,
-            FontFamily::Ui,
-            false,
-            if rtl { Align::End } else { Align::Start },
-            Some(ff_clip.tuple()),
-        );
-        self.text_aligned(
-            ff_rect,
-            "▾",
-            10.0 * s,
-            muted,
-            FontFamily::Ui,
-            false,
-            if rtl { Align::Start } else { Align::End },
-            Some(ff_clip.tuple()),
-        );
-        self.register(ff_rect, HitAction::FontFamily, Some(clip));
-        y += row_h + 6.0 * s;
+                inner_x + inner_w - btn_w
+            };
+            let ff_rect = Rect::new(btn_x, y, btn_w, row_h);
+            let ff_raw = if self.config.font_family == "monospace" {
+                msg.font_system.to_string()
+            } else {
+                self.config.font_family.clone()
+            };
+            let ff_text = self.elide(
+                &ff_raw,
+                FontFamily::Ui,
+                11.0 * s,
+                (btn_w - 34.0 * s).max(10.0),
+            );
+            let ff_hover = self.hovered(&ff_rect);
+            self.bordered(
+                ff_rect.x,
+                ff_rect.y,
+                ff_rect.w,
+                ff_rect.h,
+                8.0 * s,
+                if ff_hover {
+                    self.colors.control_bg_hover
+                } else {
+                    self.colors.control_bg
+                },
+                1.0 * s,
+                self.colors.control_border,
+            );
+            let ff_inner = ff_rect.inset(9.0 * s, 0.0);
+            let ff_clip = ff_rect.inset(4.0 * s, 0.0);
+            self.text_aligned(
+                ff_inner,
+                &ff_text,
+                11.0 * s,
+                fg,
+                FontFamily::Ui,
+                false,
+                if rtl { Align::End } else { Align::Start },
+                Some(ff_clip.tuple()),
+            );
+            self.text_aligned(
+                ff_rect,
+                "▾",
+                10.0 * s,
+                muted,
+                FontFamily::Ui,
+                false,
+                if rtl { Align::Start } else { Align::End },
+                Some(ff_clip.tuple()),
+            );
+            self.register(ff_rect, HitAction::FontFamily, Some(clip));
+            y += row_h + 6.0 * s;
+        }
 
         self.slider(
             &mut y,
@@ -2950,6 +3232,7 @@ impl<'a> FrameBuilder<'a> {
         y += 18.0 * s;
         let starship_btn = Rect::new(inner_x, y, inner_w, btn_h);
         let starship_open = self.ui.starship_menu_open;
+        let starship_menu = Some((starship_btn, starship_open));
         self.draw_select_button(
             starship_btn,
             &starship_label,
@@ -2976,88 +3259,88 @@ impl<'a> FrameBuilder<'a> {
         y += small_size * 1.35 + 14.0 * s;
         y = self.section_divider(y, 12.0 * s, inner_x, inner_w, s);
 
-        // ── Startup splash toggle ───────────────────
-        let toggle_rect = Rect::new(inner_x, y, inner_w, row_h);
-        let toggle_hover = self.hovered(&toggle_rect);
-        if toggle_hover {
+        // ── Restore previous session toggle ──────────
+        let restore_rect = Rect::new(inner_x, y, inner_w, row_h);
+        let restore_hover = self.hovered(&restore_rect);
+        if restore_hover {
             self.rounded(
-                toggle_rect.x,
-                toggle_rect.y,
-                toggle_rect.w,
-                toggle_rect.h,
+                restore_rect.x,
+                restore_rect.y,
+                restore_rect.w,
+                restore_rect.h,
                 7.0 * s,
                 self.colors.control_bg_hover,
             );
         }
-        let splash_on = self.config.show_splash;
+        let restore_on = self.config.restore_session;
         self.row_label(
             y,
             label_x,
             rtl,
-            msg.show_splash,
+            msg.restore_session,
             body_size,
             fg,
             small_size,
             clip,
             row_h,
         );
-        let sw_w = 36.0 * s;
-        let sw_h = 20.0 * s;
-        let sw_x = if rtl {
+        let restore_sw_w = 36.0 * s;
+        let restore_sw_h = 20.0 * s;
+        let restore_sw_x = if rtl {
             inner_x
         } else {
-            inner_x + inner_w - sw_w
+            inner_x + inner_w - restore_sw_w
         };
-        let sw_y = y + (row_h - sw_h) * 0.5;
-        let sw_bg = if splash_on {
+        let restore_sw_y = y + (row_h - restore_sw_h) * 0.5;
+        let restore_sw_bg = if restore_on {
             col(accent, 0.85)
         } else {
             self.colors.control_bg
         };
         self.bordered(
-            sw_x,
-            sw_y,
-            sw_w,
-            sw_h,
+            restore_sw_x,
+            restore_sw_y,
+            restore_sw_w,
+            restore_sw_h,
             10.0 * s,
-            sw_bg,
+            restore_sw_bg,
             1.0 * s,
-            if splash_on {
+            if restore_on {
                 col(accent, 0.9)
             } else {
                 self.colors.control_border
             },
         );
-        let knob = 14.0 * s;
-        let knob_x = if splash_on {
-            sw_x + sw_w - knob - 3.0 * s
+        let restore_knob = 14.0 * s;
+        let restore_knob_x = if restore_on {
+            restore_sw_x + restore_sw_w - restore_knob - 3.0 * s
         } else {
-            sw_x + 3.0 * s
+            restore_sw_x + 3.0 * s
         };
         self.rounded(
-            knob_x,
-            sw_y + 3.0 * s,
-            knob,
-            knob,
-            knob * 0.5,
+            restore_knob_x,
+            restore_sw_y + 3.0 * s,
+            restore_knob,
+            restore_knob,
+            restore_knob * 0.5,
             col([255, 255, 255], 0.95),
         );
-        self.register(toggle_rect, HitAction::SplashToggle, Some(clip));
+        self.register(restore_rect, HitAction::RestoreSessionToggle, Some(clip));
         y += row_h + 2.0 * s;
-        let splash_hint = msg.show_splash_hint;
-        let splash_hint_w = self.measure_w(splash_hint, FontFamily::Ui, small_size);
-        let splash_hint_x = if rtl {
-            label_x - splash_hint_w
+        let restore_hint = msg.restore_session_hint;
+        let restore_hint_w = self.measure_w(restore_hint, FontFamily::Ui, small_size);
+        let restore_hint_x = if rtl {
+            label_x - restore_hint_w
         } else {
             inner_x
         };
         self.text(
-            splash_hint_x,
+            restore_hint_x,
             y,
             small_size,
             muted,
             FontFamily::Ui,
-            splash_hint,
+            restore_hint,
             false,
             Some(clip.tuple()),
         );
@@ -3288,9 +3571,11 @@ impl<'a> FrameBuilder<'a> {
             let selected = self.config.theme.clone();
             self.draw_dropdown_menu(theme_btn, &theme_items, &selected, body, true);
         }
-        if starship_open {
-            let selected = self.config.starship_theme.clone();
-            self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
+        if let Some((starship_btn, starship_open)) = starship_menu {
+            if starship_open {
+                let selected = self.config.starship_theme.clone();
+                self.draw_dropdown_menu(starship_btn, &starship_items, &selected, body, false);
+            }
         }
         self.overlay_layer = false;
     }
@@ -4013,6 +4298,18 @@ mod tests {
         let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
         assert_eq!(clamped.y, tiny.y + 4.0);
         assert_eq!(clamped.x, button.x);
+    }
+
+    #[test]
+    fn selection_uses_theme_selection_palette() {
+        let presets = darky_render::presets();
+        for id in ["blue", "blue-light", "purple"] {
+            let theme = presets.themes.get(id).expect("theme");
+            let (bg, fg) = selection_colors(theme);
+            assert_eq!(bg, hex_to_rgb(&theme.selection_background));
+            assert_eq!(fg, hex_to_rgb(&theme.selection_foreground));
+            assert_ne!(bg, hex_to_rgb(&theme.cursor));
+        }
     }
 
     #[test]
