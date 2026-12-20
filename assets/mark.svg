@@ -1,43 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs>
-    <linearGradient id="tile" x1="0.1" y1="0" x2="0.9" y2="1">
-      <stop offset="0%" stop-color="#1E3157"/>
-      <stop offset="50%" stop-color="#121F3A"/>
-      <stop offset="100%" stop-color="#070D1A"/>
-    </linearGradient>
-    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.05"/>
-      <stop offset="100%" stop-color="#7DB2FF" stop-opacity="0.28"/>
-    </linearGradient>
-    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1B3057"/>
-      <stop offset="100%" stop-color="#0A1529"/>
-    </linearGradient>
-    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#E4EFFF"/>
-      <stop offset="100%" stop-color="#6E9BF2"/>
-    </linearGradient>
-    <linearGradient id="bat" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#F4F8FF"/>
-      <stop offset="45%" stop-color="#BFD9FF"/>
-      <stop offset="100%" stop-color="#6E9BF2"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#7DB2FF" stop-opacity="0.34"/>
-      <stop offset="60%" stop-color="#7DB2FF" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#7DB2FF" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect x="8" y="8" width="496" height="496" rx="116" fill="url(#tile)"/>
-  <rect x="8" y="8" width="496" height="496" rx="116" fill="none" stroke="url(#edge)" stroke-width="3"/>
-  <rect x="64" y="84" width="384" height="344" rx="46" fill="url(#screen)" stroke="url(#frame)" stroke-width="14"/>
-  <ellipse cx="256" cy="266" rx="150" ry="110" fill="url(#glow)"/>
-  <path d="M 256 226 C 268 210 280 194 292 174 C 300 190 305 216 306 242 C 344 232 388 220 420 190 Q 406 238 384 286 Q 370 256 354 250 Q 343 276 333 306 Q 320 278 304 272 Q 296 292 288 318 Q 276 294 268 288 Q 262 318 256 350 Q 250 318 244 288 Q 236 294 224 318 Q 216 292 208 272 Q 192 278 179 306 Q 169 276 158 250 Q 142 256 128 286 Q 106 238 92 190 C 124 220 168 232 206 242 C 207 216 212 190 220 174 C 232 194 244 210 256 226 Z" fill="url(#bat)"/>
-  <g fill="#0D1A33" fill-opacity="0.72">
-    <ellipse cx="241" cy="242" rx="5" ry="3.6" transform="rotate(-14 241 242)"/>
-    <ellipse cx="271" cy="242" rx="5" ry="3.6" transform="rotate(14 271 242)"/>
-  </g>
-  <path d="M188 374 L203 386 L188 398" fill="none" stroke="#7DB2FF" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="214" y="393" width="30" height="10" rx="5" fill="#B8D5FF"/>
+  <rect x="8" y="8" width="496" height="496" rx="116" fill="#0D0E12"/>
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M 122.50 261.12 L 135.04 256.00 L 146.56 253.95 L 152.45 253.95 L 158.34 254.72 L 167.81 257.79 L 172.16 260.10 L 176.51 263.17 L 182.91 269.82 L 185.73 273.92 L 188.29 278.78 L 190.59 284.93 L 191.10 287.74 L 196.74 285.18 L 202.62 283.39 L 207.74 282.62 L 212.61 282.62 L 222.34 284.67 L 228.48 287.49 L 232.83 290.30 L 236.42 293.12 L 241.54 298.24 L 245.63 303.36 L 251.52 313.09 L 255.87 323.58 L 261.25 311.55 L 265.86 304.13 L 270.46 298.24 L 275.33 293.38 L 280.19 289.54 L 283.01 287.74 L 289.66 284.67 L 294.02 283.39 L 299.14 282.62 L 304.26 282.62 L 310.40 283.65 L 320.64 287.74 L 323.46 279.30 L 326.53 273.41 L 330.11 268.54 L 337.54 261.63 L 345.22 257.28 L 354.94 254.46 L 364.93 253.95 L 375.94 255.74 L 383.36 258.30 L 389.25 261.12 L 389.25 260.35 L 385.15 249.09 L 379.26 237.57 L 372.35 227.33 L 365.18 218.88 L 353.92 208.38 L 341.89 199.94 L 330.88 194.05 L 322.43 190.46 L 315.26 188.16 L 317.57 194.82 L 318.34 199.68 L 318.08 206.34 L 316.29 212.48 L 313.98 216.83 L 309.89 222.21 L 304.77 226.82 L 299.14 230.40 L 289.41 234.50 L 283.26 236.03 L 277.12 236.80 L 275.58 231.42 L 270.98 208.64 L 264.06 221.70 L 257.66 220.67 L 251.52 220.93 L 247.94 221.70 L 241.02 208.64 L 235.39 235.78 L 234.62 236.80 L 225.41 235.26 L 215.94 231.94 L 211.84 229.89 L 206.21 226.05 L 200.06 219.90 L 197.76 216.58 L 195.46 211.97 L 193.66 204.80 L 193.92 196.86 L 194.69 193.54 L 196.74 188.42 L 196.22 188.16 L 184.45 192.51 L 173.18 198.14 L 161.41 205.82 L 151.94 213.76 L 141.70 224.77 L 134.02 235.52 L 126.85 249.09 Z M 255.62 270.34 L 272.51 270.08 L 273.02 270.59 L 273.02 273.92 L 272.51 274.43 L 255.87 274.43 Z M 242.05 249.86 L 254.34 261.89 L 254.34 262.40 L 242.30 274.43 L 241.79 274.43 L 238.98 271.36 L 248.19 262.14 L 239.23 253.18 L 239.23 252.67 Z"/>
 </svg>

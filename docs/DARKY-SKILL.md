@@ -229,11 +229,11 @@ Darky/
   explicit modes only request a redraw). The mode is independent of the
   colour dropdown, which shows six families resolved to the current
   brightness with live swatches.
-- **Logo:** `assets/icon.svg` is a minimal terminal frame without traffic
-  light dots, enclosing the origami bat mark, prompt chevron and underscore.
-  The same SVG is copied to `assets/mark.svg`; `scripts/gen-icons.py`
-  rasterizes it with PySide6 `QSvgRenderer` into 16–512 px PNGs used by the
-  dock/window icon and the 20 px title-bar brand.
+- **Logo:** `assets/icon.svg` is a flat dark rounded tile with the white bat
+  silhouette and black `>_` prompt cutout. The same SVG is copied to
+  `assets/mark.svg`; `scripts/gen-icons.py` rasterizes it with PySide6
+  `QSvgRenderer` into 16–512 px PNGs used by the dock/window icon and the
+  20 px title-bar brand.
 - **Settings panel:** mode segments, colour and Starship dropdowns
   rendered last in the overlay layer with a background no-op hit box; shell
   selection validates bash/zsh/fish, shows a permission modal when missing
