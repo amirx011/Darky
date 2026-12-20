@@ -11,7 +11,6 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
@@ -45,86 +44,6 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
         .unwrap_or(false)
-}
-
-fn guest_bin_path(name: &str) -> PathBuf {
-    PathBuf::from(format!("{}/bin/{name}", darky_core::pty::GUEST_PREFIX))
-}
-
-fn guest_shell_path(shell_id: &str) -> Option<PathBuf> {
-    if !SHELL_IDS.contains(&shell_id) {
-        return None;
-    }
-    for guest in [
-        format!("{}/bin/{shell_id}", darky_core::pty::GUEST_PREFIX),
-        format!("/bin/{shell_id}"),
-    ] {
-        if is_executable(&darky_core::pty::guest_to_host(&guest)) {
-            return Some(PathBuf::from(guest));
-        }
-    }
-    None
-}
-
-static APT_LISTS_UPDATED: AtomicBool = AtomicBool::new(false);
-
-/// Run `apt-get update` at most once per app install session before
-/// installing packages with `--no-install-recommends`.
-fn android_guest_apt_install(package: &str) -> Result<(), String> {
-    if package.is_empty() || package.starts_with('-') || package.contains('/') {
-        return Err(format!("invalid package name: {package}"));
-    }
-    let env = guest_bin_path("env");
-    let apt = guest_bin_path("apt-get");
-    if !APT_LISTS_UPDATED.load(Ordering::SeqCst) {
-        let update = darky_core::pty::run_android_guest(&[
-            env.to_string_lossy().into_owned(),
-            "DEBIAN_FRONTEND=noninteractive".to_string(),
-            apt.to_string_lossy().into_owned(),
-            "update".to_string(),
-        ])?;
-        if !update.status.success() {
-            return Err(short_error(&update));
-        }
-        APT_LISTS_UPDATED.store(true, Ordering::SeqCst);
-    }
-    let output = darky_core::pty::run_android_guest(&[
-        env.to_string_lossy().into_owned(),
-        "DEBIAN_FRONTEND=noninteractive".to_string(),
-        apt.to_string_lossy().into_owned(),
-        "install".to_string(),
-        "-y".to_string(),
-        "--no-install-recommends".to_string(),
-        package.to_string(),
-    ])?;
-    if !output.status.success() {
-        return Err(short_error(&output));
-    }
-    Ok(())
-}
-
-/// Debian's zsh package creates `/etc/zsh/zshrc`; append the Darky hook
-/// include after installation so OSC 7 works without re-extracting rootfs.
-fn ensure_guest_zsh_osc7() -> Result<(), String> {
-    if !darky_core::pty::android_guest_active() {
-        return Ok(());
-    }
-    let zshrc = darky_core::pty::guest_to_host("/etc/zsh/zshrc");
-    if !zshrc.is_file() {
-        return Ok(());
-    }
-    let mut text = fs::read_to_string(&zshrc)
-        .map_err(|err| format!("could not read /etc/zsh/zshrc: {err}"))?;
-    if text.contains("Darky shell integration") || text.contains("00-darky-osc7.zsh") {
-        return Ok(());
-    }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(
-        "# Darky shell integration: 00-darky-osc7.zsh\nfor __darky_hook in /etc/zsh/zshrc.d/*.zsh; do\n  [ -r \"$__darky_hook\" ] && source \"$__darky_hook\"\ndone\nunset __darky_hook\n",
-    );
-    fs::write(&zshrc, text).map_err(|err| format!("could not update /etc/zsh/zshrc: {err}"))
 }
 
 /// Search `PATH` (plus optional extra directories) for an executable.
@@ -170,9 +89,6 @@ pub fn find_in_env(binary: &str) -> Option<PathBuf> {
 pub fn find_shell(shell_id: &str) -> Option<PathBuf> {
     if !SHELL_IDS.contains(&shell_id) {
         return None;
-    }
-    if darky_core::pty::android_guest_active() {
-        return guest_shell_path(shell_id);
     }
     find_in_env(shell_id)
 }
@@ -294,11 +210,6 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub fn starship_config_path() -> PathBuf {
-    if darky_core::pty::android_guest_active() {
-        if let Ok(home) = home_dir() {
-            return home.join(".config/starship.toml");
-        }
-    }
     app_config::config_base().join("starship.toml")
 }
 
@@ -432,9 +343,7 @@ pub fn enable_starship_for_shells(
         return Err("no supported shell found for Starship init".to_string());
     }
     let actual_home = home_dir().ok();
-    let config_base = if darky_core::pty::android_guest_active() {
-        home.join(".config")
-    } else if actual_home.as_deref() == Some(home) {
+    let config_base = if actual_home.as_deref() == Some(home) {
         app_config::config_base()
     } else {
         home.join(".config")
@@ -450,55 +359,10 @@ pub fn enable_starship_for_shells(
     Ok(changed)
 }
 
-fn android_guest_default_shell() -> Option<PathBuf> {
-    if !darky_core::pty::android_guest_active() {
-        return None;
-    }
-    let home = home_dir().ok()?;
-    let link = home.join(".config/darky/shell");
-    if let Ok(target) = fs::read_link(&link) {
-        if shell_id_from_path(&target.to_string_lossy()).is_some() {
-            let text = target.to_string_lossy().into_owned();
-            if darky_core::pty::guest_to_host(&text).is_file() {
-                return Some(PathBuf::from(text));
-            }
-            if let Some(name) = target.file_name().and_then(|name| name.to_str()) {
-                for guest in [
-                    format!("{}/bin/{name}", darky_core::pty::GUEST_PREFIX),
-                    format!("/bin/{name}"),
-                ] {
-                    if darky_core::pty::guest_to_host(&guest).is_file() {
-                        return Some(PathBuf::from(guest));
-                    }
-                }
-            }
-        }
-    }
-    for name in ["bash", "sh"] {
-        for guest in [
-            format!("{}/bin/{name}", darky_core::pty::GUEST_PREFIX),
-            format!("/bin/{name}"),
-        ] {
-            if darky_core::pty::guest_to_host(&guest).is_file() {
-                return Some(PathBuf::from(guest));
-            }
-        }
-    }
-    None
-}
-
 pub fn enable_starship_prompt(configured_shell: &str) -> Result<Vec<PathBuf>, String> {
     let home = home_dir()?;
-    let configured =
-        if configured_shell.trim().is_empty() && darky_core::pty::android_guest_active() {
-            android_guest_default_shell()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else {
-            configured_shell.to_string()
-        };
     let login = std::env::var("SHELL").ok();
-    enable_starship_for_shells(&configured, login.as_deref(), &home)
+    enable_starship_for_shells(configured_shell, login.as_deref(), &home)
 }
 
 /// Locate the Starship binary on PATH, in common system dirs, or in
@@ -512,19 +376,6 @@ pub fn find_starship_in(path_env: Option<&str>, home: Option<&Path>) -> Option<P
 }
 
 pub fn find_starship() -> Option<PathBuf> {
-    if darky_core::pty::android_guest_active() {
-        for guest in [
-            format!("{}/.local/bin/starship", darky_core::pty::GUEST_HOME),
-            format!("{}/bin/starship", darky_core::pty::GUEST_PREFIX),
-            "/usr/local/bin/starship".to_string(),
-        ] {
-            let host = darky_core::pty::guest_to_host(&guest);
-            if is_executable(&host) {
-                return Some(PathBuf::from(guest));
-            }
-        }
-        return None;
-    }
     let path_env = std::env::var("PATH").ok();
     let home = home_dir().ok();
     find_starship_in(path_env.as_deref(), home.as_deref())
@@ -544,35 +395,6 @@ pub fn starship_release_url(machine: &str) -> Option<String> {
     Some(format!(
         "https://github.com/starship/starship/releases/latest/download/starship-{arch}.tar.gz"
     ))
-}
-
-pub const STARSHIP_PINNED_VERSION: &str = "1.28.0";
-const STARSHIP_PINNED_AARCH64_ASSET: &str = "aarch64-unknown-linux-musl";
-const STARSHIP_PINNED_AARCH64_SHA256: &str =
-    "d29296faadd11db877086492dca0a3e8bb042ddaf9c3501323102a35ea20a499";
-const STARSHIP_PINNED_X86_64_ASSET: &str = "x86_64-unknown-linux-musl";
-const STARSHIP_PINNED_X86_64_SHA256: &str =
-    "fbb1a6b10f148b0cc7a174601430d0f29b80df2a115f2ab2cfc3b1c744df0e04";
-
-fn starship_pinned_url(asset: &str) -> String {
-    format!(
-        "https://github.com/starship/starship/releases/download/v{STARSHIP_PINNED_VERSION}/starship-{asset}.tar.gz"
-    )
-}
-
-/// Pinned official Starship release for the Android guest architectures.
-pub fn starship_pinned_release(machine: &str) -> Option<(String, &'static str)> {
-    match machine.trim() {
-        "aarch64" | "arm64" => Some((
-            starship_pinned_url(STARSHIP_PINNED_AARCH64_ASSET),
-            STARSHIP_PINNED_AARCH64_SHA256,
-        )),
-        "x86_64" | "amd64" => Some((
-            starship_pinned_url(STARSHIP_PINNED_X86_64_ASSET),
-            STARSHIP_PINNED_X86_64_SHA256,
-        )),
-        _ => None,
-    }
 }
 
 /// Create a private (0700) staging directory under `~/.cache/darky` instead
@@ -602,9 +424,6 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
         return Ok(existing);
     }
     let home = home_dir()?;
-    if darky_core::pty::android_guest_active() {
-        return install_starship_android_guest(&home);
-    }
     let machine = Command::new("uname")
         .arg("-m")
         .output()
@@ -679,117 +498,6 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
         Ok(dest)
     })();
     let _ = fs::remove_dir_all(&tmp);
-    result
-}
-
-/// Install the pinned official Starship release into the guest-visible
-/// `$HOME/.local/bin/starship` using the guest's curl/tar/sha256sum. The
-/// binary is downloaded and verified inside proot, then copied atomically
-/// into the host home bind.
-fn install_starship_android_guest(home: &Path) -> Result<PathBuf, String> {
-    let machine = std::env::consts::ARCH;
-    let (url, expected_sha) = starship_pinned_release(machine)
-        .ok_or_else(|| format!("unsupported architecture for Starship: {machine}"))?;
-    let tmp_host = private_staging_dir("starship")?;
-    let guest_tmp = darky_core::pty::host_to_guest(&tmp_host);
-    if !guest_tmp.starts_with('/') {
-        let _ = fs::remove_dir_all(&tmp_host);
-        return Err("could not map Starship staging directory into the guest".to_string());
-    }
-    let guest_archive = format!("{guest_tmp}/starship.tar.gz");
-    let guest_binary = format!("{guest_tmp}/starship");
-    let result = (|| -> Result<PathBuf, String> {
-        let curl = guest_bin_path("curl");
-        let download = darky_core::pty::run_android_guest(&[
-            curl.to_string_lossy().into_owned(),
-            "-fsSL".to_string(),
-            "--connect-timeout".to_string(),
-            "20".to_string(),
-            "--max-time".to_string(),
-            "180".to_string(),
-            url.clone(),
-            "-o".to_string(),
-            guest_archive.clone(),
-        ])?;
-        if !download.status.success() {
-            return Err(format!(
-                "could not download Starship: {}",
-                short_error(&download)
-            ));
-        }
-
-        let sha256sum = guest_bin_path("sha256sum");
-        let checksum = darky_core::pty::run_android_guest(&[
-            sha256sum.to_string_lossy().into_owned(),
-            guest_archive.clone(),
-        ])?;
-        if !checksum.status.success() {
-            return Err(format!(
-                "could not checksum Starship: {}",
-                short_error(&checksum)
-            ));
-        }
-        let actual_sha = String::from_utf8_lossy(&checksum.stdout)
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if actual_sha != expected_sha.to_ascii_lowercase() {
-            return Err(format!(
-                "Starship checksum mismatch: expected {expected_sha}, got {actual_sha}"
-            ));
-        }
-
-        let tar = guest_bin_path("tar");
-        let unpack = darky_core::pty::run_android_guest(&[
-            tar.to_string_lossy().into_owned(),
-            "-xzf".to_string(),
-            guest_archive.clone(),
-            "-C".to_string(),
-            guest_tmp.clone(),
-        ])?;
-        if !unpack.status.success() {
-            return Err(format!(
-                "could not unpack Starship: {}",
-                short_error(&unpack)
-            ));
-        }
-        let source = tmp_host.join("starship");
-        let metadata = fs::symlink_metadata(&source)
-            .map_err(|err| format!("the Starship archive did not contain a binary: {err}"))?;
-        if !metadata.file_type().is_file() {
-            return Err("the Starship archive entry is not a regular binary".to_string());
-        }
-
-        let check =
-            darky_core::pty::run_android_guest(&[guest_binary.clone(), "--version".to_string()])?;
-        if !check.status.success() {
-            return Err(format!("Starship did not start: {}", short_error(&check)));
-        }
-
-        let dest = home.join(".local/bin/starship");
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
-        }
-        let staged = dest.with_file_name(format!(".starship.{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&staged);
-        let staged_result = (|| -> Result<(), String> {
-            fs::copy(&source, &staged)
-                .map_err(|err| format!("could not write {}: {err}", staged.display()))?;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-                .map_err(|err| format!("could not mark {} executable: {err}", staged.display()))?;
-            fs::rename(&staged, &dest)
-                .map_err(|err| format!("could not install {}: {err}", dest.display()))?;
-            Ok(())
-        })();
-        if let Err(err) = staged_result {
-            let _ = fs::remove_file(&staged);
-            return Err(err);
-        }
-        Ok(dest)
-    })();
-    let _ = fs::remove_dir_all(&tmp_host);
     result
 }
 
@@ -942,14 +650,6 @@ fn short_error(output: &std::process::Output) -> String {
 pub fn install_shell(shell: &str) -> Result<PathBuf, String> {
     if !SHELL_IDS.contains(&shell) {
         return Err(format!("unsupported shell: {shell}"));
-    }
-    if darky_core::pty::android_guest_active() {
-        android_guest_apt_install(shell)?;
-        if shell == "zsh" {
-            ensure_guest_zsh_osc7()?;
-        }
-        return find_shell(shell)
-            .ok_or_else(|| format!("{shell} was installed but could not be found"));
     }
     let mut cmd = shell_install_command(shell)?;
     let output = cmd
@@ -1165,26 +865,6 @@ mod tests {
         assert!(changed.is_empty());
         assert!(enable_starship_for_shells("", None, &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn starship_pinned_release_has_verified_guest_checksums() {
-        let (arm_url, arm_sha) = starship_pinned_release("aarch64").unwrap();
-        assert_eq!(
-            arm_url,
-            "https://github.com/starship/starship/releases/download/v1.28.0/starship-aarch64-unknown-linux-musl.tar.gz"
-        );
-        assert_eq!(arm_sha.len(), 64);
-        assert!(arm_sha.starts_with("d29296fa"));
-        let (x86_url, x86_sha) = starship_pinned_release("x86_64").unwrap();
-        assert_eq!(
-            x86_url,
-            "https://github.com/starship/starship/releases/download/v1.28.0/starship-x86_64-unknown-linux-musl.tar.gz"
-        );
-        assert_eq!(x86_sha.len(), 64);
-        assert!(x86_sha.starts_with("fbb1a6b1"));
-        assert!(starship_pinned_release("riscv64").is_none());
-        assert_eq!(starship_pinned_release("arm64"), Some((arm_url, arm_sha)));
     }
 
     #[test]

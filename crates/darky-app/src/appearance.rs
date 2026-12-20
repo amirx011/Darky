@@ -1,5 +1,3 @@
-#![cfg_attr(target_os = "android", allow(dead_code, unused_imports))]
-
 //! Detect the desktop's light/dark colour-scheme preference.
 //!
 //! The XDG desktop portal is the primary source; gsettings and KDE's
@@ -131,18 +129,10 @@ fn kde_prefers_light() -> Option<bool> {
 
 /// Whether the desktop currently prefers a light colour scheme.
 /// `None` means the preference is unknown; callers fall back to dark.
-#[cfg(not(target_os = "android"))]
 pub fn detect_system_light() -> Option<bool> {
     portal_prefers_light()
         .or_else(gsettings_prefers_light)
         .or_else(kde_prefers_light)
-}
-
-/// Background watcher that reports changes of the desktop's colour scheme.
-/// Android has no XDG portal; dark is the default until a system signal is wired.
-#[cfg(target_os = "android")]
-pub fn detect_system_light() -> Option<bool> {
-    None
 }
 
 pub struct SystemAppearance {
@@ -150,7 +140,6 @@ pub struct SystemAppearance {
 }
 
 impl SystemAppearance {
-    #[cfg(not(target_os = "android"))]
     pub fn start(poll: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -168,12 +157,6 @@ impl SystemAppearance {
                     }
                 }
             });
-        Self { rx }
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn start(_poll: Duration) -> Self {
-        let (_tx, rx) = mpsc::channel();
         Self { rx }
     }
 

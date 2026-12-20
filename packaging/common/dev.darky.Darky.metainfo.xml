@@ -36,7 +36,7 @@
   <releases>
     <release version="0.4.0" date="2026-12-20">
       <description>
-        <p>Twelve colour palettes across six colour families with Light, Dark and Follow system appearance modes, Breeze vector window controls, a unified logo and native packages for every supported Linux format. Android now boots a bundled Debian 13 (trixie) minimal userland through proot with a pinned runtime, a static native guest helper, Debian apt shell installs and official Starship. Linux packages and desktop behaviour are unchanged; repository history was rewritten and existing clones should be re-cloned or reset.</p>
+        <p>Twelve colour palettes across six colour families with Light, Dark and Follow system appearance modes, Breeze vector window controls, a unified logo and native packages for every supported Linux format.</p>
       </description>
     </release>
   </releases>

@@ -1,34 +1,11 @@
 //! Darky — native GPU terminal app (winit + wgpu + darky-term).
 
-#[cfg(target_os = "android")]
-mod android;
 mod appearance;
 mod i18n;
 mod integrations;
 mod ui;
 
-#[cfg(not(target_os = "android"))]
 use arboard::Clipboard;
-
-#[cfg(target_os = "android")]
-struct Clipboard;
-
-#[cfg(target_os = "android")]
-impl Clipboard {
-    fn new() -> Result<Self, String> {
-        Ok(Self)
-    }
-    fn set_text(&mut self, text: String) -> Result<(), String> {
-        if android::clipboard_store(&text) {
-            Ok(())
-        } else {
-            Err("Android clipboard unavailable".to_string())
-        }
-    }
-    fn get_text(&mut self) -> Result<String, String> {
-        android::clipboard_load().ok_or_else(|| "clipboard unavailable".to_string())
-    }
-}
 use darky_core::config as app_config;
 use darky_core::pty::{PtyEvent, PtyManager};
 use darky_render::theme::{is_valid_mode, resolve_theme, COLOR_THEMES};
@@ -49,16 +26,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
-    MobileKey, PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SelectionHandle,
-    SliderKind, SplitHandleUi, UiState, LOGO_SMALL_ID,
+    PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplitHandleUi, UiState,
+    LOGO_SMALL_ID,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
 use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event::{
-    ButtonSource, ElementState, FingerId, Ime, KeyEvent, MouseButton, MouseScrollDelta,
-    PointerSource, WindowEvent,
+    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, PointerSource,
+    WindowEvent,
 };
 use winit::event_loop::{
     ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy,
@@ -99,8 +76,6 @@ type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>
 
 /// Pixels scrolled per wheel notch in the settings panel.
 const SETTINGS_WHEEL_STEP: f32 = 96.0;
-/// Hold duration before a stationary finger turns into text selection.
-const TOUCH_LONG_PRESS: Duration = Duration::from_millis(450);
 /// How long copy/paste status feedback stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
 
@@ -110,7 +85,7 @@ fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) 
     (current - delta_lines * SETTINGS_WHEEL_STEP * scale).clamp(0.0, max.max(0.0))
 }
 
-/// Scroll the settings panel by a raw pixel drag (touch or touchpad).
+/// Scroll the settings panel by a raw pixel drag (pointer or touchpad).
 /// Positive `delta_y` moves the finger down and therefore scrolls content up.
 fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) -> f32 {
     let max = if max.is_finite() { max.max(0.0) } else { 0.0 };
@@ -405,7 +380,6 @@ struct App {
     /// Becomes true once a drag has actually made a range or a double/triple
     /// click selected a word/line, so a single click does not become selection.
     selection_drag_keep: bool,
-    selection_handle_drag: Option<SelectionHandle>,
     mouse_button_down: Option<u8>,
     last_mouse_cell: Option<(usize, usize)>,
     last_click: Option<(Instant, (usize, usize), u8)>,
@@ -413,10 +387,7 @@ struct App {
     last_cols: usize,
     last_rows: usize,
     last_cell_px: (u32, u32),
-    /// System-bar bottom inset observed while the IME was hidden (Android).
-    #[cfg(target_os = "android")]
-    ime_base_bottom: Option<f32>,
-    /// Fractional rows left over from touchpad / smooth wheel scrolling.
+    /// Fractional rows left over from smooth touchpad/wheel scrolling.
     scroll_remainder: f32,
     config_stamp: Option<(SystemTime, u64)>,
     next_config_poll: Instant,
@@ -442,37 +413,6 @@ struct App {
     pending_paste: Option<String>,
     dnd_fetch: Option<AsyncRequestSerial>,
     drop_state: DropState,
-    /// Active single-finger touch gesture (Android).
-    touch: Option<TouchGesture>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TouchMode {
-    Tap,
-    Scroll,
-    Select,
-    Mouse,
-}
-
-#[derive(Clone, Debug)]
-struct TouchGesture {
-    finger: FingerId,
-    start: (f32, f32),
-    last: (f32, f32),
-    started: Instant,
-    moved: bool,
-    long_press: bool,
-    mode: TouchMode,
-    cell: Option<(usize, usize)>,
-    anchor: Option<(usize, usize)>,
-    /// Word selected by a long press; dragging extends from this whole range.
-    initial_selection: Option<Selection>,
-    /// The terminal requested mouse reporting when the finger went down.
-    mouse_passthrough: bool,
-    /// Mouse press has been sent for this gesture.
-    mouse_sent: bool,
-    /// Drag started on a scrollable settings/panel surface rather than the terminal.
-    panel: bool,
 }
 
 /// Pending drag-and-drop payload. Data prefetched on `DragEntered` stays
@@ -676,7 +616,6 @@ impl App {
             toast_until: None,
             selection_drag: false,
             selection_drag_keep: false,
-            selection_handle_drag: None,
             mouse_button_down: None,
             last_mouse_cell: None,
             last_click: None,
@@ -684,8 +623,6 @@ impl App {
             last_cols: 80,
             last_rows: 24,
             last_cell_px: (8, 16),
-            #[cfg(target_os = "android")]
-            ime_base_bottom: None,
             scroll_remainder: 0.0,
             config_stamp,
             next_config_poll: now + Duration::from_millis(500),
@@ -710,7 +647,6 @@ impl App {
             pending_paste: None,
             dnd_fetch: None,
             drop_state: DropState::default(),
-            touch: None,
         }
     }
 
@@ -1003,7 +939,6 @@ impl App {
         }
         self.selection_drag = false;
         self.selection_drag_keep = false;
-        self.selection_handle_drag = None;
         self.split_drag = None;
         if self.search_open {
             self.recompute_search();
@@ -1021,7 +956,6 @@ impl App {
                 self.active = index;
                 self.selection_drag = false;
                 self.selection_drag_keep = false;
-                self.selection_handle_drag = None;
                 self.mouse_button_down = None;
                 self.last_input = Instant::now();
                 if self.search_open {
@@ -1208,19 +1142,13 @@ impl App {
 
     fn poll_cwds(&mut self) -> bool {
         let mut changed = false;
-        // proot virtualizes guest `cd` without updating the traced shell's
-        // kernel cwd, so /proc polling is useless under the Android guest.
-        // The injected shell integration reports OSC 7 instead.
-        let use_proc_cwd = !darky_core::pty::android_guest_active();
         for tab in &mut self.tabs {
-            if use_proc_cwd {
-                if let Some(pty_id) = tab.pty {
-                    if let Ok(cwd) = self.pty.cwd(pty_id) {
-                        if !cwd.is_empty() && cwd != tab.cwd {
-                            tab.cwd = cwd;
-                            tab.title = directory_title(&tab.cwd);
-                            changed = true;
-                        }
+            if let Some(pty_id) = tab.pty {
+                if let Ok(cwd) = self.pty.cwd(pty_id) {
+                    if !cwd.is_empty() && cwd != tab.cwd {
+                        tab.cwd = cwd;
+                        tab.title = directory_title(&tab.cwd);
+                        changed = true;
                     }
                 }
             }
@@ -1530,8 +1458,6 @@ impl App {
             self.search_matches.clear();
             self.search_current = 0;
         }
-        #[cfg(target_os = "android")]
-        self.set_soft_keyboard(self.search_open);
         self.request_redraw();
     }
 
@@ -1704,7 +1630,6 @@ impl App {
         self.palette_filtered = Self::PALETTE_COMMANDS
             .iter()
             .copied()
-            .filter(|cmd| !(cfg!(target_os = "android") && cmd.id == "font_next"))
             .map(|mut cmd| {
                 if let Some(label) = i18n::palette_label(lang, cmd.id) {
                     cmd.label = label;
@@ -1731,16 +1656,12 @@ impl App {
         self.palette_query.clear();
         self.palette_selected = 0;
         self.refresh_palette();
-        #[cfg(target_os = "android")]
-        self.set_soft_keyboard(true);
         self.request_redraw();
     }
 
     fn close_palette(&mut self) {
         self.palette_open = false;
         self.palette_query.clear();
-        #[cfg(target_os = "android")]
-        self.set_soft_keyboard(false);
         self.request_redraw();
     }
 
@@ -1861,18 +1782,15 @@ impl App {
             "zoom_out" => self.zoom_font(-1.0),
             "zoom_reset" => self.set_font_size(self.presets.defaults.font_size),
             "font_next" => {
-                if !cfg!(target_os = "android") {
-                    const FONTS: [&str; 3] =
-                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                    let current = self.config.font_family.as_str();
-                    let next = match FONTS.iter().position(|f| *f == current) {
-                        Some(i) => FONTS[(i + 1) % FONTS.len()],
-                        None => "JetBrainsMono Nerd Font",
-                    };
-                    self.config.font_family = next.to_string();
-                    self.apply_config();
-                    self.schedule_save();
-                }
+                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                let current = self.config.font_family.as_str();
+                let next = match FONTS.iter().position(|f| *f == current) {
+                    Some(i) => FONTS[(i + 1) % FONTS.len()],
+                    None => "JetBrainsMono Nerd Font",
+                };
+                self.config.font_family = next.to_string();
+                self.apply_config();
+                self.schedule_save();
             }
             "paste" => self.paste_into_terminal(),
             "copy" => self.copy_selection(),
@@ -2231,7 +2149,6 @@ impl App {
         let msg = messages(self.lang);
         if id == "system" {
             self.config.shell.clear();
-            darky_core::pty::set_android_guest_shell(None);
             self.ui.shell_pending = None;
             self.ui.settings_notice = Some((fmt_arg(msg.shell_selected, msg.shell_system), false));
             self.schedule_save();
@@ -2241,7 +2158,6 @@ impl App {
         match integrations::find_shell(id) {
             Some(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
-                darky_core::pty::set_android_guest_shell(Some(&self.config.shell));
                 self.ui.shell_pending = None;
                 self.ui.settings_notice = Some((
                     fmt_arg(msg.shell_selected, integrations::shell_display_name(id)),
@@ -2293,7 +2209,6 @@ impl App {
         match outcome {
             Ok(path) => {
                 self.config.shell = path.to_string_lossy().into_owned();
-                darky_core::pty::set_android_guest_shell(Some(&self.config.shell));
                 self.ui.settings_notice = Some((fmt_arg(msg.shell_installed, display), false));
                 if integrations::find_starship().is_some() {
                     let _ = integrations::enable_starship_prompt(&self.config.shell);
@@ -2533,18 +2448,15 @@ impl App {
                 self.update_slider(kind, hit.rect, _x);
             }
             HitAction::FontFamily => {
-                if !cfg!(target_os = "android") {
-                    const FONTS: [&str; 3] =
-                        ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                    let current = self.config.font_family.as_str();
-                    let next = match FONTS.iter().position(|f| *f == current) {
-                        Some(i) => FONTS[(i + 1) % FONTS.len()],
-                        None => "JetBrainsMono Nerd Font",
-                    };
-                    self.config.font_family = next.to_string();
-                    self.apply_config();
-                    self.schedule_save();
-                }
+                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
+                let current = self.config.font_family.as_str();
+                let next = match FONTS.iter().position(|f| *f == current) {
+                    Some(i) => FONTS[(i + 1) % FONTS.len()],
+                    None => "JetBrainsMono Nerd Font",
+                };
+                self.config.font_family = next.to_string();
+                self.apply_config();
+                self.schedule_save();
             }
             HitAction::ShellSelect(id) => self.select_shell(&id),
             HitAction::ShellInstallConfirm => self.confirm_shell_install(),
@@ -2582,137 +2494,6 @@ impl App {
                 self.ui.settings_scroll = 0.0;
                 self.apply_config();
                 self.schedule_save();
-            }
-            HitAction::CopySelection => self.copy_selection(),
-            HitAction::SelectAll => self.select_all(),
-            HitAction::SearchToggle => self.toggle_search(),
-            HitAction::PaletteToggle => {
-                if self.palette_open {
-                    self.close_palette();
-                } else {
-                    self.open_palette();
-                }
-            }
-            HitAction::SelectionHandle(_) => {}
-            HitAction::MobileKey(key) => self.handle_mobile_key(key, event_loop),
-        }
-    }
-
-    fn set_soft_keyboard(&mut self, show: bool) {
-        #[cfg(target_os = "android")]
-        {
-            if let Some(window) = &self.window {
-                let result = if show {
-                    let caps = winit::window::ImeCapabilities::new()
-                        .with_hint_and_purpose()
-                        .with_cursor_area();
-                    let data = winit::window::ImeRequestData::default()
-                        .with_hint_and_purpose(
-                            winit::window::ImeHint::NONE,
-                            winit::window::ImePurpose::Normal,
-                        )
-                        .with_cursor_area(
-                            winit::dpi::LogicalPosition::new(0.0, 0.0).into(),
-                            winit::dpi::LogicalSize::new(0.0, 0.0).into(),
-                        );
-                    let request = winit::window::ImeRequest::Enable(
-                        winit::window::ImeEnableRequest::new(caps, data).unwrap(),
-                    );
-                    let result = window.request_ime_update(request);
-                    if result.is_err() {
-                        // Android hid the keyboard on its own (system Back);
-                        // winit still thinks IME is enabled, so ask directly.
-                        crate::android::show_soft_keyboard();
-                    }
-                    result
-                } else {
-                    let result = window.request_ime_update(winit::window::ImeRequest::Disable);
-                    crate::android::hide_soft_keyboard();
-                    result
-                };
-                log::info!(
-                    "soft keyboard show={show} result={result:?} document={:?}",
-                    crate::android::content_rect()
-                );
-            }
-            self.ui.mobile_keyboard = show;
-            self.request_redraw();
-        }
-        #[cfg(not(target_os = "android"))]
-        let _ = show;
-    }
-
-    fn handle_mobile_key(&mut self, key: MobileKey, event_loop: &dyn ActiveEventLoop) {
-        match key {
-            MobileKey::Ctrl => {
-                self.ui.mobile_ctrl = !self.ui.mobile_ctrl;
-                self.request_redraw();
-            }
-            MobileKey::Alt => {
-                self.ui.mobile_alt = !self.ui.mobile_alt;
-                self.request_redraw();
-            }
-            MobileKey::Copy => self.copy_selection(),
-            MobileKey::Paste => self.paste_into_terminal(),
-            MobileKey::Keyboard => {
-                let show = !self.ui.mobile_keyboard;
-                self.set_soft_keyboard(show);
-            }
-            MobileKey::Esc
-            | MobileKey::Tab
-            | MobileKey::Left
-            | MobileKey::Up
-            | MobileKey::Down
-            | MobileKey::Right => {
-                let code = match key {
-                    MobileKey::Esc => KITTY_KEY_ESCAPE,
-                    MobileKey::Tab => KITTY_KEY_TAB,
-                    MobileKey::Left => KITTY_KEY_LEFT,
-                    MobileKey::Up => KITTY_KEY_UP,
-                    MobileKey::Down => KITTY_KEY_DOWN,
-                    MobileKey::Right => KITTY_KEY_RIGHT,
-                    _ => unreachable!(),
-                };
-                let text = match key {
-                    MobileKey::Esc => Some("\x1b".to_string()),
-                    MobileKey::Tab => Some("\t".to_string()),
-                    _ => None,
-                };
-                let mut mods = 0u8;
-                if self.ui.mobile_ctrl {
-                    mods |= KITTY_MOD_CTRL;
-                }
-                if self.ui.mobile_alt {
-                    mods |= KITTY_MOD_ALT;
-                }
-                let input = KeyInput {
-                    code,
-                    shifted: None,
-                    base_layout: None,
-                    text,
-                    mods,
-                    event_type: KeyEventType::Press,
-                    keypad: false,
-                };
-                let bytes = {
-                    let Some(tab) = self.tabs.get(self.active) else {
-                        return;
-                    };
-                    tab.terminal.encode_key(&input)
-                };
-                self.ui.mobile_ctrl = false;
-                self.ui.mobile_alt = false;
-                if !bytes.is_empty() {
-                    self.last_input = Instant::now();
-                    if let Some(tab) = self.tabs.get_mut(self.active) {
-                        tab.selection = None;
-                    }
-                    self.send_active(&bytes);
-                    self.request_redraw();
-                } else {
-                    let _ = event_loop;
-                    self.request_redraw();
-                }
             }
         }
     }
@@ -2858,32 +2639,6 @@ impl App {
         if is_modifier_key(&event.logical_key) {
             return;
         }
-        #[cfg(target_os = "android")]
-        if event.state == ElementState::Pressed
-            && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
-        {
-            if self.pending_paste.is_some() {
-                self.cancel_paste();
-                self.set_soft_keyboard(false);
-            } else if self.palette_open {
-                self.close_palette();
-            } else if self.search_open {
-                self.toggle_search();
-            } else if self.ui.theme_menu_open || self.ui.starship_menu_open {
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
-                self.request_redraw();
-            } else if self.ui.settings_open {
-                self.close_settings();
-            } else if self.ui.mobile_keyboard {
-                self.set_soft_keyboard(false);
-            } else {
-                self.flush_save();
-                self.save_session();
-                crate::android::move_task_to_back();
-            }
-            return;
-        }
         if self.ui.shell_pending.is_some() {
             if event.state == ElementState::Pressed
                 && matches!(event.logical_key, Key::Named(NamedKey::Escape))
@@ -2939,14 +2694,7 @@ impl App {
         if event.state == ElementState::Released && (kitty_flags & KITTY_KB_REPORT_EVENTS) == 0 {
             return;
         }
-        let mut effective_mods = self.modifiers;
-        if self.ui.mobile_ctrl {
-            effective_mods |= ModifiersState::CONTROL;
-        }
-        if self.ui.mobile_alt {
-            effective_mods |= ModifiersState::ALT;
-        }
-        let input = build_key_input(&event, effective_mods, kitty_active);
+        let input = build_key_input(&event, self.modifiers, kitty_active);
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
                 return;
@@ -2967,10 +2715,6 @@ impl App {
         }
         if event.state.is_pressed() {
             self.last_input = Instant::now();
-            if self.ui.mobile_ctrl || self.ui.mobile_alt {
-                self.ui.mobile_ctrl = false;
-                self.ui.mobile_alt = false;
-            }
             if let Some(tab) = self.tabs.get_mut(self.active) {
                 tab.selection = None;
             }
@@ -3015,49 +2759,7 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.selection = None;
         }
-        // Soft keyboards usually deliver characters as key events, but some
-        // (gesture typing, clipboard suggestions) send an IME commit instead.
-        // Honor the mobile Ctrl/Alt latches either way.
-        if self.ui.mobile_ctrl || self.ui.mobile_alt {
-            let ctrl = self.ui.mobile_ctrl;
-            let alt = self.ui.mobile_alt;
-            self.ui.mobile_ctrl = false;
-            self.ui.mobile_alt = false;
-            let mut chars = text.chars();
-            let mut bytes = Vec::new();
-            if let Some(first) = chars.next() {
-                if alt {
-                    bytes.push(0x1b);
-                }
-                if ctrl {
-                    match first {
-                        'a'..='z' => bytes.push((first as u8) & 0x1f),
-                        'A'..='Z' => bytes.push((first as u8) & 0x1f),
-                        '@' | ' ' => bytes.push(0x00),
-                        '[' => bytes.push(0x1b),
-                        '\\' => bytes.push(0x1c),
-                        ']' => bytes.push(0x1d),
-                        '^' => bytes.push(0x1e),
-                        '_' => bytes.push(0x1f),
-                        '?' => bytes.push(0x7f),
-                        other => {
-                            let mut buf = [0u8; 4];
-                            bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
-                        }
-                    }
-                } else {
-                    let mut buf = [0u8; 4];
-                    bytes.extend_from_slice(first.encode_utf8(&mut buf).as_bytes());
-                }
-            }
-            for ch in chars {
-                let mut buf = [0u8; 4];
-                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-            }
-            self.send_active(&bytes);
-        } else {
-            self.send_active(text.as_bytes());
-        }
+        self.send_active(text.as_bytes());
         self.request_redraw();
     }
 
@@ -3089,53 +2791,6 @@ impl App {
             .floor()
             .clamp(0.0, grid.rows.saturating_sub(1) as f32) as usize;
         Some((row, col))
-    }
-
-    fn selection_handle_at(&self, x: f32, y: f32) -> Option<SelectionHandle> {
-        let mut best: Option<(SelectionHandle, f32)> = None;
-        for hit in &self.ui.hits {
-            if let HitAction::SelectionHandle(kind) = &hit.action {
-                if hit.rect.contains(x, y) {
-                    let dx = x - hit.rect.center_x();
-                    let dy = y - hit.rect.center_y();
-                    let dist = dx * dx + dy * dy;
-                    if best.is_none_or(|(_, best_dist)| dist < best_dist) {
-                        best = Some((*kind, dist));
-                    }
-                }
-            }
-        }
-        best.map(|(kind, _)| kind)
-    }
-
-    fn drag_selection_handle(&mut self, kind: SelectionHandle, x: f32, y: f32) {
-        let Some((row, col)) = self.grid_cell_clamped(x, y) else {
-            return;
-        };
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        let abs = tab.terminal.absolute_row(row);
-        let Some(selection) = tab.selection else {
-            return;
-        };
-        let (mut start, mut end) = selection.normalized();
-        match kind {
-            SelectionHandle::Start => {
-                start = (abs, col).min(end);
-            }
-            SelectionHandle::End => {
-                end = (abs, col).max(start);
-            }
-        }
-        let next = Selection {
-            anchor: start,
-            head: end,
-        };
-        if tab.selection != Some(next) {
-            tab.selection = Some(next);
-            self.request_redraw();
-        }
     }
 
     fn mouse_report_cell(&self, x: f32, y: f32) -> Option<(usize, usize)> {
@@ -3182,9 +2837,6 @@ impl App {
     }
 
     fn resize_direction(&self, x: f32, y: f32) -> Option<ResizeDirection> {
-        if cfg!(target_os = "android") {
-            return None;
-        }
         let window = self.window.as_ref()?;
         if window.is_maximized() {
             return None;
@@ -3210,37 +2862,12 @@ impl App {
         &mut self,
         state: ElementState,
         position: PhysicalPosition<f64>,
-        source: ButtonSource,
+        button: Option<MouseButton>,
         event_loop: &dyn ActiveEventLoop,
     ) {
         let x = position.x as f32;
         let y = position.y as f32;
         let now = Instant::now();
-        let touch_finger = match source {
-            ButtonSource::Touch { finger_id, .. } => Some(finger_id),
-            // Synthetic touches from adb / instrumentation arrive with an
-            // unknown tool type; Android never forwards real mice through
-            // this event source, so treat it as a primary finger.
-            #[cfg(target_os = "android")]
-            ButtonSource::Unknown(_) => Some(FingerId::from_raw(0)),
-            _ => None,
-        };
-        let button = source.mouse_button().or({
-            #[cfg(target_os = "android")]
-            if touch_finger.is_some() {
-                Some(MouseButton::Left)
-            } else {
-                None
-            }
-            #[cfg(not(target_os = "android"))]
-            None
-        });
-
-        if let Some(finger_id) = touch_finger {
-            if self.handle_touch_button(state, finger_id, x, y, event_loop) {
-                return;
-            }
-        }
 
         match state {
             ElementState::Pressed => {
@@ -3265,15 +2892,6 @@ impl App {
                         self.close_palette();
                     }
                     return;
-                }
-                if button == Some(MouseButton::Left) {
-                    if let Some(kind) = self.ui.hit_at(x, y).and_then(|hit| match &hit.action {
-                        HitAction::SelectionHandle(_) => self.selection_handle_at(x, y),
-                        _ => None,
-                    }) {
-                        self.selection_handle_drag = Some(kind);
-                        return;
-                    }
                 }
                 if button == Some(MouseButton::Left) {
                     if let Some(dir) = self.resize_direction(x, y) {
@@ -3420,9 +3038,6 @@ impl App {
                     self.request_redraw();
                     return;
                 }
-                if self.selection_handle_drag.take().is_some() {
-                    self.request_redraw();
-                }
                 if self.ui.drag_slider.take().is_some() {
                     self.request_redraw();
                 }
@@ -3518,306 +3133,7 @@ impl App {
         true
     }
 
-    /// Handle a finger touching the terminal viewport. Returns `true` when the
-    /// touch was consumed as a terminal gesture; widget hits fall through to
-    /// the regular click handler.
-    fn handle_touch_button(
-        &mut self,
-        state: ElementState,
-        finger_id: FingerId,
-        x: f32,
-        y: f32,
-        event_loop: &dyn ActiveEventLoop,
-    ) -> bool {
-        if self.pending_paste.is_some() || self.palette_open {
-            return false;
-        }
-        match state {
-            ElementState::Pressed => {
-                // Touch controls defer activation to release so a drag
-                // anywhere on the settings panel scrolls it. Sliders are the
-                // exception: they need immediate press-and-drag adjustment.
-                if self.ui.settings_open && self.ui.panel_rect.is_some_and(|r| r.contains(x, y)) {
-                    let slider_hit = self
-                        .ui
-                        .hit_at(x, y)
-                        .is_some_and(|hit| matches!(hit.action, HitAction::Slider(_)));
-                    if !slider_hit {
-                        self.touch = Some(TouchGesture {
-                            finger: finger_id,
-                            start: (x, y),
-                            last: (x, y),
-                            started: Instant::now(),
-                            moved: false,
-                            long_press: false,
-                            mode: TouchMode::Tap,
-                            cell: None,
-                            anchor: None,
-                            initial_selection: None,
-                            mouse_passthrough: false,
-                            mouse_sent: false,
-                            panel: true,
-                        });
-                        return true;
-                    }
-                }
-                if self.ui.hit_at(x, y).is_some()
-                    || self.ui.topbar_rect.is_some_and(|r| r.contains(x, y))
-                    || self.ui.panel_rect.is_some_and(|r| r.contains(x, y))
-                {
-                    return false;
-                }
-                if !self.pointer_in_terminal(x, y) {
-                    return false;
-                }
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
-                if self.focus_pane_at(x, y) {
-                    // The pane grid updates on the next frame; consume this tap
-                    // as the focus tap so it cannot select in the old pane.
-                    return true;
-                }
-                let mouse_mode = self
-                    .tabs
-                    .get(self.active)
-                    .map(|tab| tab.terminal.mouse_mode);
-                let mouse_passthrough = mouse_mode.is_some_and(|mode| mode != MouseMode::Off)
-                    && !self.modifiers.shift_key();
-                let cell = self.grid_cell(x, y);
-                let anchor = cell.and_then(|(row, col)| {
-                    self.tabs
-                        .get(self.active)
-                        .map(|tab| (tab.terminal.absolute_row(row), col))
-                });
-                self.touch = Some(TouchGesture {
-                    finger: finger_id,
-                    start: (x, y),
-                    last: (x, y),
-                    started: Instant::now(),
-                    moved: false,
-                    long_press: false,
-                    mode: TouchMode::Tap,
-                    cell,
-                    anchor,
-                    initial_selection: None,
-                    mouse_passthrough,
-                    mouse_sent: false,
-                    panel: false,
-                });
-                true
-            }
-            ElementState::Released => {
-                let Some(touch) = self.touch.take() else {
-                    return false;
-                };
-                if touch.finger != finger_id {
-                    self.touch = Some(touch);
-                    return false;
-                }
-                let now = Instant::now();
-                if touch.panel {
-                    if !touch.moved {
-                        if let Some(hit) = self.ui.hit_at(touch.start.0, touch.start.1).cloned() {
-                            self.handle_hit(hit, touch.start.0, touch.start.1, event_loop);
-                        }
-                    }
-                } else if touch.long_press {
-                    // Long-press selection is already live; keep it visible so
-                    // the handles and Copy toolbar can be used.
-                } else if touch.mouse_sent {
-                    if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
-                        self.send_mouse_report(0, MouseReport::Release, col, row);
-                        self.last_mouse_cell = Some((col, row));
-                    }
-                    self.mouse_button_down = None;
-                } else if touch.mouse_passthrough && !touch.moved {
-                    if let Some((row, col)) = touch.cell {
-                        self.send_mouse_report(0, MouseReport::Press, col, row);
-                        self.send_mouse_report(0, MouseReport::Release, col, row);
-                        self.last_input = now;
-                        self.last_mouse_cell = Some((col, row));
-                    }
-                } else if !touch.moved {
-                    self.handle_touch_tap(touch.cell, now);
-                } else if touch.mode == TouchMode::Select {
-                    let empty = self
-                        .tabs
-                        .get(self.active)
-                        .is_some_and(|tab| tab.selection.is_some_and(|sel| sel.anchor == sel.head));
-                    if empty {
-                        if let Some(tab) = self.tabs.get_mut(self.active) {
-                            tab.selection = None;
-                        }
-                    }
-                }
-                self.request_redraw();
-                true
-            }
-        }
-    }
-
-    fn handle_touch_tap(&mut self, cell: Option<(usize, usize)>, now: Instant) {
-        if !self.ui.mobile_keyboard {
-            self.set_soft_keyboard(true);
-        }
-        let Some((row, col)) = cell else {
-            return;
-        };
-        let count = match self.last_click {
-            Some((at, clicked, n))
-                if now.saturating_duration_since(at) < Duration::from_millis(400)
-                    && clicked == (row, col) =>
-            {
-                n.saturating_add(1).min(3)
-            }
-            _ => 1,
-        };
-        self.last_click = Some((now, (row, col), count));
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return;
-        };
-        if count < 2 {
-            tab.selection = None;
-        } else if count >= 3 {
-            tab.selection = line_selection_at(&tab.terminal, row);
-        } else {
-            tab.selection = word_selection_at(&tab.terminal, row, col);
-        }
-        self.request_redraw();
-    }
-
-    /// Turn a stationary press on the terminal into word selection. Runs from
-    /// `about_to_wait` once the finger has been held for `TOUCH_LONG_PRESS`.
-    fn trigger_touch_long_press(&mut self) {
-        let Some((row, col)) = self
-            .touch
-            .as_ref()
-            .filter(|touch| !touch.panel && !touch.moved && !touch.long_press)
-            .and_then(|touch| touch.cell)
-        else {
-            return;
-        };
-        let Some(selection) = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| word_selection_at(&tab.terminal, row, col))
-        else {
-            return;
-        };
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.selection = Some(selection);
-        }
-        if let Some(touch) = self.touch.as_mut() {
-            touch.long_press = true;
-            touch.mode = TouchMode::Select;
-            touch.anchor = Some(selection.anchor);
-            touch.initial_selection = Some(selection);
-        }
-        self.last_input = Instant::now();
-        self.request_redraw();
-    }
-
-    fn handle_touch_moved(&mut self, finger_id: FingerId, x: f32, y: f32) {
-        let slop = 8.0 * self.ui_scale();
-        let Some(mut touch) = self.touch.take() else {
-            return;
-        };
-        if touch.finger != finger_id {
-            self.touch = Some(touch);
-            return;
-        }
-        let dx = x - touch.start.0;
-        let dy = y - touch.start.1;
-        if !touch.moved {
-            if dx.abs() < slop && dy.abs() < slop {
-                self.touch = Some(touch);
-                return;
-            }
-            touch.moved = true;
-            touch.mode = if touch.long_press {
-                TouchMode::Select
-            } else if touch.panel {
-                TouchMode::Scroll
-            } else if touch.mouse_passthrough {
-                TouchMode::Mouse
-            } else if dy.abs() >= dx.abs() {
-                TouchMode::Scroll
-            } else {
-                TouchMode::Select
-            };
-        }
-        let delta_y = y - touch.last.1;
-        touch.last = (x, y);
-        let mode = touch.mode;
-        let panel = touch.panel;
-        match mode {
-            TouchMode::Scroll => {
-                if panel {
-                    if delta_y != 0.0 {
-                        let next = settings_scroll_by_pixels(
-                            self.ui.settings_scroll,
-                            delta_y,
-                            self.ui.max_settings_scroll,
-                        );
-                        if (next - self.ui.settings_scroll).abs() > 0.001 {
-                            self.ui.settings_scroll = next;
-                            self.request_redraw();
-                        }
-                    }
-                } else if delta_y != 0.0 {
-                    self.handle_wheel(
-                        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, delta_y as f64)),
-                        x,
-                        y,
-                    );
-                }
-            }
-            TouchMode::Mouse => {
-                if !touch.mouse_sent {
-                    if let Some((row, col)) = touch.cell {
-                        self.send_mouse_report(0, MouseReport::Press, col, row);
-                        self.mouse_button_down = Some(0);
-                        self.last_mouse_cell = Some((col, row));
-                        touch.mouse_sent = true;
-                    }
-                }
-                if touch.mouse_sent {
-                    if let Some((col, row)) = self.mouse_report_cell_clamped(x, y) {
-                        if self.last_mouse_cell != Some((col, row)) {
-                            self.last_mouse_cell = Some((col, row));
-                            self.send_mouse_report(0, MouseReport::Motion, col, row);
-                        }
-                    }
-                }
-            }
-            TouchMode::Select => {
-                let head = self.grid_cell_clamped(x, y).and_then(|(row, col)| {
-                    self.tabs
-                        .get(self.active)
-                        .map(|tab| (tab.terminal.absolute_row(row), col))
-                });
-                if let Some(head) = head {
-                    let next = touch_selection_update(touch.initial_selection, touch.anchor, head);
-                    if let Some(selection) = next {
-                        if let Some(tab) = self.tabs.get_mut(self.active) {
-                            if tab.selection != Some(selection) {
-                                tab.selection = Some(selection);
-                                self.request_redraw();
-                            }
-                        }
-                    }
-                }
-            }
-            TouchMode::Tap => {}
-        }
-        self.touch = Some(touch);
-    }
-
     fn handle_pointer_moved(&mut self, x: f32, y: f32) {
-        if let Some(kind) = self.selection_handle_drag {
-            self.drag_selection_handle(kind, x, y);
-            return;
-        }
         if self.split_drag.is_some() {
             self.apply_split_drag(x, y);
         }
@@ -4005,43 +3321,6 @@ impl App {
             .unwrap_or(1.0)
     }
 
-    /// Reconcile the mobile keyboard flag with the real IME inset so that
-    /// system Back (which hides the keyboard without notifying the app) keeps
-    /// taps and the Kbd button in sync.
-    #[cfg(target_os = "android")]
-    fn sync_keyboard_state(&mut self, bottom: f32) {
-        let Some(base) = self.ime_base_bottom else {
-            self.ime_base_bottom = Some(bottom);
-            return;
-        };
-        let visible = bottom > base + 64.0;
-        if self.ui.mobile_keyboard != visible {
-            self.ui.mobile_keyboard = visible;
-            self.request_redraw();
-        }
-        if !visible && (bottom - base).abs() > 1.0 {
-            // Navigation-bar inset changed while the keyboard was hidden.
-            self.ime_base_bottom = Some(bottom);
-        }
-    }
-
-    fn surface_insets(&self, width: u32, height: u32) -> Insets {
-        #[cfg(target_os = "android")]
-        {
-            if let Some((left, top, right, bottom)) = crate::android::content_insets(width, height)
-            {
-                return Insets {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                };
-            }
-        }
-        let _ = (width, height);
-        Insets::default()
-    }
-
     fn draw(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
@@ -4067,9 +3346,6 @@ impl App {
         let scale = window.scale_factor() as f32;
         let now = Instant::now();
         let rtl = i18n::is_rtl(self.lang);
-        let insets = self.surface_insets(size.width, size.height);
-        #[cfg(target_os = "android")]
-        self.sync_keyboard_state(insets.bottom);
         let mut layout = {
             let renderer = self.renderer.as_mut().unwrap();
             compute_layout(
@@ -4080,7 +3356,7 @@ impl App {
                 &self.config,
                 self.ui.settings_open,
                 rtl,
-                insets,
+                Insets::default(),
             )
         };
         layout.corner_radius = if window.is_maximized() {
@@ -4183,10 +3459,6 @@ impl App {
         } else {
             None
         };
-        let active_selection = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| view_selection(&tab.terminal, tab.selection));
         let overlays = FrameOverlays {
             search: search_overlay,
             palette: palette_overlay,
@@ -4198,7 +3470,6 @@ impl App {
                 Some(self.search_current)
             },
             split_handles: &self.last_handles,
-            selection: active_selection,
         };
         let panes: Vec<PaneView> = self
             .last_panes
@@ -4317,10 +3588,8 @@ impl ApplicationHandler for App {
             .with_decorations(false)
             .with_resizable(true)
             .with_transparent(true);
-        if cfg!(not(target_os = "android")) {
-            if let Some(icon) = window_icon() {
-                attributes = attributes.with_window_icon(Some(icon));
-            }
+        if let Some(icon) = window_icon() {
+            attributes = attributes.with_window_icon(Some(icon));
         }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
@@ -4333,18 +3602,8 @@ impl ApplicationHandler for App {
         let window: Arc<dyn Window> = Arc::from(window);
         let window_id = window.id();
         let display_handle = event_loop.owned_display_handle();
-        let mut instance_descriptor =
+        let instance_descriptor =
             wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle));
-        // wgpu creates one surface per enabled backend. On Android the Vulkan
-        // Android-surface handle connects the native window to the Vulkan API,
-        // which then makes EGL fail with "already connected" when presenting
-        // through GLES. Present via GLES, which every Android device has.
-        #[cfg(target_os = "android")]
-        {
-            instance_descriptor.backends = wgpu::Backends::GL;
-        }
-        #[cfg(not(target_os = "android"))]
-        let _ = &mut instance_descriptor;
         let instance = wgpu::Instance::new(instance_descriptor);
         let surface = match instance.create_surface(Arc::clone(&window)) {
             Ok(surface) => surface,
@@ -4368,15 +3627,6 @@ impl ApplicationHandler for App {
                     return;
                 }
             };
-        // Android phones and GLES drivers commonly expose an adapter whose
-        // compute/storage limits are below wgpu's full desktop defaults; the
-        // renderer only needs uniform buffers and 2D textures.
-        #[cfg(target_os = "android")]
-        let required_limits = wgpu::Limits::downlevel_webgl2_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits())
-            .or_worse_values_from(&adapter.limits());
-        #[cfg(not(target_os = "android"))]
         let required_limits = wgpu::Limits::default();
         let (device, queue) =
             match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -4417,17 +3667,12 @@ impl ApplicationHandler for App {
         });
 
         // Ask the platform IME to deliver composed text (Persian, CJK, dead keys).
-        // Android starts with the soft keyboard hidden and shows it on tap.
-        if cfg!(not(target_os = "android")) {
-            #[allow(deprecated)]
-            if let Some(window) = &self.window {
-                window.set_ime_allowed(true);
-            }
+        #[allow(deprecated)]
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(true);
         }
 
         self.apply_config();
-        #[cfg(target_os = "android")]
-        crate::android::ensure_storage_access();
         // Size the first terminal to the real surface before spawning a shell
         // so the child never sees a startup SIGWINCH/clear-prompt race.
         if let Some(window) = self.window.as_ref() {
@@ -4435,7 +3680,6 @@ impl ApplicationHandler for App {
             if size.width > 0 && size.height > 0 {
                 let scale = window.scale_factor() as f32;
                 let rtl = i18n::is_rtl(self.lang);
-                let insets = self.surface_insets(size.width, size.height);
                 let layout = {
                     let renderer = self.renderer.as_mut().unwrap();
                     compute_layout(
@@ -4446,7 +3690,7 @@ impl ApplicationHandler for App {
                         &self.config,
                         self.ui.settings_open,
                         rtl,
-                        insets,
+                        Insets::default(),
                     )
                 };
                 let cell_w = layout.cell_w.max(1.0);
@@ -4538,69 +3782,38 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
-            WindowEvent::Ime(Ime::Disabled) => {
-                if self.ui.mobile_keyboard {
-                    self.ui.mobile_keyboard = false;
-                    self.request_redraw();
-                }
-            }
             WindowEvent::Ime(_) => {}
             WindowEvent::PointerMoved {
                 position, source, ..
-            } => match source {
-                PointerSource::Touch { finger_id, .. } => {
-                    if self.touch.is_some() {
-                        self.handle_touch_moved(finger_id, position.x as f32, position.y as f32);
-                    } else {
-                        self.handle_pointer_moved(position.x as f32, position.y as f32);
-                    }
-                }
-                #[cfg(target_os = "android")]
-                PointerSource::Unknown => {
-                    if self.touch.is_some() {
-                        self.handle_touch_moved(
-                            FingerId::from_raw(0),
-                            position.x as f32,
-                            position.y as f32,
-                        );
-                    } else {
-                        self.handle_pointer_moved(position.x as f32, position.y as f32);
-                    }
-                }
-                _ => self.handle_pointer_moved(position.x as f32, position.y as f32),
-            },
-            WindowEvent::PointerEntered { position, kind, .. } => {
-                if !matches!(kind, winit::event::PointerKind::Touch(_)) {
+            } => {
+                if matches!(source, PointerSource::Mouse) {
                     self.handle_pointer_moved(position.x as f32, position.y as f32);
                 }
             }
-            WindowEvent::PointerLeft { kind, .. } => {
-                let is_touch = matches!(kind, winit::event::PointerKind::Touch(_))
-                    || (cfg!(target_os = "android")
-                        && matches!(kind, winit::event::PointerKind::Unknown));
-                if is_touch {
-                    if let Some(touch) = self.touch.take() {
-                        if touch.mouse_sent {
-                            if let Some((row, col)) = touch.cell {
-                                self.send_mouse_report(0, MouseReport::Release, col, row);
-                            }
-                            self.mouse_button_down = None;
-                        }
-                    }
+            WindowEvent::PointerEntered { position, kind, .. } => {
+                if matches!(kind, winit::event::PointerKind::Mouse) {
+                    self.handle_pointer_moved(position.x as f32, position.y as f32);
                 }
+            }
+            WindowEvent::PointerLeft { .. } => {
                 if self.ui.hover.take().is_some() {
                     self.request_redraw();
                 }
                 self.selection_drag = false;
                 self.selection_drag_keep = false;
-                self.selection_handle_drag = None;
             }
             WindowEvent::PointerButton {
                 state,
                 position,
                 button,
                 ..
-            } => self.handle_pointer_button(state, position, button, event_loop),
+            } => {
+                let button = match button {
+                    ButtonSource::Mouse(button) => Some(button),
+                    _ => None,
+                };
+                self.handle_pointer_button(state, position, button, event_loop);
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = self.ui.hover.unwrap_or((0.0, 0.0));
                 self.handle_wheel(delta, x, y);
@@ -4681,17 +3894,6 @@ impl ApplicationHandler for App {
         }
         let now = Instant::now();
         let mut wake = now + Duration::from_secs(2);
-
-        if let Some(touch) = &self.touch {
-            if !touch.panel && !touch.moved && !touch.long_press {
-                let deadline = touch.started + TOUCH_LONG_PRESS;
-                if now >= deadline {
-                    self.trigger_touch_long_press();
-                } else {
-                    wake = wake.min(deadline);
-                }
-            }
-        }
 
         if let Some(until) = self.toast_until {
             if now >= until {
@@ -5079,9 +4281,9 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     };
     let logical_named = match &event.logical_key {
         Key::Named(named) => Some(*named),
-        // Android's KeyCharacterMap reports Enter/Tab/Escape/Backspace as
-        // control characters, so winit surfaces them as `Character("\n")`
-        // instead of named keys. Recover the named key from the physical code.
+        // Some platform key maps report Enter/Tab/Escape/Backspace as control
+        // characters, so winit surfaces them as `Character("\n")` instead of
+        // named keys. Recover the named key from the physical code.
         Key::Character(s) if s.chars().all(|c| c.is_control()) => match pk {
             Some(KeyCode::Enter) | Some(KeyCode::NumpadEnter) => Some(NamedKey::Enter),
             Some(KeyCode::Tab) => Some(NamedKey::Tab),
@@ -5104,10 +4306,9 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
         }
     }
     if code.is_none() {
-        // Android reports Enter/Tab/Escape/Backspace as control characters
-        // in key_without_modifiers; let the named-key recovery above win so
-        // Kitty encoding uses the real functional key code (e.g. 13 for
-        // Enter, not 10).
+        // Control characters in key_without_modifiers must not shadow the
+        // named-key recovery above, so Kitty encoding uses the real functional
+        // key code (e.g. 13 for Enter, not 10).
         if let Some(ch) = unmod_char.filter(|ch| !ch.is_control()) {
             let lower = ch.to_lowercase().next().unwrap_or(ch);
             code = Some(lower as u32);
@@ -5257,11 +4458,13 @@ fn word_selection_in_line(line: &Line, abs: usize, col: usize) -> Selection {
     }
 }
 
+#[cfg(test)]
 fn word_selection_at(term: &Terminal, row: usize, col: usize) -> Option<Selection> {
     let line = term.view_line(row, term.scroll_offset)?;
     Some(word_selection_in_line(line, term.absolute_row(row), col))
 }
 
+#[cfg(test)]
 fn line_selection_at(term: &Terminal, row: usize) -> Option<Selection> {
     let line = term.view_line(row, term.scroll_offset)?;
     let abs = term.absolute_row(row);
@@ -5288,31 +4491,6 @@ fn select_all_range(term: &Terminal) -> Option<Selection> {
         anchor: (first_row as usize, 0),
         head: (last_row as usize, end_col),
     })
-}
-
-fn touch_selection_update(
-    initial: Option<Selection>,
-    anchor: Option<(usize, usize)>,
-    head: (usize, usize),
-) -> Option<Selection> {
-    if let Some(initial) = initial {
-        let (start, end) = initial.normalized();
-        if head >= start && head <= end {
-            Some(Selection {
-                anchor: start,
-                head: end,
-            })
-        } else if head < start {
-            Some(Selection { anchor: end, head })
-        } else {
-            Some(Selection {
-                anchor: start,
-                head,
-            })
-        }
-    } else {
-        anchor.map(|anchor| Selection { anchor, head })
-    }
 }
 
 fn selection_text_for(term: &Terminal, selection: Option<Selection>) -> Option<String> {
@@ -5936,24 +5114,17 @@ fn open_url(url: &str) {
     if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
         return;
     }
-    #[cfg(target_os = "android")]
-    {
-        crate::android::open_url(url);
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let url = url.to_string();
-        let _ = std::thread::Builder::new()
-            .name("darky-open-url".into())
-            .spawn(move || {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            });
-    }
+    let url = url.to_string();
+    let _ = std::thread::Builder::new()
+        .name("darky-open-url".into())
+        .spawn(move || {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
 }
 
 pub fn run_desktop() {
@@ -6352,43 +5523,6 @@ mod tests {
     }
 
     #[test]
-    fn long_press_drag_preserves_word_and_extends_both_directions() {
-        let word = Selection {
-            anchor: (5, 4),
-            head: (5, 9),
-        };
-        // A small drag inside the word keeps the whole word selected.
-        assert_eq!(
-            touch_selection_update(Some(word), Some(word.anchor), (5, 7)),
-            Some(word)
-        );
-        // Dragging past the end extends right from the word start.
-        assert_eq!(
-            touch_selection_update(Some(word), Some(word.anchor), (6, 2)),
-            Some(Selection {
-                anchor: (5, 4),
-                head: (6, 2)
-            })
-        );
-        // Dragging before the word keeps the word and extends left.
-        assert_eq!(
-            touch_selection_update(Some(word), Some(word.anchor), (5, 1)),
-            Some(Selection {
-                anchor: (5, 9),
-                head: (5, 1)
-            })
-        );
-        // Ordinary selection drags still use the pressed cell as the anchor.
-        assert_eq!(
-            touch_selection_update(None, Some((2, 3)), (4, 5)),
-            Some(Selection {
-                anchor: (2, 3),
-                head: (4, 5)
-            })
-        );
-    }
-
-    #[test]
     fn search_keeps_the_500_newest_matches_in_order() {
         let mut term = Terminal::new(8, 2, 2000);
         for i in 0..600 {
@@ -6480,7 +5614,7 @@ mod tests {
 
     #[test]
     fn settings_pixel_scroll_tracks_raw_pixels_without_amplification() {
-        // Touch/panel drags and touchpad pixel deltas move the panel one
+        // Pointer/panel drags and touchpad pixel deltas move the panel one
         // pixel per pixel, independent of DPI scale.
         let drag = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -120.0));
         assert_eq!(settings_scroll_from_delta(0.0, drag, 2.75, 500.0), 120.0);

@@ -242,7 +242,6 @@ fn snap_coord(value: f32) -> f32 {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 const UI_FONT_CANDIDATES: &[&str] = &[
     "Inter",
     "Adwaita Sans",
@@ -252,28 +251,8 @@ const UI_FONT_CANDIDATES: &[&str] = &[
     "DejaVu Sans",
 ];
 
-/// Android has no fontconfig and `fontdb` does not scan `/system/fonts`, so
-/// the app carries its terminal, UI and Persian fallback faces in the APK.
-#[cfg(target_os = "android")]
-const ANDROID_FONTS: &[&[u8]] = &[
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.otf"),
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.otf"),
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Bold.otf"),
-    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic.otf"),
-    include_bytes!("../../../assets/fonts/Vazirmatn.ttf"),
-];
-
 fn pick_installed_ui_font(font_system: &FontSystem) -> String {
-    #[cfg(target_os = "android")]
-    const CANDIDATES: &[&str] = &["Vazirmatn"];
-    #[cfg(not(target_os = "android"))]
-    const CANDIDATES: &[&str] = UI_FONT_CANDIDATES;
-    let fallback = if cfg!(target_os = "android") {
-        "Vazirmatn"
-    } else {
-        "DejaVu Sans"
-    };
-    CANDIDATES
+    UI_FONT_CANDIDATES
         .iter()
         .find(|name| {
             font_system
@@ -282,7 +261,7 @@ fn pick_installed_ui_font(font_system: &FontSystem) -> String {
                 .any(|f| f.families.iter().any(|(family, _)| family == *name))
         })
         .map(|name| (*name).to_string())
-        .unwrap_or_else(|| fallback.to_string())
+        .unwrap_or_else(|| "DejaVu Sans".to_string())
 }
 
 fn glyphon_color(color: [f32; 4]) -> Color {
@@ -667,16 +646,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        #[cfg(not(target_os = "android"))]
         let font_system = FontSystem::new();
-        #[cfg(target_os = "android")]
-        let font_system = {
-            let mut font_system = FontSystem::new();
-            for data in ANDROID_FONTS {
-                font_system.db_mut().load_font_data(data.to_vec());
-            }
-            font_system
-        };
         let ui_family = pick_installed_ui_font(&font_system);
         let swash_cache = SwashCache::new();
         let cache = Cache::new(device);
@@ -1321,16 +1291,10 @@ impl Renderer {
 
 fn pick_family(name: &str, installed: bool, mono: bool) -> Family<'_> {
     if mono && name.eq_ignore_ascii_case("monospace") {
-        if cfg!(target_os = "android") {
-            return Family::Name("JetBrains Mono");
-        }
         return Family::Monospace;
     }
     if installed {
         return Family::Name(name);
-    }
-    if cfg!(target_os = "android") {
-        return Family::Name(if mono { "JetBrains Mono" } else { "Vazirmatn" });
     }
     if mono {
         Family::Monospace
