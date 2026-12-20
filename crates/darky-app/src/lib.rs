@@ -2851,6 +2851,13 @@ impl App {
     }
 
     fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
+        // Modifier keys never produce terminal input on their own. Encoding
+        // them while the Kitty keyboard protocol is active would emit a bogus
+        // CSI-u key event and, worse, clear the selection before Ctrl+Shift+C
+        // or Ctrl+Shift+V is handled.
+        if is_modifier_key(&event.logical_key) {
+            return;
+        }
         #[cfg(target_os = "android")]
         if event.state == ElementState::Pressed
             && matches!(event.logical_key, Key::Named(NamedKey::BrowserBack))
@@ -5677,6 +5684,19 @@ fn event_key_label(event: &KeyEvent) -> String {
     }
 }
 
+fn is_modifier_key(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Control
+                | NamedKey::Meta
+                | NamedKey::Shift
+        )
+    )
+}
+
 fn shortcut_name(event: &KeyEvent, mods: ModifiersState) -> String {
     let key = event_key_label(event);
     if key.is_empty() {
@@ -5991,6 +6011,21 @@ mod tests {
         assert!(clean.contains("safe[201~"));
         assert!(clean.contains('\r'));
         assert!(clean.contains('\t'));
+    }
+
+    #[test]
+    fn modifier_keys_are_ignored_for_terminal_input() {
+        for key in [
+            NamedKey::Alt,
+            NamedKey::AltGraph,
+            NamedKey::Control,
+            NamedKey::Meta,
+            NamedKey::Shift,
+        ] {
+            assert!(is_modifier_key(&Key::Named(key)));
+        }
+        assert!(!is_modifier_key(&Key::Named(NamedKey::Enter)));
+        assert!(!is_modifier_key(&Key::Character("c".into())));
     }
 
     #[test]
