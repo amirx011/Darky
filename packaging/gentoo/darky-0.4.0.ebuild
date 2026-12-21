@@ -11,7 +11,7 @@ HOMEPAGE="https://github.com/amirx011/Darky"
 SRC_URI="https://github.com/amirx011/Darky/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz"
 S="${WORKDIR}/Darky-${PV}"
 
-LICENSE="MIT"
+LICENSE="GPL-3+"
 SLOT="0"
 KEYWORDS="amd64 arm64"
 IUSE=""

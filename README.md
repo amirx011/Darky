@@ -13,7 +13,7 @@
   <a href="https://github.com/amirx011/Darky/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/amirx011/Darky/actions/workflows/tests.yml/badge.svg" /></a>
   <a href="https://github.com/amirx011/Darky/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/amirx011/Darky" /></a>
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-2e6bd6" />
-  <img alt="License" src="https://img.shields.io/badge/license-MIT-8cd2a0" />
+  <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-8cd2a0" />
 </p>
 
 ![Darky terminal window](docs/screenshots/main.png)
@@ -29,7 +29,7 @@ Darky is an independent, original implementation: it does not copy code from oth
 - **Workflow:** tabs follow the shell's working directory, split panes, scrollback search, command palette, clickable links, drag-and-drop paths, configurable keybindings, dynamic font zoom, unsafe-paste guard and opt-in OSC 52.
 - **Appearance:** Light/Dark/Follow-system appearance, six colour families (Blue, Orange, Purple, Green, Teal, Rose), theme-aware window controls, English LTR default and Persian RTL on `fa*` locales.
 - **Packaging:** `x86_64` and `aarch64` packages for Debian, RPM, Arch, Alpine, Void, Gentoo, Solus, Nix, AppImage and portable tarball.
-- **Legacy installer:** `crates/darky-legacy` and `legacy/` provide the original shell/theme stack for the remaining supported terminals. The pre-rewrite desktop edition is archived at [amirx011/Darky-legacy](https://github.com/amirx011/Darky-legacy).
+- **Legacy installer:** `crates/darky-legacy` and `legacy/` provide the original shell/theme stack for the remaining supported terminals.
 
 ## Build and install
 ```bash
@@ -74,4 +74,4 @@ cargo test --workspace --locked
 bash tests/run.sh
 ```
 
-Licensed under MIT © 2026 amirx011. Third-party dependencies remain under their respective permissive licences; see [`LICENSE`](LICENSE).
+Licensed under GNU General Public License v3.0 or later © 2026 amirx011. Third-party dependencies remain under their respective permissive licences; see [`LICENSE`](LICENSE).

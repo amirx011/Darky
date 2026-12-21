@@ -83,7 +83,7 @@ rustPlatform.buildRustPackage rec {
   meta = {
     description = "Native GPU terminal with themes, tabs and matte glass";
     homepage = "https://github.com/amirx011/Darky";
-    license = lib.licenses.mit;
+    license = lib.licenses.gpl3Plus;
     platforms = lib.platforms.linux;
     mainProgram = "darky";
   };

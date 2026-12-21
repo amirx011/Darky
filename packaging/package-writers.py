@@ -44,7 +44,7 @@ HOMEPAGE = "https://github.com/amirx011/Darky"
 MAINTAINER_NAME = "amirx011"
 MAINTAINER_EMAIL = "amirx011@users.noreply.github.com"
 MAINTAINER = f"{MAINTAINER_NAME} <{MAINTAINER_EMAIL}>"
-LICENSE = "MIT"
+LICENSE = "GPL-3.0-or-later"
 
 ALPINE_DEPS = [
     "so:libwayland-client.so.0",

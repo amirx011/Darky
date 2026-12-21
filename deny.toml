@@ -1,7 +1,9 @@
 [licenses]
-# Only permissive licences are allowed. Dependencies that offer a choice (for
-# example `MIT OR Apache-2.0 OR LGPL-2.1-or-later`) pass because one of the
-# alternatives is on this list; copyleft terms are never selected.
+# Only permissive licences are allowed for dependencies. Dependencies that
+# offer a choice (for example `MIT OR Apache-2.0 OR LGPL-2.1-or-later`) pass
+# because one of the alternatives is on this list; copyleft terms are never
+# selected. Darky's own workspace crates are GPL-3.0-or-later and are covered
+# by the explicit exceptions below so no copyleft dependency can slip in.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -16,6 +18,26 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+
+[[licenses.exceptions]]
+allow = ["GPL-3.0-or-later"]
+name = "darky"
+
+[[licenses.exceptions]]
+allow = ["GPL-3.0-or-later"]
+name = "darky-core"
+
+[[licenses.exceptions]]
+allow = ["GPL-3.0-or-later"]
+name = "darky-legacy"
+
+[[licenses.exceptions]]
+allow = ["GPL-3.0-or-later"]
+name = "darky-render"
+
+[[licenses.exceptions]]
+allow = ["GPL-3.0-or-later"]
+name = "darky-term"
 
 [bans]
 multiple-versions = "allow"

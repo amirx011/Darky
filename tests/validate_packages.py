@@ -221,7 +221,7 @@ def check_apk(path, version, arch):
             fail(f"apk control missing .PKGINFO: {names}")
         pkginfo = tf.extractfile(".PKGINFO").read().decode()
     for line in ["pkgname = darky", f"pkgver = {version}-r0",
-                 f"arch = {ARCH[arch]['apk']}", "license = MIT",
+                 f"arch = {ARCH[arch]['apk']}", "license = GPL-3.0-or-later",
                  f"datahash = {hashlib.sha256(data_raw).hexdigest()}"]:
         if line not in pkginfo:
             fail(f"apk .PKGINFO missing {line!r}")
@@ -445,7 +445,7 @@ def check_gpkg(path, version, arch):
         "CATEGORY": "x11-terms",
         "KEYWORDS": ARCH[arch]["gpkg"],
         "EAPI": "8",
-        "LICENSE": "MIT",
+        "LICENSE": "GPL-3.0-or-later",
     }
     for key, value in expected_meta.items():
         if metadata.get(key) != value:

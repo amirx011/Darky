@@ -14,7 +14,7 @@ depends="libwayland-client libwayland-egl libxkbcommon libxkbcommon-x11 libxcb l
  libXcursor libXi libXrandr vulkan-loader mesa fontconfig freetype hicolor-icon-theme"
 short_desc="Native GPU terminal with themes, tabs and matte glass"
 maintainer="amirx011 <amirx011@users.noreply.github.com>"
-license="MIT"
+license="GPL-3.0-or-later"
 homepage="https://github.com/amirx011/Darky"
 changelog="https://github.com/amirx011/Darky/commits/main"
 distfiles="https://github.com/amirx011/Darky/archive/refs/tags/v${version}.tar.gz"

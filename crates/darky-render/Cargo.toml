@@ -4,7 +4,7 @@ version = "0.4.0"
 rust-version = "1.90"
 edition = "2021"
 description = "Native wgpu/glyphon terminal renderer for Darky"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 darky-term = { path = "../darky-term", version = "0.4.0" }

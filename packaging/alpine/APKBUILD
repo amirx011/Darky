@@ -6,7 +6,7 @@ pkgrel=0
 pkgdesc="Native GPU terminal with themes, tabs and matte glass"
 url="https://github.com/amirx011/Darky"
 arch="x86_64 aarch64"
-license="MIT"
+license="GPL-3.0-or-later"
 depends="
 	wayland-libs-client
 	wayland-libs-egl

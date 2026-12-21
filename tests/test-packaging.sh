@@ -74,12 +74,12 @@ assert "COLOR_THEMES: [&str; 6]" in theme_rs and "MODES: [&str; 3]" in theme_rs
 app = root / "crates/darky-app/src"
 assert (app / "appearance.rs").is_file()
 ui = (app / "ui.rs").read_text()
-assert "https://github.com/amirx011/Darky-legacy" in ui and "HitAction::Mode" in ui
+assert "HitAction::Mode" in ui and "Darky-legacy" not in ui
 renderer = (root / "crates/darky-render/src/renderer.rs").read_text()
 assert "set_monospace_family" in renderer and "resolve_system_mono_family" in renderer
 assert (root / "scripts/gen-icons.py").is_file()
 readme = (root / "README.md").read_text()
-assert "github.com/amirx011/Darky-legacy" in readme
+assert "github.com/amirx011/Darky-legacy" not in readme
 PY'
 ck "appearance module detects portal, gsettings and KDE preferences" 'grep -q "org.freedesktop.appearance" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "org.gnome.desktop.interface" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "kdeglobals" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "parse_portal_color_scheme\|parse_kde_background_normal" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "SystemAppearance" "$ROOT/crates/darky-app/src/appearance.rs"'
 
@@ -264,7 +264,7 @@ assert "rustPlatform.buildRustPackage" in nix
 assert "cargoLock" in nix and "lockFile = ../../Cargo.lock;" in nix
 assert "src = ../..;" in nix
 assert 'cargoBuildFlags = [ "-p" "darky" ];' in nix
-assert 'mainProgram = "darky";' in nix and "license = lib.licenses.mit;" in nix
+assert 'mainProgram = "darky";' in nix and "license = lib.licenses.gpl3Plus;" in nix
 for dep in ["wayland", "libxkbcommon", "vulkan-loader", "libGL", "libEGL", "hicolor-icon-theme"]:
     assert dep in nix, dep
 assert "dev.darky.Darky.metainfo.xml" in nix and "darky.desktop.in" in nix

@@ -18,9 +18,6 @@ use darky_render::{
 use darky_term::{Color, CursorShape, Terminal};
 use std::collections::HashMap;
 
-/// Archived desktop edition of Darky, linked from settings.
-pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
-
 /// Font families offered in Settings -> Terminal.
 pub const FONT_FAMILIES: [&str; 3] = ["monospace", "JetBrainsMono Nerd Font", "JetBrains Mono"];
 
@@ -132,7 +129,6 @@ pub enum HitAction {
     Theme(String),
     ThemeMenuToggle,
     Mode(String),
-    OpenLink(String),
     StarshipPick(String),
     StarshipMenuToggle,
     Look(String),
@@ -3402,7 +3398,6 @@ impl<'a> FrameBuilder<'a> {
 
     fn draw_settings_general(&mut self, y: &mut f32, inner_x: f32, inner_w: f32, clip: Rect) {
         let s = self.s();
-        let rtl = self.layout.rtl;
         let msg = self.msg();
         let fg = col(self.colors.fg, 1.0);
         let accent = self.colors.accent;
@@ -3441,77 +3436,6 @@ impl<'a> FrameBuilder<'a> {
             Some(clip.tuple()),
         );
         self.register(reset_rect, HitAction::Reset, Some(clip));
-        *y += btn_h + gap;
-
-        // Link to the archived desktop edition on GitHub.
-        let link_rect = Rect::new(inner_x, *y, inner_w, btn_h);
-        let link_hover = self.hovered(&link_rect);
-        self.bordered(
-            link_rect.x,
-            link_rect.y,
-            link_rect.w,
-            link_rect.h,
-            10.0 * s,
-            if link_hover {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            if link_hover {
-                col(accent, 0.4)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let arrow_w = 20.0 * s;
-        let arrow_rect = Rect::new(
-            if rtl {
-                link_rect.x + 6.0 * s
-            } else {
-                link_rect.right() - arrow_w - 6.0 * s
-            },
-            link_rect.y,
-            arrow_w,
-            link_rect.h,
-        );
-        let (link_text_x, link_text_w) = if rtl {
-            (
-                arrow_rect.right() + 4.0 * s,
-                (link_rect.right() - arrow_rect.right() - 12.0 * s).max(1.0),
-            )
-        } else {
-            (
-                link_rect.x + 12.0 * s,
-                (arrow_rect.x - link_rect.x - 16.0 * s).max(1.0),
-            )
-        };
-        let link_shown = self.elide(msg.legacy_repo, FontFamily::Ui, 11.0 * s, link_text_w);
-        self.text_aligned(
-            Rect::new(link_text_x, link_rect.y, link_text_w, link_rect.h),
-            &link_shown,
-            11.0 * s,
-            if link_hover { col(accent, 1.0) } else { fg },
-            FontFamily::Ui,
-            false,
-            if rtl { Align::End } else { Align::Start },
-            Some(clip.tuple()),
-        );
-        self.text_aligned(
-            arrow_rect,
-            "↗",
-            11.0 * s,
-            col(accent, 1.0),
-            FontFamily::Ui,
-            true,
-            Align::Center,
-            Some(clip.tuple()),
-        );
-        self.register(
-            link_rect,
-            HitAction::OpenLink(LEGACY_REPO_URL.to_string()),
-            Some(clip),
-        );
         *y += btn_h + gap;
     }
 

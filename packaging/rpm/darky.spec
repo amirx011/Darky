@@ -4,7 +4,7 @@ Name:           darky
 Version:        @VERSION@
 Release:        1
 Summary:        Native GPU terminal with themes, tabs and matte glass
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://github.com/amirx011/Darky
 Source0:        %{name}-%{version}.tar.gz
 

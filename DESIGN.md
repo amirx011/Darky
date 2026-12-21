@@ -3,8 +3,9 @@
 Decisions behind the native renderer. The goal is browser-engine *quality*
 (retained state, display lists, layers, effects) with our own design and code:
 no Servo, WebRender, Blitz, Chromium or Firefox source is copied. Only public
-specifications and papers are used, and every dependency stays under a
-permissive licence (MIT / Apache-2.0 / BSD / ISC / Zlib / BSL-1.0 / Unicode).
+specifications and papers are used. Darky itself is licensed under
+GPL-3.0-or-later, and every dependency stays under a permissive licence
+(MIT / Apache-2.0 / BSD / ISC / Zlib / BSL-1.0 / Unicode).
 
 ## Current architecture
 

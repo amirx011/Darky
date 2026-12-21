@@ -16,7 +16,7 @@ Darky is a standalone, native Linux terminal emulator in Rust: `winit` UI, `wgpu
 ## Non-negotiable rules
 - **Stay independent and clean-room.** Darky must remain an original, standalone implementation. Never copy code from any other terminal or open-source project, even permissively licensed ones; study only public specifications, papers and high-level architecture. Every implementation must be our own design and code.
 - **No browser engine.** Never take code from Servo/WebRender, Blitz, Chromium or Firefox. Do not add Tauri/WebKit/xterm.js/Node tooling.
-- **Licences:** permissive only (MIT/Apache-2.0/BSD/ISC/Zlib/BSL-1.0/Unicode); `deny.toml` and `cargo deny` are authoritative.
+- **Licences:** Darky is GPL-3.0-or-later; dependencies must stay permissive only (MIT/Apache-2.0/BSD/ISC/Zlib/BSL-1.0/Unicode); `deny.toml` and `cargo deny` are authoritative.
 - **UI contract:** English LTR by default; RTL only for `fa*` locales. Window 980×620, minimum 640×400. Tab title = CWD basename, tooltip = full path. Keep themes, fonts, cursor shape and config compatibility intact.
 - **Appearance and colour are separate:** `theme` is one of `blue`, `orange`, `purple`, `green`, `teal`, `rose`; `mode` is `dark`, `light` or `system`. Resolve with `theme::resolve_theme`; migrate legacy `-light` ids on load.
 - **Untrusted terminal input:** every new escape sequence needs bounds and a regression/fuzz test. Clamp lengths, memory and coordinates.

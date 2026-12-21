@@ -2387,7 +2387,6 @@ impl App {
                     self.schedule_save();
                 }
             }
-            HitAction::OpenLink(url) => open_url(&url),
             HitAction::StarshipPick(palette) => {
                 self.ui.starship_menu_open = false;
                 self.pick_starship_theme(&palette);
