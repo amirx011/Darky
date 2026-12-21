@@ -102,7 +102,6 @@ pub enum SettingsTab {
     #[default]
     Appearance,
     Terminal,
-    General,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2809,7 +2808,6 @@ impl<'a> FrameBuilder<'a> {
                 &starship_sub,
                 &starship_swatches,
             ),
-            SettingsTab::General => self.draw_settings_general(&mut y, inner_x, inner_w, clip),
         }
         y += 8.0 * s;
 
@@ -2917,11 +2915,10 @@ impl<'a> FrameBuilder<'a> {
             self.colors.control_border,
         );
         let tab_pad = 3.0 * s;
-        let tab_w = (track.w - tab_pad * 2.0) / 3.0;
+        let tab_w = (track.w - tab_pad * 2.0) / 2.0;
         let tabs = [
             (SettingsTab::Appearance, msg.appearance),
             (SettingsTab::Terminal, msg.tab_terminal),
-            (SettingsTab::General, msg.tab_general),
         ];
         for (idx, (tab, label)) in tabs.iter().enumerate() {
             let tx = if rtl {
@@ -3129,6 +3126,7 @@ impl<'a> FrameBuilder<'a> {
             card,
         );
         *y += card_h + gap;
+        self.draw_settings_reset(y, inner_x, inner_w, clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3396,7 +3394,7 @@ impl<'a> FrameBuilder<'a> {
         *y += card_h + gap;
     }
 
-    fn draw_settings_general(&mut self, y: &mut f32, inner_x: f32, inner_w: f32, clip: Rect) {
+    fn draw_settings_reset(&mut self, y: &mut f32, inner_x: f32, inner_w: f32, clip: Rect) {
         let s = self.s();
         let msg = self.msg();
         let fg = col(self.colors.fg, 1.0);
