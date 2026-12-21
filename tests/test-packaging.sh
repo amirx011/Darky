@@ -127,7 +127,34 @@ printf 'PNG' > "$SPECIAL_HOME/portable/darky-128.png"
 cp "$ROOT/packaging/common/darky.desktop.in" "$SPECIAL_HOME/portable/darky.desktop"
 SPECIAL_RC=0
 HOME="$SPECIAL_HOME" bash "$SPECIAL_HOME/portable/install.sh" >/dev/null 2>&1 || SPECIAL_RC=$?
-ck "portable installer works with & and | in HOME" '[[ $SPECIAL_RC -eq 0 ]] && grep -qxF "Exec=$SPECIAL_HOME/.local/bin/darky" "$SPECIAL_HOME/.local/share/applications/darky.desktop"'
+ck "portable installer works with & and | in HOME" '[[ $SPECIAL_RC -eq 0 ]] && grep -qxF "Exec=\"$SPECIAL_HOME/.local/bin/darky\"" "$SPECIAL_HOME/.local/share/applications/darky.desktop" && grep -qxF "TryExec=$SPECIAL_HOME/.local/bin/darky" "$SPECIAL_HOME/.local/share/applications/darky.desktop"'
+SPACE_HOME="$TEST_TMP/home with spaces"
+mkdir -p "$SPACE_HOME/portable"
+cp "$ROOT/packaging/portable/install.sh" "$SPACE_HOME/portable/install.sh"
+printf '#!/bin/sh\nexit 0\n' > "$SPACE_HOME/portable/darky"
+chmod +x "$SPACE_HOME/portable/darky"
+printf 'PNG' > "$SPACE_HOME/portable/darky.png"
+printf 'PNG' > "$SPACE_HOME/portable/darky-128.png"
+cp "$ROOT/packaging/common/darky.desktop.in" "$SPACE_HOME/portable/darky.desktop"
+SPACE_RC=0
+HOME="$SPACE_HOME" bash "$SPACE_HOME/portable/install.sh" >/dev/null 2>&1 || SPACE_RC=$?
+ck "portable installer quotes HOME with spaces" '[[ $SPACE_RC -eq 0 ]] && grep -qxF "Exec=\"$SPACE_HOME/.local/bin/darky\"" "$SPACE_HOME/.local/share/applications/darky.desktop"'
+PERCENT_HOME="$TEST_TMP/home-%percent"
+mkdir -p "$PERCENT_HOME/portable"
+cp "$ROOT/packaging/portable/install.sh" "$PERCENT_HOME/portable/install.sh"
+printf '#!/bin/sh\nexit 0\n' > "$PERCENT_HOME/portable/darky"
+chmod +x "$PERCENT_HOME/portable/darky"
+printf 'PNG' > "$PERCENT_HOME/portable/darky.png"
+printf 'PNG' > "$PERCENT_HOME/portable/darky-128.png"
+cp "$ROOT/packaging/common/darky.desktop.in" "$PERCENT_HOME/portable/darky.desktop"
+PERCENT_RC=0
+HOME="$PERCENT_HOME" bash "$PERCENT_HOME/portable/install.sh" >/dev/null 2>&1 || PERCENT_RC=$?
+ck "portable installer escapes literal percent in Exec" '[[ $PERCENT_RC -eq 0 ]] && grep -qxF "Exec=\"$TEST_TMP/home-%%percent/.local/bin/darky\"" "$PERCENT_HOME/.local/share/applications/darky.desktop"'
+REL_RC=0
+HOME="relative/home" bash "$ROOT/packaging/portable/install.sh" >/dev/null 2>&1 || REL_RC=$?
+EMPTY_RC=0
+HOME="" bash "$ROOT/packaging/portable/install.sh" >/dev/null 2>&1 || EMPTY_RC=$?
+ck "portable installer rejects empty or relative HOME" '[[ $REL_RC -ne 0 && $EMPTY_RC -ne 0 ]]'
 ck "build/install scripts target native binary only" 'grep -q "target/release/darky" "$ROOT/scripts/install.sh" && grep -q "cargo build --release --locked -p darky" "$ROOT/scripts/install.sh" && ! grep -q "webkit\|Tauri\|npm\|src-tauri" "$ROOT/scripts/install.sh"'
 ck "bump-version script is valid shell" 'bash -n "$ROOT/scripts/bump-version.sh" && grep -q "packaging/arch/PKGBUILD" "$ROOT/scripts/bump-version.sh" && grep -q "VERSION" "$ROOT/scripts/bump-version.sh"'
 ck "workflow files test native Rust app and publish releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/tests.yml" && grep -q "target/release/darky" "$ROOT/.github/workflows/tests.yml" && ! grep -q "npm\|tauri\|webkit2gtk" "$ROOT/.github/workflows/tests.yml" "$ROOT/.github/workflows/release.yml"'

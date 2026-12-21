@@ -3,6 +3,15 @@
 # Configuration in ~/.config/darky is intentionally left in place.
 set -euo pipefail
 
+if [ -z "${HOME:-}" ] || [[ "$HOME" != /* ]]; then
+    echo "Darky: HOME must be set to an absolute path" >&2
+    exit 1
+fi
+if [[ "$HOME" == *$'\n'* || "$HOME" == *$'\r'* ]]; then
+    echo "Darky: HOME must not contain newline characters" >&2
+    exit 1
+fi
+
 DEST="$HOME/.local/bin/darky"
 DESKTOP="$HOME/.local/share/applications/darky.desktop"
 ICON_DIR="$HOME/.local/share/icons/hicolor"

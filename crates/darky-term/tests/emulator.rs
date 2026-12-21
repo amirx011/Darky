@@ -531,6 +531,33 @@ fn cursor_queries_origin_mode_and_tab_stops() {
 }
 
 #[test]
+fn osc7_requires_an_absolute_clean_path() {
+    let mut t = Terminal::new(20, 3, 10);
+    t.feed(b"\x1b]7;file:///tmp/valid%20dir\x1b\\");
+    assert_eq!(t.cwd.as_deref(), Some("/tmp/valid dir"));
+
+    for sequence in [
+        "\x1b]7;relative/path\x1b\\",
+        "\x1b]7;file://host\x1b\\",
+        "\x1b]7;file://\x1b\\",
+        "\x1b]7;file:///tmp/bad%00path\x1b\\",
+        "\x1b]7;file:///tmp/bad%1bpath\x1b\\",
+    ] {
+        t.feed(sequence.as_bytes());
+        assert_eq!(t.cwd.as_deref(), Some("/tmp/valid dir"), "{sequence:?}");
+    }
+}
+
+#[test]
+fn rep_is_bounded() {
+    let mut t = Terminal::new(4, 1100, 10);
+    t.feed(b"x\x1b[5000b");
+    assert_eq!(row_text(&t, 1023), "xxxx");
+    assert_eq!(row_text(&t, 1024), "x");
+    assert_eq!(row_text(&t, 1025), "");
+}
+
+#[test]
 fn hostile_osc_strings_do_not_panic() {
     let mut t = Terminal::new(80, 24, 100);
     // Multibyte UTF-8 must never be split inside percent or hex decoding.
@@ -1435,4 +1462,48 @@ fn inline_graphics_caps_image_count() {
         t.feed(seq.as_bytes());
     }
     assert!(t.graphics.images.len() <= 512);
+}
+
+#[test]
+fn malformed_extended_colors_do_not_leak_sgr_parameters() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b[38;5mA\x1b[0m");
+    t.feed(b"\x1b[48;2;1;2mB\x1b[0m");
+    t.feed(b"\x1b[38;2;300;0;0;1mC\x1b[0m");
+    t.feed(b"\x1b[58;5mD\x1b[0m");
+    let cells = &t.lines()[0].cells;
+    assert_eq!(cells[0].fg, Color::Default);
+    assert!(!cells[0].attrs.blink);
+    assert_eq!(cells[1].bg, Color::Default);
+    assert!(!cells[1].attrs.blink);
+    assert_eq!(cells[2].fg, Color::Default);
+    assert!(cells[2].attrs.bold);
+    assert_eq!(cells[3].underline_color, Color::Default);
+    assert!(!cells[3].attrs.blink);
+}
+
+#[test]
+fn osc8_rejects_oversized_uris_and_client_ids() {
+    let mut t = Terminal::new(20, 2, 10);
+    let long_uri = format!("https://example.com/{}", "a".repeat(9000));
+    t.feed(format!("\x1b]8;;{long_uri}\x1b\\x\x1b]8;;\x1b\\").as_bytes());
+    assert!(t.hyperlinks.is_empty());
+    assert_eq!(t.lines()[0].cells[0].hyperlink, None);
+
+    let long_id = "i".repeat(300);
+    t.feed(format!("\x1b]8;id={long_id};https://ok.example/\x1b\\y\x1b]8;;\x1b\\").as_bytes());
+    assert_eq!(t.hyperlinks.len(), 1);
+    let id = t.lines()[0].cells[1].hyperlink.expect("hyperlink id");
+    assert_eq!(
+        t.hyperlinks.get(&id).map(String::as_str),
+        Some("https://ok.example/")
+    );
+}
+
+#[test]
+fn restore_cursor_without_saved_state_resets_charset_and_origin() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b[3;1H\x1b[?6h\x1b(0\x1b8q");
+    assert_eq!(t.cursor_position(), (1, 0));
+    assert_eq!(row_text(&t, 0), "q");
 }

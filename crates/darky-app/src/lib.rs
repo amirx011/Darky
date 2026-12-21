@@ -494,10 +494,36 @@ fn directory_title(path: &str) -> String {
         .to_string()
 }
 
+const MAX_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PNG_DIMENSION: u32 = 4096;
+const MAX_PNG_RGBA_BYTES: usize = 64 * 1024 * 1024;
+
 pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() > MAX_PNG_INPUT_BYTES {
+        return None;
+    }
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    {
+        let hdr = reader.info();
+        if hdr.width == 0
+            || hdr.height == 0
+            || hdr.width > MAX_PNG_DIMENSION
+            || hdr.height > MAX_PNG_DIMENSION
+        {
+            return None;
+        }
+        let rgba_bytes = (hdr.width as usize)
+            .checked_mul(hdr.height as usize)?
+            .checked_mul(4)?;
+        if rgba_bytes > MAX_PNG_RGBA_BYTES {
+            return None;
+        }
+    }
+    if reader.output_buffer_size() > MAX_PNG_RGBA_BYTES {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let data = &buf[..info.buffer_size()];
@@ -518,6 +544,12 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return None,
     };
+    let expected = (info.width as usize)
+        .checked_mul(info.height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
     Some((info.width, info.height, rgba))
 }
 
@@ -5023,9 +5055,16 @@ fn normalize_paste(text: &str) -> String {
         .collect()
 }
 
+fn url_scheme_allowed(url: &str) -> bool {
+    let allowed = ["http://", "https://", "mailto:"];
+    allowed.iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    })
+}
+
 fn open_url(url: &str) {
-    let allowed = ["http://", "https://", "mailto:", "file://"];
-    if !allowed.iter().any(|scheme| url.starts_with(scheme)) {
+    if !url_scheme_allowed(url) {
         return;
     }
     let url = url.to_string();
@@ -5648,5 +5687,17 @@ mod tests {
         assert!(!gesture_starts_selection(Some(MouseButton::Middle)));
         assert!(!gesture_starts_selection(None));
         assert!(gesture_starts_selection(Some(MouseButton::Left)));
+    }
+
+    #[test]
+    fn open_url_allows_only_web_and_mail_schemes() {
+        assert!(url_scheme_allowed("http://example.com"));
+        assert!(url_scheme_allowed("https://example.com/path?q=1"));
+        assert!(url_scheme_allowed("HTTPS://example.com"));
+        assert!(url_scheme_allowed("mailto:user@example.com"));
+        assert!(!url_scheme_allowed("file:///etc/passwd"));
+        assert!(!url_scheme_allowed("javascript:alert(1)"));
+        assert!(!url_scheme_allowed("https:/"));
+        assert!(!url_scheme_allowed(""));
     }
 }

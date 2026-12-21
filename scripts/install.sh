@@ -12,6 +12,28 @@
 # Nothing here needs root; system build dependencies are only checked.
 set -euo pipefail
 
+if [ -z "${HOME:-}" ] || [[ "$HOME" != /* ]]; then
+    echo "Darky: HOME must be set to an absolute path" >&2
+    exit 1
+fi
+if [[ "$HOME" == *$'\n'* || "$HOME" == *$'\r'* ]]; then
+    echo "Darky: HOME must not contain newline characters" >&2
+    exit 1
+fi
+
+quote_desktop_exec() {
+    local LC_ALL=C s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case "$c" in
+            '\' | '"' | '$' | '`') out+="\\$c" ;;
+            '%') out+="%%" ;;
+            *) out+="$c" ;;
+        esac
+    done
+    printf '"%s"' "$out"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 NO_BUILD=0
@@ -126,9 +148,14 @@ install -m 644 "$REPO_DIR/assets/icons/128x128.png" "$ICON_DIR/128x128/apps/dark
 install -m 644 "$REPO_DIR/assets/icons/512x512.png" "$ICON_DIR/512x512/apps/darky.png"
 
 template="$(cat "$REPO_DIR/packaging/common/darky.desktop.in")"
-# Bash 5.2+ treats `&` in a substitution replacement as the matched text.
-shopt -u patsub_replacement 2>/dev/null || true
-printf '%s\n' "${template//@EXEC@/$DEST/darky}" > "$APPS/darky.desktop"
+exec_arg="$(quote_desktop_exec "$DEST/darky")"
+printf '%s\n' "$template" | while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        "Exec=@EXEC@") printf 'Exec=%s\n' "$exec_arg" ;;
+        "TryExec=@EXEC@") printf 'TryExec=%s\n' "$DEST/darky" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done > "$APPS/darky.desktop"
 chmod 644 "$APPS/darky.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

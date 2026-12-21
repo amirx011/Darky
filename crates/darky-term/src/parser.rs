@@ -56,6 +56,7 @@ const MAX_APC: usize = 8 * 1024 * 1024; // one inline-graphics chunk
 const MAX_CSI_PARAMS: usize = 256;
 const MAX_CSI_PREFIX: usize = 8;
 const MAX_CSI_INTERMEDIATES: usize = 16;
+const MAX_RETAINED_STRING: usize = 64 * 1024;
 
 impl Parser {
     pub fn advance(&mut self, term: &mut Terminal, bytes: &[u8]) {
@@ -84,7 +85,11 @@ impl Parser {
         self.prefix.clear();
         self.params.clear();
         self.intermediates.clear();
-        self.string.clear();
+        if self.string.capacity() > MAX_RETAINED_STRING {
+            self.string = Vec::new();
+        } else {
+            self.string.clear();
+        }
         self.string_overflow = false;
     }
 

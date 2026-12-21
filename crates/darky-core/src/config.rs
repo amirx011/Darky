@@ -110,8 +110,17 @@ pub fn save_config_to(path: &Path, raw: &str) -> Result<(), String> {
             .and_then(|n| n.to_str())
             .unwrap_or("config.json");
         let backup = path.with_file_name(format!("{name}.darky-backup"));
-        if !backup.exists() {
-            let _ = fs::copy(path, &backup);
+        if fs::symlink_metadata(&backup).is_err() {
+            if let Ok(raw) = fs::read(path) {
+                if let Ok(mut file) = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&backup)
+                {
+                    let _ = file.write_all(&raw).and_then(|_| file.sync_all());
+                }
+            }
         }
     }
 
@@ -223,6 +232,31 @@ mod tests {
         save_conf_to(&path, raw).unwrap();
         assert_eq!(load_conf_from(&path).as_deref(), Some(raw));
         assert!(path.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn backup_does_not_follow_preexisting_symlink() {
+        let dir = std::env::temp_dir().join(format!("darky-config-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"theme":"blue"}"#).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let backup = dir.join("config.json.darky-backup");
+        std::os::unix::fs::symlink(&victim, &backup).unwrap();
+        save_config_to(&path, r#"{"theme":"rose"}"#).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(fs::symlink_metadata(&backup)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,10 @@ use crate::inline_graphics::InlineGraphics;
 use crate::parser::Parser;
 use unicode_width::UnicodeWidthChar;
 
+const MAX_HYPERLINK_URI: usize = 8 * 1024;
+const MAX_HYPERLINK_ID: usize = 256;
+const MAX_REPEAT: usize = 4096;
+
 pub const KEY_MOD_SHIFT: u8 = 0x01;
 pub const KEY_MOD_ALT: u8 = 0x02;
 pub const KEY_MOD_CTRL: u8 = 0x04;
@@ -848,28 +852,40 @@ impl Terminal {
         let alt = self.alt_active;
         let top = self.active_screen().scroll_top.min(rows - 1);
         let bottom = self.active_screen().scroll_bottom.min(rows - 1).max(top);
+        let height = bottom - top + 1;
+        let count = count.min(height);
+        if count == 0 {
+            return;
+        }
         let (left, right) = self.horizontal_margins();
         let pen = self.erase_pen();
         if alt {
             scroll_region_up(&mut self.alt.lines, top, bottom, count, &pen, left, right);
         } else {
-            for _ in 0..count {
-                if top == 0
-                    && bottom + 1 == rows
-                    && left == 0
-                    && right == cols
-                    && !self.primary.lines.is_empty()
-                {
+            let full_width_top = top == 0
+                && bottom + 1 == rows
+                && left == 0
+                && right == cols
+                && !self.primary.lines.is_empty();
+            if full_width_top {
+                for _ in 0..count {
                     // Full-width scroll at the top: move the line into history
                     // and append a blank row at the bottom.
                     let line = self.primary.lines.remove(0);
                     self.scrollback.push(line);
                     self.scrolled_lines += 1;
-                    let cols = self.cols;
                     self.primary.lines.insert(bottom, Line::new(cols, &pen));
-                } else {
-                    scroll_region_up(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
                 }
+            } else {
+                scroll_region_up(
+                    &mut self.primary.lines,
+                    top,
+                    bottom,
+                    count,
+                    &pen,
+                    left,
+                    right,
+                );
             }
         }
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
@@ -887,9 +903,15 @@ impl Terminal {
         if alt {
             scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen, left, right);
         } else {
-            for _ in 0..count {
-                scroll_region_down(&mut self.primary.lines, top, bottom, 1, &pen, left, right);
-            }
+            scroll_region_down(
+                &mut self.primary.lines,
+                top,
+                bottom,
+                count,
+                &pen,
+                left,
+                right,
+            );
         }
         self.dirty = true;
         self.dirty_rows.fill(true);
@@ -1060,6 +1082,8 @@ impl Terminal {
             s.cursor_y = 0;
             s.pen = Pen::default();
             s.wrap_next = false;
+            s.origin_mode = false;
+            s.charset = 0;
         }
     }
 
@@ -1583,7 +1607,7 @@ impl Terminal {
             }
             b'b' => {
                 // REP repeat last printed char
-                let count = p(0, 1);
+                let count = p(0, 1).min(MAX_REPEAT);
                 if let Some(ch) = self.last_printed {
                     for _ in 0..count {
                         self.print_char(ch);
@@ -2074,6 +2098,8 @@ impl Terminal {
                     if let Some((color, used)) = parse_extended_color(&groups, i, true) {
                         pen.pen.fg = color;
                         consumed = used;
+                    } else {
+                        consumed = malformed_color_tail(&groups, i);
                     }
                 }
                 39 => pen.pen.fg = Color::Default,
@@ -2082,6 +2108,8 @@ impl Terminal {
                     if let Some((color, used)) = parse_extended_color(&groups, i, false) {
                         pen.pen.bg = color;
                         consumed = used;
+                    } else {
+                        consumed = malformed_color_tail(&groups, i);
                     }
                 }
                 49 => pen.pen.bg = Color::Default,
@@ -2091,6 +2119,8 @@ impl Terminal {
                     if let Some((color, used)) = parse_extended_color(&groups, i, true) {
                         pen.pen.underline_color = color;
                         consumed = used;
+                    } else {
+                        consumed = malformed_color_tail(&groups, i);
                     }
                 }
                 59 => pen.pen.underline_color = Color::Default,
@@ -2142,29 +2172,22 @@ impl Terminal {
                 self.title = rest.to_string();
             }
             "7" => {
-                if !rest.is_empty() {
-                    let path = rest.strip_prefix("file://").unwrap_or(rest);
-                    // file://hostname/path -> /path
-                    let path = if let Some(idx) = path.find('/') {
-                        &path[idx..]
-                    } else {
-                        path
-                    };
-                    self.cwd = Some(percent_decode(path));
+                if let Some(path) = parse_osc7_cwd(rest) {
+                    self.cwd = Some(path);
                 }
             }
             "8" => {
                 let mut it = rest.splitn(2, ';');
                 let params = it.next().unwrap_or("");
                 let uri = it.next().unwrap_or("");
-                if uri.is_empty() {
+                if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI {
                     self.current_hyperlink = None;
                     self.active_screen_mut().pen.hyperlink = None;
                 } else {
                     let client_id = params
                         .split(':')
                         .find_map(|p| p.strip_prefix("id="))
-                        .filter(|v| !v.is_empty());
+                        .filter(|v| !v.is_empty() && v.len() <= MAX_HYPERLINK_ID);
                     self.prune_hyperlinks();
                     // Client ids are arbitrary strings and must never collide
                     // with internal ids; map them to private ones.
@@ -2679,6 +2702,24 @@ fn parse_params(raw: &[u8]) -> Vec<Vec<u16>> {
     out
 }
 
+/// How many following semicolon groups belong to a malformed/incomplete
+/// extended colour (`38;5`, `38;2;r;g`, out-of-range channels). Without this
+/// the leftover numbers would be reinterpreted as unrelated SGR attributes.
+fn malformed_color_tail(groups: &[Vec<u16>], index: usize) -> usize {
+    let Some(group) = groups.get(index) else {
+        return 0;
+    };
+    if group.len() != 1 {
+        return 0;
+    }
+    let remaining = groups.len().saturating_sub(index + 1);
+    match groups.get(index + 1).and_then(|g| g.first()).copied() {
+        Some(2) => remaining.min(4),
+        Some(5) => remaining.min(2),
+        _ => remaining.min(1),
+    }
+}
+
 fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<(Color, usize)> {
     let channel = |value: u16| (value <= 255).then_some(value as u8);
     let group = groups.get(index)?;
@@ -2989,6 +3030,26 @@ fn format_rgb_osc(rgb: Rgb) -> String {
         rgb[1] as u16 * 257,
         rgb[2] as u16 * 257
     )
+}
+
+fn parse_osc7_cwd(rest: &str) -> Option<String> {
+    if rest.is_empty() {
+        return None;
+    }
+    let path = if let Some(after_scheme) = rest.strip_prefix("file://") {
+        let slash = after_scheme.find('/')?;
+        &after_scheme[slash..]
+    } else {
+        rest
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode(path);
+    if !decoded.starts_with('/') || decoded.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn percent_decode(s: &str) -> String {

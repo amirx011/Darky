@@ -2,11 +2,16 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Upper bound on bytes waiting to be written to a stalled shell. Without it a
+/// program that floods terminal queries without reading stdin could grow the
+/// writer queue until the process runs out of memory.
+const MAX_PENDING_WRITE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Events sent from a PTY session to the UI.
 #[derive(Clone, Debug)]
@@ -19,6 +24,7 @@ pub enum PtyEvent {
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Sender<Vec<u8>>,
+    pending: Arc<AtomicUsize>,
     child: Box<dyn Child + Send + Sync>,
     pid: Option<u32>,
     reaped: bool,
@@ -142,18 +148,20 @@ impl PtyManager {
         let pid = child.process_id();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        // Unbounded queue: the UI thread must never block on a stalled shell,
-        // and typed input or terminal protocol replies must never be dropped.
+        // The UI thread must never block on a stalled shell, so writes are
+        // queued for a dedicated writer thread. The queue is bounded by
+        // MAX_PENDING_WRITE_BYTES so a stalled child cannot exhaust memory.
         let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let writer_pending = Arc::clone(&pending);
         if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-writer-{id}"))
             .spawn(move || {
                 while let Ok(data) = writer_rx.recv() {
-                    if writer
-                        .write_all(&data)
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
+                    let len = data.len();
+                    let result = writer.write_all(&data).and_then(|_| writer.flush());
+                    writer_pending.fetch_sub(len, Ordering::AcqRel);
+                    if result.is_err() {
                         break;
                     }
                 }
@@ -207,6 +215,7 @@ impl PtyManager {
             PtySession {
                 master: pair.master,
                 writer: writer_tx,
+                pending,
                 child,
                 pid,
                 reaped: false,
@@ -248,10 +257,30 @@ impl PtyManager {
     pub fn write_bytes(&self, id: u32, data: &[u8]) -> Result<(), String> {
         let sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
         let session = sessions.get(&id).ok_or("unknown terminal session")?;
-        session
-            .writer
-            .send(data.to_vec())
-            .map_err(|_| "could not write to terminal: session closed".to_string())
+        let len = data.len();
+        let mut current = session.pending.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(len)
+                .filter(|next| *next <= MAX_PENDING_WRITE_BYTES)
+            else {
+                return Err("could not write to terminal: input queue is full".to_string());
+            };
+            match session.pending.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        if session.writer.send(data.to_vec()).is_err() {
+            session.pending.fetch_sub(len, Ordering::AcqRel);
+            return Err("could not write to terminal: session closed".to_string());
+        }
+        Ok(())
     }
 
     pub fn resize(
@@ -284,9 +313,22 @@ impl PtyManager {
             sessions.remove(&id)
         };
         if let Some(session) = session {
-            let _ = thread::Builder::new()
+            let slot = Arc::new(Mutex::new(Some(session)));
+            let thread_slot = Arc::clone(&slot);
+            let spawned = thread::Builder::new()
                 .name("darky-pty-reap".into())
-                .spawn(move || reap_session(session, Duration::from_millis(1500)));
+                .spawn(move || {
+                    let session = thread_slot.lock().ok().and_then(|mut guard| guard.take());
+                    if let Some(session) = session {
+                        reap_session(session, Duration::from_millis(1500));
+                    }
+                });
+            if spawned.is_err() {
+                let session = slot.lock().ok().and_then(|mut guard| guard.take());
+                if let Some(session) = session {
+                    reap_session(session, Duration::from_millis(200));
+                }
+            }
         }
         Ok(())
     }
@@ -591,6 +633,45 @@ mod tests {
             std::path::Path::new(&cwd).is_dir(),
             "cwd not a directory: {cwd}"
         );
+        manager.close(id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_queue_is_bounded_when_shell_stops_reading() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("darky-pty-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stall.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some(script.to_string_lossy().into_owned()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn stall script");
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut full = None;
+        for _ in 0..2048 {
+            if let Err(err) = manager.write_bytes(id, &chunk) {
+                full = Some(err);
+                break;
+            }
+        }
+        let err = full.expect("stalled PTY writer queue grew without bound");
+        assert!(err.contains("queue is full"), "unexpected error: {err}");
         manager.close(id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
