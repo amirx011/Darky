@@ -553,13 +553,18 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((info.width, info.height, rgba))
 }
 
-fn logo_image(id: u32, bytes: &[u8]) -> Option<Image> {
-    let (width, height, pixels) = decode_png_rgba(bytes)?;
+fn logo_image(id: u32, bytes: &[u8], tint: [u8; 3], generation: u64) -> Option<Image> {
+    let (width, height, mut pixels) = decode_png_rgba(bytes)?;
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[0] = tint[0];
+        px[1] = tint[1];
+        px[2] = tint[2];
+    }
     Some(Image {
         id,
         width,
         height,
-        generation: 0,
+        generation,
         pixels,
     })
 }
@@ -599,17 +604,19 @@ impl App {
         };
 
         let mut logos = Vec::new();
-        if let Some(img) = logo_image(
-            icons::LOGO_SMALL_ID,
-            include_bytes!("../../../assets/icons/48x48.png"),
-        ) {
-            logos.push(img);
-        }
         let window_icon_palette =
             resolve_theme(&presets, &config.theme, &config.mode, system_light)
                 .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
         let (icon_fg, icon_bg) = window_icon_palette.unwrap_or(([230, 230, 230], [13, 14, 18]));
         let window_icon_generation = 1;
+        if let Some(img) = logo_image(
+            icons::LOGO_SMALL_ID,
+            include_bytes!("../../../assets/icons/mark.png"),
+            icon_fg,
+            window_icon_generation,
+        ) {
+            logos.push(img);
+        }
         logos.extend(window_icon_sources.images(icon_fg, icon_bg, window_icon_generation));
 
         Self {
@@ -843,7 +850,15 @@ impl App {
         }
         self.window_icon_palette = Some((fg, bg));
         self.window_icon_generation = self.window_icon_generation.wrapping_add(1);
-        self.logos.retain(|img| img.id == icons::LOGO_SMALL_ID);
+        self.logos.clear();
+        if let Some(img) = logo_image(
+            icons::LOGO_SMALL_ID,
+            include_bytes!("../../../assets/icons/mark.png"),
+            fg,
+            self.window_icon_generation,
+        ) {
+            self.logos.push(img);
+        }
         self.logos.extend(
             self.window_icon_sources
                 .images(fg, bg, self.window_icon_generation),
@@ -5099,6 +5114,23 @@ pub fn run_desktop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titlebar_logo_has_transparent_background_and_tints_to_foreground() {
+        let bytes = include_bytes!("../../../assets/icons/mark.png");
+        let (width, height, pixels) = decode_png_rgba(bytes).expect("mark.png decodes");
+        assert_eq!((width, height), (128, 128));
+        assert_eq!(pixels[3], 0, "corner must be transparent");
+        assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
+        let img = logo_image(icons::LOGO_SMALL_ID, bytes, [10, 20, 30], 7).expect("logo image");
+        assert_eq!(img.generation, 7);
+        assert!(img
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[0] == 10 && px[1] == 20 && px[2] == 30));
+    }
 
     #[test]
     fn drop_paths_wait_for_real_drop() {
