@@ -1,13 +1,16 @@
-# ── Internal notes ─────────────────────────────
+# ── Internal notes and local QA ─────────────────
 points.md
 AGENTS.md
-
-# ── Local QA campaign archive ──────────────────
 docs/qa/
 
-# ── Editor / tooling leftovers ─────────────────
+# ── Local tooling and temporary files ───────────
+.opencode/
+.vscode/
+.idea/
 .polydev/
 .base/
+*.log
+*.tmp
 *.swp
 *~
 .DS_Store
