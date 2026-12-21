@@ -84,7 +84,7 @@ PY'
 ck "appearance module detects portal, gsettings and KDE preferences" 'grep -q "org.freedesktop.appearance" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "org.gnome.desktop.interface" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "kdeglobals" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "parse_portal_color_scheme\|parse_kde_background_normal" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "SystemAppearance" "$ROOT/crates/darky-app/src/appearance.rs"'
 
 # ── icons and desktop assets ──────────────────
-ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "fill=\"#050608\"" "$ROOT/assets/icon.svg" && grep -q "fill-rule=\"evenodd\"" "$ROOT/assets/icon.svg" && grep -q "stroke=\"#161C25\"" "$ROOT/assets/icon.svg" && grep -q "id=\"sideGrad\"" "$ROOT/assets/icon.svg" && cmp -s "$ROOT/assets/icon.svg" "$ROOT/assets/mark.svg" && [ -s "$ROOT/assets/icons/mark.png" ]'
+ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "fill=\"#050608\"" "$ROOT/assets/icon.svg" && grep -q "fill-rule=\"evenodd\"" "$ROOT/assets/icon.svg" && grep -q "stroke=\"#2C3645\"" "$ROOT/assets/icon.svg" && grep -q "id=\"sideGrad\"" "$ROOT/assets/icon.svg" && cmp -s "$ROOT/assets/icon.svg" "$ROOT/assets/mark.svg" && [ -s "$ROOT/assets/icons/mark.png" ]'
 for size in 16 32 48 64 128 256 512; do
     ck "icon ${size}x${size}.png exists" '[ -s "$ROOT/assets/icons/${size}x${size}.png" ]'
 done
