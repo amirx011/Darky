@@ -100,8 +100,9 @@ resulting change is persisted with the debounced config writer.
 
 - **Two-row top bar.** The title bar (`titlebar_h`, page colour) carries the
   bat icon mark (no wordmark), drag region, double-click maximize and window
-  controls loaded from the active system icon theme (`icons.rs`, tinted to the
-  resolved theme foreground; Breeze vector geometry is the fallback). The
+  controls matching the active desktop (`icons.rs`: KDE decoration vectors or
+  Aurorae assets on Plasma, tinted system icon theme on GTK/GNOME; Breeze
+  vector geometry is the fallback). The
   toolbar (`toolbar_h`, slightly lighter) carries the tab strip, new-tab
   button and settings toggle. `Layout::topbar_h` is their sum and both the
   terminal and the settings panel start below it.

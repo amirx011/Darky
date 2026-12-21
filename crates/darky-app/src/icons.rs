@@ -1,8 +1,11 @@
-//! Load window-control glyphs from the desktop's active icon theme.
+//! Resolve window-control glyphs from the desktop's active decoration.
 //!
-//! KDE stores the theme in `kdeglobals`, GTK/GNOME in `gsettings` or
-//! `settings.ini`; themes inherit (`Inherits=`) and fall back to `hicolor`.
-//! SVG icons are rendered with resvg, PNG icons are decoded in-process.
+//! On KDE the titlebar buttons belong to the window decoration: Vinyl and
+//! Breeze draw their own vector buttons (matching Darky's vector fallback),
+//! while Aurorae themes provide SVG/PNG button assets. On other desktops
+//! (GTK/GNOME) the active icon theme is used via `kdeglobals`, `gsettings`
+//! or `settings.ini`; themes inherit (`Inherits=`) and fall back to
+//! `hicolor`. SVG icons are rendered with resvg, PNG icons decoded in-process.
 
 use darky_term::Image;
 use std::collections::VecDeque;
@@ -45,9 +48,30 @@ pub struct WindowIconSources {
 impl WindowIconSources {
     pub fn load() -> Self {
         let ctx = ThemeContext::from_env();
+        if ctx.override_theme.is_none() && (ctx.is_kde() || ctx.kde_decoration().is_some()) {
+            return Self::load_kde(&ctx);
+        }
         let dirs = ctx.base_dirs();
         let chain = theme_chain(&dirs, &ctx.active_theme());
         Self::load_from(&dirs, &chain)
+    }
+
+    /// On KDE the titlebar buttons belong to the window decoration, not the
+    /// icon theme. Breeze and Vinyl paint built-in vector buttons (the UI's
+    /// vector fallback matches them); Aurorae themes ship button SVGs/PNGs.
+    fn load_kde(ctx: &ThemeContext) -> Self {
+        if let Some(deco) = ctx.kde_decoration() {
+            let aurorae =
+                deco.library.is_empty() || deco.library.to_ascii_lowercase().contains("aurorae");
+            if aurorae {
+                if let Some(dir) = kde_aurorae_theme_dir(ctx, &deco.theme) {
+                    if let Some(sources) = Self::load_aurorae(&dir) {
+                        return sources;
+                    }
+                }
+            }
+        }
+        Self::default()
     }
 
     fn load_from(base_dirs: &[PathBuf], chain: &[String]) -> Self {
@@ -58,6 +82,29 @@ impl WindowIconSources {
             restore: find("window-restore"),
             close: find("window-close"),
         }
+    }
+
+    fn load_aurorae(theme_dir: &Path) -> Option<Self> {
+        let load = |names: &[&str]| -> Option<SourceIcon> {
+            names
+                .iter()
+                .map(|name| theme_dir.join(name))
+                .find(|path| path.is_file())
+                .and_then(|path| load_icon(&path))
+        };
+        let min = load(&["minimize.svg", "minimize.png"]);
+        let max = load(&["maximize.svg", "maximize.png"]);
+        let restore = load(&["restore.svg", "restore.png"]).or_else(|| max.clone());
+        let close = load(&["close.svg", "close.png"]);
+        if min.is_none() && max.is_none() && close.is_none() {
+            return None;
+        }
+        Some(Self {
+            min,
+            max,
+            restore,
+            close,
+        })
     }
 
     pub fn availability(&self) -> u8 {
@@ -154,6 +201,20 @@ impl ThemeContext {
         }
     }
 
+    fn is_kde(&self) -> bool {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        desktop.contains("kde")
+            || desktop.contains("plasma")
+            || std::env::var("KDE_FULL_SESSION").is_ok_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    fn kde_decoration(&self) -> Option<KdeDecoration> {
+        let text = std::fs::read_to_string(self.config_home.join("kwinrc")).ok()?;
+        parse_kwin_decoration(&text)
+    }
+
     fn base_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         push_unique(&mut dirs, self.data_home.join("icons"));
@@ -197,6 +258,71 @@ fn push_unique(list: &mut Vec<PathBuf>, dir: PathBuf) {
     if !list.iter().any(|existing| existing == &dir) {
         list.push(dir);
     }
+}
+
+/// Active KWin window decoration (`kwinrc` `[org.kde.kdecoration2]` or `3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KdeDecoration {
+    pub library: String,
+    pub theme: String,
+}
+
+/// Read the KWin decoration library and theme from `kwinrc` text.
+pub fn parse_kwin_decoration(text: &str) -> Option<KdeDecoration> {
+    let mut library = String::new();
+    let mut theme = String::new();
+    let mut in_group = false;
+    let mut found = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_group = line == "[org.kde.kdecoration2]" || line == "[org.kde.kdecoration3]";
+            continue;
+        }
+        if !in_group {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "library" => {
+                library = value.to_string();
+                found = true;
+            }
+            "theme" => {
+                theme = value.to_string();
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    found.then_some(KdeDecoration { library, theme })
+}
+
+fn kde_aurorae_theme_dir(ctx: &ThemeContext, theme: &str) -> Option<PathBuf> {
+    if theme.trim().is_empty() {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    push_unique(&mut dirs, ctx.data_home.join("aurorae/themes").join(theme));
+    push_unique(
+        &mut dirs,
+        ctx.home.join(".local/share/aurorae/themes").join(theme),
+    );
+    for data in &ctx.data_dirs {
+        push_unique(&mut dirs, data.join("aurorae/themes").join(theme));
+    }
+    dirs.into_iter().find(|dir| {
+        dir.is_dir()
+            && ["minimize.svg", "maximize.svg", "close.svg"]
+                .iter()
+                .any(|file| dir.join(file).is_file())
+    })
 }
 
 fn gsettings_icon_theme() -> Option<String> {
@@ -627,6 +753,45 @@ mod tests {
             .find(|px| px[3] > 200)
             .expect("opaque hover pixel");
         assert_eq!(&hover_px[..3], &[200, 210, 220]);
+    }
+
+    #[test]
+    fn parses_kwin_decoration_settings() {
+        let rc = "[org.kde.kdecoration2]\nlibrary=org.kde.vinyl\ntheme=Vinyl\n";
+        assert_eq!(
+            parse_kwin_decoration(rc),
+            Some(KdeDecoration {
+                library: "org.kde.vinyl".to_string(),
+                theme: "Vinyl".to_string(),
+            })
+        );
+        let rc3 = "[org.kde.kdecoration3]\nlibrary=org.kde.aurorae\ntheme=Materia\n";
+        assert_eq!(
+            parse_kwin_decoration(rc3),
+            Some(KdeDecoration {
+                library: "org.kde.aurorae".to_string(),
+                theme: "Materia".to_string(),
+            })
+        );
+        assert_eq!(parse_kwin_decoration("[Other]\nlibrary=x\n"), None);
+    }
+
+    #[test]
+    fn loads_aurorae_button_assets() {
+        let root = temp_dir("aurorae");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><path fill="#ffffff" d="M 5,10 L 5,12 L 11,12 L 11,10 Z"/></svg>"##;
+        std::fs::write(root.join("minimize.svg"), svg).unwrap();
+        std::fs::write(root.join("maximize.svg"), svg).unwrap();
+        std::fs::write(root.join("close.svg"), svg).unwrap();
+        let sources = WindowIconSources::load_aurorae(&root).expect("aurorae assets");
+        assert_eq!(
+            sources.availability(),
+            ICON_FLAG_MIN | ICON_FLAG_MAX | ICON_FLAG_RESTORE | ICON_FLAG_CLOSE
+        );
+        let empty = temp_dir("aurorae-empty");
+        assert!(WindowIconSources::load_aurorae(&empty).is_none());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(empty);
     }
 
     #[test]

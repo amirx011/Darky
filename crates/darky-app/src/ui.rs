@@ -947,18 +947,20 @@ impl<'a> FrameBuilder<'a> {
                 clip: [0.0, 0.0, self.layout.width, self.layout.height],
             });
 
-            // Window controls use the active system icon theme (minimise,
-            // maximise/restore, close). The Breeze vector shapes remain as a
-            // fallback when the theme has no action icons. Hover paints the
-            // Breeze circle (red for close) and swaps in the knocked-out icon.
-            let ctrl_sz = (title_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
-            let ctrl_gap = 2.0 * s;
+            // Window controls match the desktop: KDE decorations paint their
+            // own Breeze/Vinyl vector buttons (Aurorae assets load as images),
+            // while GTK/GNOME desktops use the active icon theme. The 20-unit
+            // button, 4-unit gap and 4-unit edge margin match the Breeze/Vinyl
+            // titlebar metrics; hover paints the themed circle (red for close)
+            // and swaps in the knocked-out glyph.
+            let ctrl_sz = 20.0 * s;
+            let ctrl_gap = 4.0 * s;
             let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
             let controls_x = ox
                 + if rtl {
-                    margin
+                    4.0 * s
                 } else {
-                    w - 8.0 * s - controls_w
+                    w - 4.0 * s - controls_w
                 };
             let ctrl_y = top + (title_h - ctrl_sz) * 0.5;
             let unit = ctrl_sz / 20.0;

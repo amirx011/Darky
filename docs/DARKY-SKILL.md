@@ -49,19 +49,25 @@ This document keeps three things together:
   through `theme::theme_for_color`; old `-light` configs migrate on load.
   Fresh defaults use `mode: "system"`; a config without `mode` keeps its old
   brightness. Unknown system preference falls back to dark.
-- **Window controls follow the system icon theme.** `icons.rs` resolves the
-  active theme from `DARKY_ICON_THEME` (test override), `kdeglobals`
-  `[Icons] Theme`, `gsettings ... icon-theme`, then GTK `settings.ini`; it
-  walks `Inherits=` chains across XDG icon dirs and prefers 22 px non-symbolic
-  action SVGs (`window-minimize`, `window-maximize`, `window-restore`,
-  `window-close`, with `-symbolic` fallback). SVGs are rasterized with
-  `resvg`, PNGs decoded in-process; monochrome glyphs are tinted to the
-  resolved theme foreground (hover variants use the page background) while
-  multicolour icons keep their own pixels. Keep Breeze's 18-unit symbol
-  geometry inside a 20-unit button (chevron down minimise, chevron up
-  maximise, diamond when maximized, X close), 1.01-unit stroke,
-  `0.9 * button` hover circle, `fg` hover fill and `#DA4453` close hover with
-  the glyph knocked out as the fallback when the theme lacks an icon.
+- **Window controls follow the active desktop decoration.** On KDE the
+  titlebar buttons belong to the window decoration, not the icon theme:
+  `icons.rs` reads `kwinrc` `[org.kde.kdecoration2]`/`[org.kde.kdecoration3]`.
+  Aurorae themes load their `minimize`/`maximize`/`restore`/`close`
+  SVG/PNG assets from the user or system Aurora theme directory; Breeze,
+  Vinyl and other C++ decorations paint their own vector buttons, so Darky
+  uses the matching built-in 18-unit symbol geometry inside a 20-unit button
+  (chevron down minimise, chevron up maximise, diamond when maximized, X
+  close), 1.01-unit stroke, `0.9 * button` hover circle, `fg` hover fill and
+  `#DA4453` close hover with the glyph knocked out. On non-KDE desktops
+  (GTK/GNOME) the active icon theme is resolved from `DARKY_ICON_THEME`
+  (test override), `kdeglobals` `[Icons] Theme`, `gsettings ... icon-theme`,
+  then GTK `settings.ini`; it walks `Inherits=` chains across XDG icon dirs
+  and prefers 22 px non-symbolic action SVGs (`window-minimize`,
+  `window-maximize`, `window-restore`, `window-close`, with `-symbolic`
+  fallback). SVGs are rasterized with `resvg`, PNGs decoded in-process;
+  monochrome glyphs are tinted to the resolved theme foreground (hover
+  variants use the page background) while multicolour icons keep their own
+  pixels; missing icons use the same vector fallback.
 - **Terminal output is untrusted input.** Every new escape sequence needs a
   regression/fuzz test; clamp lengths, memory and coordinates.
 - **Paste safety:** clipboard text is normalized before sending; `ESC` and
@@ -136,7 +142,7 @@ Darky/
 │   │       ├── main.rs         thin desktop entry calling darky_app::run_desktop()
 │   │       ├── ui.rs           ~3.5k lines: layout, FrameBuilder, hit boxes, settings/dropdowns/modals
 │   │       ├── appearance.rs   system light/dark detection (portal, gsettings, kdeglobals) + watcher
-│   │       ├── icons.rs        system icon theme lookup, SVG/PNG rasterization and tinting
+│   │       ├── icons.rs        KDE decoration / icon theme resolution, SVG/PNG rasterization and tinting
 │   │       ├── integrations.rs shell detection/install (host pkexec/sudo) and atomic Starship palette writer
 │   │       └── i18n.rs         ~300 lines: EN/FA strings and palette labels
 │   ├── darky-term/             VT emulator
@@ -223,15 +229,18 @@ Darky/
   drag hit box and tooltips all use the summed `topbar_h`. The title bar shows
   only the bat icon mark (`titlebar_logo_rect`: `(title_h - 6s)` clamped to
   22–30 s, 28 px at 34 px) with no wordmark. Window buttons draw the loaded
-  system-theme images (`WIN_*_ID` and `WIN_*_HOVER_ID`, availability in
-  `ui.window_icons`) over the Breeze-style hover circle; when an icon is
-  missing they fall back to the 20-unit vector button with an 18-unit symbol,
-  round caps/joins, 0.9-button hover circle, `#DA4453` close hover and glyph
-  knocked out in the page background. `ui.maximized` is set from
-  `window.is_maximized()` each frame so maximize swaps to the restore icon.
-  `appearance`/`apply_config` re-tint monochrome icons and bump the icon
-  generation so `renderer.upload_images` refreshes textures when the resolved
-  theme fg/bg changes. `Quad::rotation` remains available in the quad shader.
+  decoration/theme images (`WIN_*_ID` and `WIN_*_HOVER_ID`, availability in
+  `ui.window_icons`) or the 20-unit vector button with an 18-unit symbol
+  (round caps/joins, 0.9-button hover circle, `#DA4453` close hover and glyph
+  knocked out in the page background); buttons sit 4 units apart with a
+  4-unit edge margin, matching Breeze/Vinyl titlebar metrics. On KDE Breeze
+  and Vinyl paint their own vector buttons, so `ui.window_icons` stays empty
+  and the vector glyphs render directly; Aurorae and non-KDE icon themes
+  supply images. `ui.maximized` is set from `window.is_maximized()` each
+  frame so maximize swaps to the restore icon. `appearance`/`apply_config`
+  re-tint monochrome icons and bump the icon generation so
+  `renderer.upload_images` refreshes textures when the resolved theme fg/bg
+  changes. `Quad::rotation` remains available in the quad shader.
 - **Appearance mode:** the top of settings is a three-way segmented control
   (`Light`, `Dark`, `Follow system`). `appearance::detect_system_light()` reads
   the XDG portal `org.freedesktop.appearance color-scheme` via `gdbus`, falls
@@ -587,7 +596,7 @@ To test split layout/session restore, place a `session.json` under
 | Theme/defaults/shortcuts | `darky-render/src/theme.rs`, `assets/presets.json` |
 | Layout, hit boxes, overlays, window controls | `crates/darky-app/src/ui.rs` |
 | System light/dark detection | `crates/darky-app/src/appearance.rs` |
-| System icon theme window controls | `crates/darky-app/src/icons.rs` |
+| Window controls (KDE decoration + system icon theme) | `crates/darky-app/src/icons.rs` |
 | App icon / title-bar logo | `assets/icon.svg`, `assets/mark.svg`, `scripts/gen-icons.py` |
 | Input, panes, search, palette, session | `crates/darky-app/src/main.rs` |
 | EN/FA strings | `crates/darky-app/src/i18n.rs` |

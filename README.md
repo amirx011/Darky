@@ -98,12 +98,13 @@ Darky 0.4 is a packaged native Linux app:
   controls, and a slightly lighter toolbar for tabs, new-tab and settings
 - Tabs show the current directory basename; hovering shows the full path;
   middle-click closes a tab
-- Window controls follow the active system icon theme (KDE, GNOME or GTK
-  settings, with theme inheritance and symbolic fallback), tinted to the
-  current palette; missing icons fall back to Breeze-style vector controls
-  with circular hover states, chevron minimize/maximize, a diamond restore
-  glyph and Breeze red close hover. Drag to move and double-click the title
-  bar to maximize
+- Window controls match the active desktop: on KDE they follow the window
+  decoration (Aurorae button assets, or the built-in Breeze/Vinyl vector
+  chevrons and close X), while GNOME/GTK use the active icon theme with
+  inheritance and symbolic fallback, tinted to the current palette; missing
+  icons fall back to Breeze-style vector controls with circular hover states,
+  chevron minimize/maximize, a diamond restore glyph and Breeze red close
+  hover. Drag to move and double-click the title bar to maximize
 - Settings panel (`Ctrl+,`) with an appearance mode switch (Light / Dark /
   Follow system), a colour-theme dropdown (six colour families with resolved
   swatches), surface presets, opacity, typography (font family selector), a
@@ -669,7 +670,7 @@ already exists it exits with an error instead of modifying it. Pushing to
 │   │   ├── src/main.rs         # thin desktop entry calling lib::run_desktop
 │   │   ├── src/ui.rs           # scene builder: topbar, terminal, settings
 │   │   ├── src/appearance.rs   # system light/dark detection + watcher
-│   │   ├── src/icons.rs        # system icon theme window controls
+│   │   ├── src/icons.rs        # KDE decoration / icon theme window controls
 │   │   └── src/i18n.rs         # EN/FA strings, locale detection, RTL
 │   ├── darky-term/             # VT/Kitty emulator (parser, grid, protocols)
 │   │   ├── src/terminal.rs     # CSI/OSC/DCS/APC dispatch, SGR, modes
