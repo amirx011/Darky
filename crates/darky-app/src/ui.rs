@@ -3,6 +3,11 @@
 use crate::i18n::{
     fmt_arg, fmt_percent, fmt_px, fmt_ratio, look_label, messages, theme_label, Lang,
 };
+use crate::icons::{
+    ICON_FLAG_CLOSE, ICON_FLAG_MAX, ICON_FLAG_MIN, ICON_FLAG_RESTORE, LOGO_SMALL_ID,
+    WIN_CLOSE_HOVER_ID, WIN_CLOSE_ID, WIN_MAX_HOVER_ID, WIN_MAX_ID, WIN_MIN_HOVER_ID, WIN_MIN_ID,
+    WIN_RESTORE_HOVER_ID, WIN_RESTORE_ID,
+};
 use crate::integrations::{palette_short, shell_display_name, shell_id_from_config};
 use crate::{Selection, TabInfo};
 use darky_render::theme::{theme_for_color, COLOR_THEMES, MODES, STARSHIP_THEMES};
@@ -13,7 +18,6 @@ use darky_render::{
 use darky_term::{Color, CursorShape, Terminal};
 use std::collections::HashMap;
 
-pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
 /// Archived desktop edition of Darky, linked from settings.
 pub const LEGACY_REPO_URL: &str = "https://github.com/amirx011/Darky-legacy";
 
@@ -169,9 +173,10 @@ pub struct UiState {
     pub tooltip_text: Option<(String, Rect)>,
     pub tooltip_above: bool,
     pub preedit: String,
-    /// Whether the window is currently maximized (switches the Breeze
-    /// maximize glyph to the diamond restore glyph).
+    /// Whether the window is currently maximized (swaps maximize for restore).
     pub maximized: bool,
+    /// Bitmask of window-control glyphs loaded from the system icon theme.
+    pub window_icons: u8,
     /// Short-lived status message: `(text, is_error)`.
     pub toast: Option<(String, bool)>,
 }
@@ -269,6 +274,26 @@ pub const TOOLBAR_BASE_H: f32 = 40.0;
 /// and the slightly lighter toolbar carrying tabs, new-tab and settings.
 pub fn topbar_heights(scale: f32) -> (f32, f32) {
     (TITLEBAR_BASE_H * scale, TOOLBAR_BASE_H * scale)
+}
+
+fn titlebar_logo_rect(
+    content_x: f32,
+    content_w: f32,
+    top: f32,
+    title_h: f32,
+    margin: f32,
+    scale: f32,
+    rtl: bool,
+) -> Rect {
+    let logo_sz = (title_h - 6.0 * scale).clamp(22.0 * scale, 30.0 * scale);
+    let x = content_x
+        + if rtl {
+            content_w - margin - logo_sz
+        } else {
+            margin
+        };
+    let y = top + (title_h - logo_sz) * 0.5;
+    Rect::new(x, y, logo_sz, logo_sz)
 }
 
 fn panel_and_term_rects(
@@ -908,42 +933,24 @@ impl<'a> FrameBuilder<'a> {
 
         let margin = 10.0 * s;
 
-        // ── Title bar: brand + window controls ──────
+        // ── Title bar: icon mark + window controls ──────
         {
-            let brand_font = 12.5 * s;
-            let brand_text_w = self.measure_w("Darky", FontFamily::Ui, brand_font);
-            let logo_sz = 20.0 * s;
-            let brand_w = logo_sz + 7.0 * s + brand_text_w + 6.0 * s;
-            let brand_x = ox + if rtl { w - margin - brand_w } else { margin };
-            let brand_y = top + (title_h - logo_sz) * 0.5;
+            let logo = titlebar_logo_rect(ox, w, top, title_h, margin, s, rtl);
             self.scene.images.push(ImageDraw {
                 image_id: LOGO_SMALL_ID as u64,
-                x: brand_x + 2.0 * s,
-                y: brand_y,
-                w: logo_sz,
-                h: logo_sz,
+                x: logo.x,
+                y: logo.y,
+                w: logo.w,
+                h: logo.h,
                 uv: [0.0, 0.0, 1.0, 1.0],
                 alpha: 1.0,
                 clip: [0.0, 0.0, self.layout.width, self.layout.height],
             });
-            let btxt_x = brand_x + 2.0 * s + logo_sz + 7.0 * s;
-            let btxt_y = top + (title_h - brand_font * 1.35) * 0.5;
-            self.text(
-                btxt_x,
-                btxt_y,
-                brand_font,
-                col(c.fg, 0.92),
-                FontFamily::Ui,
-                "Darky",
-                true,
-                None,
-            );
 
-            // Breeze-style circular window buttons. Breeze paints an 18-unit
-            // symbol inside a 20-unit square with a 1.01-unit pen: minimise is a
-            // downward chevron, maximise an upward chevron (a diamond when
-            // maximized) and close an X. Hover fills the 18-unit circle and knocks
-            // the glyph out in the title-bar colour; close turns Breeze red.
+            // Window controls use the active system icon theme (minimise,
+            // maximise/restore, close). The Breeze vector shapes remain as a
+            // fallback when the theme has no action icons. Hover paints the
+            // Breeze circle (red for close) and swaps in the knocked-out icon.
             let ctrl_sz = (title_h - 6.0 * s).clamp(22.0 * s, 30.0 * s);
             let ctrl_gap = 2.0 * s;
             let controls_w = ctrl_sz * 3.0 + ctrl_gap * 2.0;
@@ -957,6 +964,7 @@ impl<'a> FrameBuilder<'a> {
             let unit = ctrl_sz / 20.0;
             let stroke = 1.01 * unit;
             let maximized = self.ui.maximized;
+            let icon_flags = self.ui.window_icons;
             let msg = self.msg();
             let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
             for (i, action) in actions.iter().enumerate() {
@@ -973,6 +981,28 @@ impl<'a> FrameBuilder<'a> {
                 if hovered {
                     self.tooltip_under(rect, label);
                 }
+                let (img_id, hover_id, has_icon) = match (i, maximized) {
+                    (0, _) => (
+                        WIN_MIN_ID,
+                        WIN_MIN_HOVER_ID,
+                        icon_flags & ICON_FLAG_MIN != 0,
+                    ),
+                    (1, true) => (
+                        WIN_RESTORE_ID,
+                        WIN_RESTORE_HOVER_ID,
+                        icon_flags & ICON_FLAG_RESTORE != 0,
+                    ),
+                    (1, false) => (
+                        WIN_MAX_ID,
+                        WIN_MAX_HOVER_ID,
+                        icon_flags & ICON_FLAG_MAX != 0,
+                    ),
+                    _ => (
+                        WIN_CLOSE_ID,
+                        WIN_CLOSE_HOVER_ID,
+                        icon_flags & ICON_FLAG_CLOSE != 0,
+                    ),
+                };
                 let (glyph, fill) = if hovered {
                     let fill = if is_close {
                         [218.0 / 255.0, 68.0 / 255.0, 83.0 / 255.0, 1.0]
@@ -996,35 +1026,48 @@ impl<'a> FrameBuilder<'a> {
                         fill,
                     );
                 }
-                // Breeze's 0..18 symbol coordinates map onto the button centre.
-                let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
-                let mut seg = |a: (f32, f32), b: (f32, f32)| {
-                    let (x1, y1) = pt(a.0, a.1);
-                    let (x2, y2) = pt(b.0, b.1);
-                    self.line(x1, y1, x2, y2, stroke, glyph);
-                };
-                match i {
-                    0 => {
-                        seg((4.0, 7.0), (9.0, 12.0));
-                        seg((9.0, 12.0), (14.0, 7.0));
-                    }
-                    1 if maximized => {
-                        for (a, b) in [
-                            ((4.0, 9.0), (9.0, 4.0)),
-                            ((9.0, 4.0), (14.0, 9.0)),
-                            ((14.0, 9.0), (9.0, 14.0)),
-                            ((9.0, 14.0), (4.0, 9.0)),
-                        ] {
-                            seg(a, b);
+                if has_icon {
+                    self.scene.images.push(ImageDraw {
+                        image_id: if hovered { hover_id } else { img_id } as u64,
+                        x: rect.x,
+                        y: rect.y,
+                        w: rect.w,
+                        h: rect.h,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        alpha: 1.0,
+                        clip: [0.0, 0.0, self.layout.width, self.layout.height],
+                    });
+                } else {
+                    // Breeze's 0..18 symbol coordinates map onto the centre.
+                    let pt = |px: f32, py: f32| (cx + (px - 9.0) * unit, cy + (py - 9.0) * unit);
+                    let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                        let (x1, y1) = pt(a.0, a.1);
+                        let (x2, y2) = pt(b.0, b.1);
+                        self.line(x1, y1, x2, y2, stroke, glyph);
+                    };
+                    match i {
+                        0 => {
+                            seg((4.0, 7.0), (9.0, 12.0));
+                            seg((9.0, 12.0), (14.0, 7.0));
                         }
-                    }
-                    1 => {
-                        seg((4.0, 11.0), (9.0, 6.0));
-                        seg((9.0, 6.0), (14.0, 11.0));
-                    }
-                    _ => {
-                        seg((5.0, 5.0), (13.0, 13.0));
-                        seg((13.0, 5.0), (5.0, 13.0));
+                        1 if maximized => {
+                            for (a, b) in [
+                                ((4.0, 9.0), (9.0, 4.0)),
+                                ((9.0, 4.0), (14.0, 9.0)),
+                                ((14.0, 9.0), (9.0, 14.0)),
+                                ((9.0, 14.0), (4.0, 9.0)),
+                            ] {
+                                seg(a, b);
+                            }
+                        }
+                        1 => {
+                            seg((4.0, 11.0), (9.0, 6.0));
+                            seg((9.0, 6.0), (14.0, 11.0));
+                        }
+                        _ => {
+                            seg((5.0, 5.0), (13.0, 13.0));
+                            seg((13.0, 5.0), (5.0, 13.0));
+                        }
                     }
                 }
                 self.register(rect, action.clone(), None);
@@ -3809,6 +3852,17 @@ mod tests {
         assert_eq!(panel.expect("panel").x, 0.0);
         assert_eq!(term.x, 0.0);
         assert_eq!(term.w, 640.0);
+    }
+
+    #[test]
+    fn titlebar_logo_is_large_and_wordmark_free() {
+        let logo = titlebar_logo_rect(0.0, 980.0, 0.0, 34.0, 10.0, 1.0, false);
+        assert_eq!(logo.w, 28.0);
+        assert_eq!(logo.h, 28.0);
+        assert_eq!(logo.x, 10.0);
+        assert_eq!(logo.y, 3.0);
+        let rtl = titlebar_logo_rect(0.0, 980.0, 0.0, 34.0, 10.0, 1.0, true);
+        assert_eq!(rtl.x + rtl.w, 970.0);
     }
 
     #[test]

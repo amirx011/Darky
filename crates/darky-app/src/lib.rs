@@ -2,6 +2,7 @@
 
 mod appearance;
 mod i18n;
+mod icons;
 mod integrations;
 mod ui;
 
@@ -27,7 +28,6 @@ use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
     PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplitHandleUi, UiState,
-    LOGO_SMALL_ID,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -367,6 +367,9 @@ struct App {
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
     logos: Vec<Image>,
+    window_icon_sources: icons::WindowIconSources,
+    window_icon_palette: Option<([u8; 3], [u8; 3])>,
+    window_icon_generation: u64,
     clipboard: Option<Clipboard>,
     modifiers: ModifiersState,
     save_deadline: Option<Instant>,
@@ -507,7 +510,7 @@ fn directory_title(path: &str) -> String {
         .to_string()
 }
 
-fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
@@ -568,15 +571,23 @@ impl App {
 
         let save_dirty = false;
 
-        let ui = UiState::default();
+        let window_icon_sources = icons::WindowIconSources::load();
+        let mut ui = UiState::default();
+        ui.window_icons = window_icon_sources.availability();
 
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
-            LOGO_SMALL_ID,
-            include_bytes!("../../../assets/icons/128x128.png"),
+            icons::LOGO_SMALL_ID,
+            include_bytes!("../../../assets/icons/48x48.png"),
         ) {
             logos.push(img);
         }
+        let window_icon_palette =
+            resolve_theme(&presets, &config.theme, &config.mode, system_light)
+                .map(|theme| (theme_rgb(&theme.foreground), theme_rgb(&theme.background)));
+        let (icon_fg, icon_bg) = window_icon_palette.unwrap_or(([230, 230, 230], [13, 14, 18]));
+        let window_icon_generation = 1;
+        logos.extend(window_icon_sources.images(icon_fg, icon_bg, window_icon_generation));
 
         Self {
             proxy,
@@ -601,6 +612,9 @@ impl App {
             gpu: None,
             renderer: None,
             logos,
+            window_icon_sources,
+            window_icon_palette,
+            window_icon_generation,
             clipboard: Clipboard::new().ok(),
             modifiers: ModifiersState::empty(),
             save_deadline: if save_dirty {
@@ -767,8 +781,22 @@ impl App {
                 tab.terminal.cursor_shape = shape;
                 tab.terminal.default_cursor_shape = shape;
             }
+            self.refresh_window_icons(fg, bg);
         }
         self.request_redraw();
+    }
+
+    fn refresh_window_icons(&mut self, fg: [u8; 3], bg: [u8; 3]) {
+        if self.window_icon_palette == Some((fg, bg)) {
+            return;
+        }
+        self.window_icon_palette = Some((fg, bg));
+        self.window_icon_generation = self.window_icon_generation.wrapping_add(1);
+        self.logos.retain(|img| img.id == icons::LOGO_SMALL_ID);
+        self.logos.extend(
+            self.window_icon_sources
+                .images(fg, bg, self.window_icon_generation),
+        );
     }
 
     fn add_tab(&mut self) {

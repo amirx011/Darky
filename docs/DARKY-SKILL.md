@@ -49,12 +49,19 @@ This document keeps three things together:
   through `theme::theme_for_color`; old `-light` configs migrate on load.
   Fresh defaults use `mode: "system"`; a config without `mode` keeps its old
   brightness. Unknown system preference falls back to dark.
-- **Breeze window controls:** use Breeze's 18-unit symbol geometry inside a
-  20-unit button (chevron down minimise, chevron up maximise, diamond when
-  maximized, X close), a 1.01-unit stroke, an `0.9 * button` hover circle,
-  filled `fg` for minimise/maximise and Breeze red `#DA4453` for close, with
-  the glyph knocked out in the page background. Keep the Breeze geometry
-  when adjusting sizes.
+- **Window controls follow the system icon theme.** `icons.rs` resolves the
+  active theme from `DARKY_ICON_THEME` (test override), `kdeglobals`
+  `[Icons] Theme`, `gsettings ... icon-theme`, then GTK `settings.ini`; it
+  walks `Inherits=` chains across XDG icon dirs and prefers 22 px non-symbolic
+  action SVGs (`window-minimize`, `window-maximize`, `window-restore`,
+  `window-close`, with `-symbolic` fallback). SVGs are rasterized with
+  `resvg`, PNGs decoded in-process; monochrome glyphs are tinted to the
+  resolved theme foreground (hover variants use the page background) while
+  multicolour icons keep their own pixels. Keep Breeze's 18-unit symbol
+  geometry inside a 20-unit button (chevron down minimise, chevron up
+  maximise, diamond when maximized, X close), 1.01-unit stroke,
+  `0.9 * button` hover circle, `fg` hover fill and `#DA4453` close hover with
+  the glyph knocked out as the fallback when the theme lacks an icon.
 - **Terminal output is untrusted input.** Every new escape sequence needs a
   regression/fuzz test; clamp lengths, memory and coordinates.
 - **Paste safety:** clipboard text is normalized before sending; `ESC` and
@@ -129,6 +136,7 @@ Darky/
 │   │       ├── main.rs         thin desktop entry calling darky_app::run_desktop()
 │   │       ├── ui.rs           ~3.5k lines: layout, FrameBuilder, hit boxes, settings/dropdowns/modals
 │   │       ├── appearance.rs   system light/dark detection (portal, gsettings, kdeglobals) + watcher
+│   │       ├── icons.rs        system icon theme lookup, SVG/PNG rasterization and tinting
 │   │       ├── integrations.rs shell detection/install (host pkexec/sudo) and atomic Starship palette writer
 │   │       └── i18n.rs         ~300 lines: EN/FA strings and palette labels
 │   ├── darky-term/             VT emulator
@@ -212,13 +220,18 @@ Darky/
   more; shell selection is button-driven).
 - **Two-row top bar:** `topbar_heights(scale)` = `(34, 40) * scale`; the
   titlebar shares the page colour, the toolbar is slightly lighter. Layout,
-  drag hit box and tooltips all use the summed `topbar_h`. Window controls are
-  Breeze-style vector buttons: 20-unit squares with an 18-unit symbol, round
-  caps/joins, a 0.9-button hover circle, `#DA4453` close hover, and glyphs
+  drag hit box and tooltips all use the summed `topbar_h`. The title bar shows
+  only the bat icon mark (`titlebar_logo_rect`: `(title_h - 6s)` clamped to
+  22–30 s, 28 px at 34 px) with no wordmark. Window buttons draw the loaded
+  system-theme images (`WIN_*_ID` and `WIN_*_HOVER_ID`, availability in
+  `ui.window_icons`) over the Breeze-style hover circle; when an icon is
+  missing they fall back to the 20-unit vector button with an 18-unit symbol,
+  round caps/joins, 0.9-button hover circle, `#DA4453` close hover and glyph
   knocked out in the page background. `ui.maximized` is set from
-  `window.is_maximized()` each frame so the maximize chevron becomes the
-  Breeze diamond restore glyph. `Quad::rotation` remains available in the
-  quad shader.
+  `window.is_maximized()` each frame so maximize swaps to the restore icon.
+  `appearance`/`apply_config` re-tint monochrome icons and bump the icon
+  generation so `renderer.upload_images` refreshes textures when the resolved
+  theme fg/bg changes. `Quad::rotation` remains available in the quad shader.
 - **Appearance mode:** the top of settings is a three-way segmented control
   (`Light`, `Dark`, `Follow system`). `appearance::detect_system_light()` reads
   the XDG portal `org.freedesktop.appearance color-scheme` via `gdbus`, falls
@@ -233,7 +246,7 @@ Darky/
   silhouette and black `>_` prompt cutout. The same SVG is copied to
   `assets/mark.svg`; `scripts/gen-icons.py` rasterizes it with PySide6
   `QSvgRenderer` into 16–512 px PNGs used by the dock/window icon and the
-  20 px title-bar brand.
+  title-bar mark (48 px source scaled to the titlebar height, no wordmark).
 - **Settings panel:** mode segments, colour and Starship dropdowns
   rendered last in the overlay layer with a background no-op hit box; shell
   selection validates bash/zsh/fish, shows a permission modal when missing
@@ -574,6 +587,7 @@ To test split layout/session restore, place a `session.json` under
 | Theme/defaults/shortcuts | `darky-render/src/theme.rs`, `assets/presets.json` |
 | Layout, hit boxes, overlays, window controls | `crates/darky-app/src/ui.rs` |
 | System light/dark detection | `crates/darky-app/src/appearance.rs` |
+| System icon theme window controls | `crates/darky-app/src/icons.rs` |
 | App icon / title-bar logo | `assets/icon.svg`, `assets/mark.svg`, `scripts/gen-icons.py` |
 | Input, panes, search, palette, session | `crates/darky-app/src/main.rs` |
 | EN/FA strings | `crates/darky-app/src/i18n.rs` |

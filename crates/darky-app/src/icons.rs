@@ -1,0 +1,648 @@
+//! Load window-control glyphs from the desktop's active icon theme.
+//!
+//! KDE stores the theme in `kdeglobals`, GTK/GNOME in `gsettings` or
+//! `settings.ini`; themes inherit (`Inherits=`) and fall back to `hicolor`.
+//! SVG icons are rendered with resvg, PNG icons are decoded in-process.
+
+use darky_term::Image;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const LOGO_SMALL_ID: u32 = 0xFFFF_FFE0;
+pub const WIN_MIN_ID: u32 = 0xFFFF_FFE1;
+pub const WIN_MAX_ID: u32 = 0xFFFF_FFE2;
+pub const WIN_RESTORE_ID: u32 = 0xFFFF_FFE3;
+pub const WIN_CLOSE_ID: u32 = 0xFFFF_FFE4;
+pub const WIN_MIN_HOVER_ID: u32 = 0xFFFF_FFE5;
+pub const WIN_MAX_HOVER_ID: u32 = 0xFFFF_FFE6;
+pub const WIN_RESTORE_HOVER_ID: u32 = 0xFFFF_FFE7;
+pub const WIN_CLOSE_HOVER_ID: u32 = 0xFFFF_FFE8;
+
+pub const ICON_FLAG_MIN: u8 = 1 << 0;
+pub const ICON_FLAG_MAX: u8 = 1 << 1;
+pub const ICON_FLAG_RESTORE: u8 = 1 << 2;
+pub const ICON_FLAG_CLOSE: u8 = 1 << 3;
+
+const ICON_SIZE: u32 = 64;
+
+#[derive(Clone, Debug)]
+struct SourceIcon {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    monochrome: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WindowIconSources {
+    min: Option<SourceIcon>,
+    max: Option<SourceIcon>,
+    restore: Option<SourceIcon>,
+    close: Option<SourceIcon>,
+}
+
+impl WindowIconSources {
+    pub fn load() -> Self {
+        let ctx = ThemeContext::from_env();
+        let dirs = ctx.base_dirs();
+        let chain = theme_chain(&dirs, &ctx.active_theme());
+        Self::load_from(&dirs, &chain)
+    }
+
+    fn load_from(base_dirs: &[PathBuf], chain: &[String]) -> Self {
+        let find = |name: &str| find_icon(base_dirs, chain, name).and_then(|p| load_icon(&p));
+        Self {
+            min: find("window-minimize"),
+            max: find("window-maximize"),
+            restore: find("window-restore"),
+            close: find("window-close"),
+        }
+    }
+
+    pub fn availability(&self) -> u8 {
+        let mut flags = 0;
+        if self.min.is_some() {
+            flags |= ICON_FLAG_MIN;
+        }
+        if self.max.is_some() {
+            flags |= ICON_FLAG_MAX;
+        }
+        if self.restore.is_some() {
+            flags |= ICON_FLAG_RESTORE;
+        }
+        if self.close.is_some() {
+            flags |= ICON_FLAG_CLOSE;
+        }
+        flags
+    }
+
+    /// Build normal and hovered image textures for the active icon set.
+    pub fn images(&self, fg: [u8; 3], bg: [u8; 3], generation: u64) -> Vec<Image> {
+        let mut out = Vec::new();
+        for (id, hover_id, source) in [
+            (WIN_MIN_ID, WIN_MIN_HOVER_ID, &self.min),
+            (WIN_MAX_ID, WIN_MAX_HOVER_ID, &self.max),
+            (WIN_RESTORE_ID, WIN_RESTORE_HOVER_ID, &self.restore),
+            (WIN_CLOSE_ID, WIN_CLOSE_HOVER_ID, &self.close),
+        ] {
+            let Some(source) = source else {
+                continue;
+            };
+            out.push(source.image(id, fg, false, generation));
+            out.push(source.image(hover_id, bg, true, generation));
+        }
+        out
+    }
+}
+
+impl SourceIcon {
+    fn image(&self, id: u32, tint: [u8; 3], force_tint: bool, generation: u64) -> Image {
+        let pixels = if force_tint || self.monochrome {
+            let mut pixels = Vec::with_capacity(self.pixels.len());
+            for px in self.pixels.chunks_exact(4) {
+                pixels.extend_from_slice(&[tint[0], tint[1], tint[2], px[3]]);
+            }
+            pixels
+        } else {
+            self.pixels.clone()
+        };
+        Image {
+            id,
+            width: self.width,
+            height: self.height,
+            generation,
+            pixels,
+        }
+    }
+}
+
+struct ThemeContext {
+    config_home: PathBuf,
+    data_home: PathBuf,
+    home: PathBuf,
+    data_dirs: Vec<PathBuf>,
+    override_theme: Option<String>,
+}
+
+impl ThemeContext {
+    fn from_env() -> Self {
+        let home = env_path("HOME").unwrap_or_default();
+        let config_home = env_path("XDG_CONFIG_HOME")
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| home.join(".config"));
+        let data_home = env_path("XDG_DATA_HOME")
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| home.join(".local/share"));
+        let data_dirs = match std::env::var("XDG_DATA_DIRS") {
+            Ok(value) if !value.trim().is_empty() => std::env::split_paths(&value).collect(),
+            _ => vec![
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share"),
+            ],
+        };
+        let override_theme = std::env::var("DARKY_ICON_THEME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Self {
+            config_home,
+            data_home,
+            home,
+            data_dirs,
+            override_theme,
+        }
+    }
+
+    fn base_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        push_unique(&mut dirs, self.data_home.join("icons"));
+        push_unique(&mut dirs, self.home.join(".icons"));
+        for dir in &self.data_dirs {
+            push_unique(&mut dirs, dir.join("icons"));
+        }
+        dirs
+    }
+
+    fn active_theme(&self) -> String {
+        if let Some(theme) = &self.override_theme {
+            return theme.clone();
+        }
+        if let Ok(text) = std::fs::read_to_string(self.config_home.join("kdeglobals")) {
+            if let Some(theme) = parse_kde_icon_theme(&text) {
+                return theme;
+            }
+        }
+        if let Some(theme) = gsettings_icon_theme() {
+            return theme;
+        }
+        for ini in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+            if let Ok(text) = std::fs::read_to_string(self.config_home.join(ini)) {
+                if let Some(theme) = parse_gtk_icon_theme(&text) {
+                    return theme;
+                }
+            }
+        }
+        "hicolor".to_string()
+    }
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !list.iter().any(|existing| existing == &dir) {
+        list.push(dir);
+    }
+}
+
+fn gsettings_icon_theme() -> Option<String> {
+    let output = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout);
+    let value = value.trim().trim_matches('\'').trim_matches('"');
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// Read `[Icons] Theme` from the text of `kdeglobals`.
+pub fn parse_kde_icon_theme(text: &str) -> Option<String> {
+    let mut in_icons = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_icons = line == "[Icons]";
+            continue;
+        }
+        if !in_icons {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "Theme" {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Read `gtk-icon-theme-name` from a GTK `settings.ini` file.
+pub fn parse_gtk_icon_theme(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "gtk-icon-theme-name" {
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_index_theme(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut dirs = Vec::new();
+    let mut inherits = Vec::new();
+    let mut in_theme = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_theme = line == "[Icon Theme]";
+            continue;
+        }
+        if !in_theme {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Directories" | "ScaledDirectories" => {
+                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !dirs.iter().any(|existing| existing == entry) {
+                        dirs.push(entry.to_string());
+                    }
+                }
+            }
+            "Inherits" => {
+                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !inherits.iter().any(|existing| existing == entry) {
+                        inherits.push(entry.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (dirs, inherits)
+}
+
+fn theme_chain(base_dirs: &[PathBuf], theme: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(theme.to_string());
+    while let Some(name) = queue.pop_front() {
+        if name.is_empty() || chain.iter().any(|existing| existing == &name) {
+            continue;
+        }
+        let mut inherits = Vec::new();
+        for base in base_dirs {
+            let index = base.join(&name).join("index.theme");
+            let Ok(text) = std::fs::read_to_string(index) else {
+                continue;
+            };
+            let (_, parents) = parse_index_theme(&text);
+            for parent in parents {
+                if !inherits.iter().any(|existing| existing == &parent) {
+                    inherits.push(parent);
+                }
+            }
+        }
+        chain.push(name);
+        for parent in inherits {
+            if !chain.iter().any(|existing| existing == &parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    if !chain.iter().any(|name| name == "hicolor") {
+        chain.push("hicolor".to_string());
+    }
+    chain
+}
+
+fn theme_dirs(base: &Path, theme: &str) -> Vec<PathBuf> {
+    let theme_dir = base.join(theme);
+    let mut dirs = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(theme_dir.join("index.theme")) {
+        let (entries, _) = parse_index_theme(&text);
+        for entry in entries {
+            let dir = theme_dir.join(entry);
+            if !dirs.iter().any(|existing| existing == &dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    for entry in [
+        "22x22/actions",
+        "24x24/actions",
+        "32x32/actions",
+        "scalable/actions",
+        "symbolic/actions",
+        "symbolic/ui",
+        "actions/22",
+        "actions/24",
+        "actions/32",
+        "ui",
+    ] {
+        let dir = theme_dir.join(entry);
+        if dir.is_dir() && !dirs.iter().any(|existing| existing == &dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+fn dir_size_hint(dir: &str) -> f32 {
+    if dir.contains("scalable") {
+        return 22.0;
+    }
+    let mut digits = String::new();
+    for ch in dir.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    digits.parse::<f32>().unwrap_or(22.0)
+}
+
+struct Candidate {
+    path: PathBuf,
+    score: f32,
+}
+
+fn find_icon(base_dirs: &[PathBuf], chain: &[String], name: &str) -> Option<PathBuf> {
+    let names = [name.to_string(), format!("{name}-symbolic")];
+    for theme in chain {
+        for base in base_dirs {
+            let theme_dir = base.join(theme);
+            if !theme_dir.is_dir() {
+                continue;
+            }
+            let mut best: Option<Candidate> = None;
+            for dir in theme_dirs(base, theme) {
+                let dir_text = dir.to_string_lossy();
+                let size_score = (dir_size_hint(&dir_text) - 22.0).abs();
+                let dir_symbolic = dir_text.contains("symbolic");
+                for (index, icon_name) in names.iter().enumerate() {
+                    let symbolic = index == 1 || dir_symbolic;
+                    for (ext_index, ext) in ["svg", "png"].iter().enumerate() {
+                        let path = dir.join(format!("{icon_name}.{ext}"));
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let score =
+                            size_score + if symbolic { 4.0 } else { 0.0 } + ext_index as f32 * 0.5;
+                        if best.as_ref().is_none_or(|current| score < current.score) {
+                            best = Some(Candidate {
+                                path: path.clone(),
+                                score,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(best) = best {
+                return Some(best.path);
+            }
+        }
+    }
+    None
+}
+
+fn load_icon(path: &Path) -> Option<SourceIcon> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let (width, height, pixels) = match ext.as_str() {
+        "svg" => {
+            let text = std::fs::read_to_string(path).ok()?;
+            let text = resolve_current_color(&text);
+            rasterize_svg(&text, path.parent(), ICON_SIZE)?
+        }
+        "png" => {
+            let bytes = std::fs::read(path).ok()?;
+            crate::decode_png_rgba(&bytes)?
+        }
+        _ => return None,
+    };
+    if width == 0 || height == 0 || pixels.len() != (width * height * 4) as usize {
+        return None;
+    }
+    let symbolic = path
+        .to_string_lossy()
+        .split('/')
+        .any(|part| part == "symbolic" || part.ends_with("-symbolic.svg"))
+        || path
+            .file_stem()
+            .is_some_and(|stem| stem.to_string_lossy().ends_with("-symbolic"));
+    let monochrome = symbolic || detect_monochrome(&pixels);
+    Some(SourceIcon {
+        width,
+        height,
+        pixels,
+        monochrome,
+    })
+}
+
+fn find_css_color(svg: &str, start: usize) -> Option<String> {
+    let mut search_from = start;
+    while let Some(offset) = svg[search_from..].find("color") {
+        let idx = search_from + offset;
+        search_from = idx + 5;
+        let rest = svg[search_from..].trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(hex) = rest.strip_prefix('#') else {
+            continue;
+        };
+        let digits: String = hex
+            .chars()
+            .take_while(|ch| ch.is_ascii_hexdigit())
+            .collect();
+        if digits.len() >= 6 {
+            return Some(format!("#{}", &digits[..6]));
+        }
+        if digits.len() >= 3 {
+            return Some(format!("#{}", &digits[..3]));
+        }
+    }
+    None
+}
+
+fn resolve_current_color(svg: &str) -> String {
+    let color = svg
+        .find(".ColorScheme-Text")
+        .and_then(|idx| find_css_color(svg, idx))
+        .or_else(|| find_css_color(svg, 0));
+    let fallback = color.as_deref().unwrap_or("#000000");
+    svg.replace("currentColor", fallback)
+}
+
+fn rasterize_svg(
+    svg: &str,
+    resources_dir: Option<&Path>,
+    size: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut options = resvg::usvg::Options::default();
+    options.resources_dir = resources_dir.map(Path::to_path_buf);
+    let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
+    let original = tree.size();
+    let w = original.width();
+    let h = original.height();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let scale = (size as f32 / w.max(h)).max(0.0001);
+    let tx = (size as f32 - w * scale) * 0.5;
+    let ty = (size as f32 - h * scale) * 0.5;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let transform = resvg::tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let mut pixels = Vec::with_capacity((size as usize).saturating_mul(size as usize * 4));
+    for pixel in pixmap.pixels() {
+        let color = pixel.demultiply();
+        pixels.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+    }
+    Some((size, size, pixels))
+}
+
+fn detect_monochrome(pixels: &[u8]) -> bool {
+    let mut min = [255u8; 3];
+    let mut max = [0u8; 3];
+    let mut visible = 0usize;
+    for px in pixels.chunks_exact(4) {
+        if px[3] < 32 {
+            continue;
+        }
+        visible += 1;
+        for channel in 0..3 {
+            min[channel] = min[channel].min(px[channel]);
+            max[channel] = max[channel].max(px[channel]);
+        }
+    }
+    visible == 0
+        || min
+            .iter()
+            .zip(max.iter())
+            .all(|(lo, hi)| i16::from(*hi) - i16::from(*lo) <= 32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "darky-icons-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_kde_and_gtk_theme_settings() {
+        let kde = "[General]\nColorScheme=BreezeDark\n\n[Icons]\nTheme=Papirus-Dark\n";
+        assert_eq!(parse_kde_icon_theme(kde).as_deref(), Some("Papirus-Dark"));
+        assert_eq!(parse_kde_icon_theme("[General]\nTheme=Nope\n"), None);
+        let gtk = "[Settings]\ngtk-icon-theme-name=Adwaita\n";
+        assert_eq!(parse_gtk_icon_theme(gtk).as_deref(), Some("Adwaita"));
+    }
+
+    #[test]
+    fn follows_theme_inheritance_and_prefers_svg_actions() {
+        let root = temp_dir("inherit");
+        let data_home = root.join("data");
+        let base = data_home.join("icons");
+        let child = base.join("custom");
+        let parent = base.join("parent");
+        std::fs::create_dir_all(child.join("22x22/actions")).unwrap();
+        std::fs::create_dir_all(parent.join("22x22/actions")).unwrap();
+        std::fs::write(
+            child.join("index.theme"),
+            "[Icon Theme]\nName=Custom\nInherits=parent,hicolor\nDirectories=22x22/actions\n",
+        )
+        .unwrap();
+        std::fs::write(parent.join("index.theme"), "[Icon Theme]\nName=Parent\n").unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><g transform="translate(3,3)"><path style="fill:currentColor" d="M 5,10 L 5,12 L 11,12 L 11,10 Z"/></g></svg>"##;
+        std::fs::write(child.join("22x22/actions/window-minimize.svg"), svg).unwrap();
+        std::fs::write(parent.join("22x22/actions/window-close.svg"), svg).unwrap();
+        let dirs = vec![base];
+        let chain = theme_chain(&dirs, "custom");
+        assert_eq!(chain, vec!["custom", "parent", "hicolor"]);
+        assert_eq!(
+            find_icon(&dirs, &chain, "window-minimize"),
+            Some(child.join("22x22/actions/window-minimize.svg"))
+        );
+        assert_eq!(
+            find_icon(&dirs, &chain, "window-close"),
+            Some(parent.join("22x22/actions/window-close.svg"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn renders_monochrome_svg_and_tints_hover_variants() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><defs><style>.ColorScheme-Text { color:#dfdfdf; }</style></defs><path style="fill:currentColor" d="M 5,10 L 5,12 L 11,12 L 11,10 Z"/></svg>"##;
+        let resolved = resolve_current_color(svg);
+        assert!(resolved.contains("#dfdfdf"));
+        assert!(!resolved.contains("currentColor"));
+        let (w, h, pixels) = rasterize_svg(&resolved, None, 32).unwrap();
+        assert_eq!((w, h), (32, 32));
+        assert!(detect_monochrome(&pixels));
+        let source = SourceIcon {
+            width: w,
+            height: h,
+            pixels,
+            monochrome: true,
+        };
+        let normal = source.image(WIN_MIN_ID, [10, 20, 30], false, 1);
+        let hover = source.image(WIN_MIN_HOVER_ID, [200, 210, 220], true, 1);
+        let opaque = normal
+            .pixels
+            .chunks_exact(4)
+            .find(|px| px[3] > 200)
+            .expect("opaque pixel");
+        assert_eq!(&opaque[..3], &[10, 20, 30]);
+        let hover_px = hover
+            .pixels
+            .chunks_exact(4)
+            .find(|px| px[3] > 200)
+            .expect("opaque hover pixel");
+        assert_eq!(&hover_px[..3], &[200, 210, 220]);
+    }
+
+    #[test]
+    fn does_not_tint_multicolour_icons() {
+        let pixels = vec![
+            255, 0, 0, 255, // red
+            0, 0, 255, 255, // blue
+        ];
+        assert!(!detect_monochrome(&pixels));
+        let source = SourceIcon {
+            width: 2,
+            height: 1,
+            pixels,
+            monochrome: false,
+        };
+        let image = source.image(WIN_CLOSE_ID, [1, 2, 3], false, 1);
+        assert_eq!(&image.pixels[..4], &[255, 0, 0, 255]);
+    }
+}

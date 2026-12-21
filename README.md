@@ -94,13 +94,16 @@ Darky 0.4 is a packaged native Linux app:
 ### App interface
 
 - Window opens at 980×620, minimum 640×400, frameless two-row top bar: a
-  page-coloured title bar for the brand, drag and window controls, and a
-  slightly lighter toolbar for tabs, new-tab and settings
+  page-coloured title bar with the bat mark (no wordmark), drag and window
+  controls, and a slightly lighter toolbar for tabs, new-tab and settings
 - Tabs show the current directory basename; hovering shows the full path;
   middle-click closes a tab
-- Breeze-style vector window controls: circular hover states, chevron
-  minimize/maximize, a diamond restore glyph when maximized and Breeze red on
-  close; drag to move and double-click the title bar to maximize
+- Window controls follow the active system icon theme (KDE, GNOME or GTK
+  settings, with theme inheritance and symbolic fallback), tinted to the
+  current palette; missing icons fall back to Breeze-style vector controls
+  with circular hover states, chevron minimize/maximize, a diamond restore
+  glyph and Breeze red close hover. Drag to move and double-click the title
+  bar to maximize
 - Settings panel (`Ctrl+,`) with an appearance mode switch (Light / Dark /
   Follow system), a colour-theme dropdown (six colour families with resolved
   swatches), surface presets, opacity, typography (font family selector), a
@@ -666,6 +669,7 @@ already exists it exits with an error instead of modifying it. Pushing to
 │   │   ├── src/main.rs         # thin desktop entry calling lib::run_desktop
 │   │   ├── src/ui.rs           # scene builder: topbar, terminal, settings
 │   │   ├── src/appearance.rs   # system light/dark detection + watcher
+│   │   ├── src/icons.rs        # system icon theme window controls
 │   │   └── src/i18n.rs         # EN/FA strings, locale detection, RTL
 │   ├── darky-term/             # VT/Kitty emulator (parser, grid, protocols)
 │   │   ├── src/terminal.rs     # CSI/OSC/DCS/APC dispatch, SGR, modes
@@ -725,9 +729,9 @@ and clipboard bridge; `main.rs` is the thin desktop entry point.
 `gsettings`, `kdeglobals`) and polls for changes in a background thread;
 `darky-render::theme::{resolve_theme, theme_for_color}` combine the colour
 family with the appearance mode. `ui.rs` builds the renderer scene each frame:
-custom top bar with Breeze-style circular window controls, tabs, terminal
-viewport with selection/cursor/hyperlinks/Kitty images, tooltips and the
-scrollable settings panel. `darky-core::pty` owns PTY spawning, I/O and
+custom top bar with system-theme window controls (Breeze-style fallback),
+tabs, terminal viewport with selection/cursor/hyperlinks/Kitty images,
+tooltips and the scrollable settings panel. `darky-core::pty` owns PTY spawning, I/O and
 `/proc/<pid>/cwd` lookup; `darky-core::config` resolves paths
 (`DARKY_CONFIG`, `~/.config/darky`, migration fallback), validates JSON and
 saves atomically.

@@ -99,10 +99,12 @@ resulting change is persisted with the debounced config writer.
 ## Panes, overlays and state
 
 - **Two-row top bar.** The title bar (`titlebar_h`, page colour) carries the
-  brand, drag region, double-click maximize and window controls. The toolbar
-  (`toolbar_h`, slightly lighter) carries the tab strip, new-tab button and
-  settings toggle. `Layout::topbar_h` is their sum and both the terminal and
-  the settings panel start below it.
+  bat icon mark (no wordmark), drag region, double-click maximize and window
+  controls loaded from the active system icon theme (`icons.rs`, tinted to the
+  resolved theme foreground; Breeze vector geometry is the fallback). The
+  toolbar (`toolbar_h`, slightly lighter) carries the tab strip, new-tab
+  button and settings toggle. `Layout::topbar_h` is their sum and both the
+  terminal and the settings panel start below it.
 - **Settings overlays.** The panel body scrolls at 96 px per wheel notch
   (scaled by DPI), or 1:1 with pixel deltas, under a fixed header. Theme and
   Starship selectors are dropdowns whose menus are
