@@ -156,6 +156,32 @@ pub struct HitBox {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct ScrollbarUi {
+    pub tab_id: usize,
+    pub track: Rect,
+    pub thumb: Rect,
+}
+
+/// Thumb geometry for a vertical scrollbar. Offset 0 is the bottom (newest
+/// output); `max_scroll` is the top (oldest scrollback).
+fn scrollbar_thumb(
+    track: Rect,
+    rows: usize,
+    max_scroll: usize,
+    offset: usize,
+    min_thumb: f32,
+) -> Rect {
+    let rows = rows.max(1) as f32;
+    let max_scroll = max_scroll.max(1) as f32;
+    let min_thumb = min_thumb.min(track.h);
+    let fraction = rows / (rows + max_scroll);
+    let thumb_h = (track.h * fraction).clamp(min_thumb, track.h);
+    let progress = 1.0 - (offset as f32 / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = track.y + (track.h - thumb_h) * progress;
+    Rect::new(track.x, thumb_y, track.w, thumb_h)
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct GridGeom {
     pub origin_x: f32,
     pub origin_y: f32,
@@ -192,6 +218,7 @@ pub struct UiState {
     pub tooltip_rect: Option<Rect>,
     pub tooltip_text: Option<(String, Rect)>,
     pub tooltip_above: bool,
+    pub scrollbars: Vec<ScrollbarUi>,
     pub preedit: String,
     /// Whether the window is currently maximized (swaps maximize for restore).
     pub maximized: bool,
@@ -892,6 +919,7 @@ impl<'a> FrameBuilder<'a> {
     pub fn build(mut self) {
         let full = Rect::new(0.0, 0.0, self.layout.width, self.layout.height);
         self.ui.hits.clear();
+        self.ui.scrollbars.clear();
         self.ui.panel_rect = None;
         self.ui.term_rect = None;
         self.ui.tooltip_rect = None;
@@ -918,6 +946,7 @@ impl<'a> FrameBuilder<'a> {
             self.draw_terminal(pane.tab_id, pane.rect, pane.term, pane.selection, true);
         }
         self.ui_layer = true;
+        self.draw_scrollbars();
         self.draw_split_handles();
         self.draw_pane_close_buttons();
         if let Some(panel) = self.layout.panel {
@@ -2169,6 +2198,54 @@ impl<'a> FrameBuilder<'a> {
             }
             self.register(rect, HitAction::ClosePane(tab_id), None);
         }
+    }
+
+    fn draw_scrollbars(&mut self) {
+        let s = self.s();
+        let pad = self.layout.pad;
+        let bar_w = 6.0 * s;
+        let panes = self.panes;
+        let mut bars = Vec::new();
+        for pane in panes {
+            let max_scroll = pane.term.max_scroll_offset();
+            if max_scroll == 0 {
+                continue;
+            }
+            let rows = pane.term.rows;
+            let offset = pane.term.scroll_offset.min(max_scroll);
+            let rect = pane.rect;
+            let margin = pad.max(4.0 * s);
+            let x = rect.right() - bar_w - (pad * 0.5).max(2.0 * s);
+            let y = rect.y + margin;
+            let h = (rect.h - 2.0 * margin).max(1.0);
+            let track = Rect::new(x, y, bar_w, h);
+            let thumb = scrollbar_thumb(track, rows, max_scroll, offset, 22.0 * s);
+            let hover_area = Rect::new(track.x - 4.0 * s, track.y, track.w + 8.0 * s, track.h);
+            let hovered = self.hovered(&hover_area);
+            self.rounded(
+                track.x,
+                track.y,
+                track.w,
+                track.h,
+                bar_w * 0.5,
+                col(self.colors.fg, 0.05),
+            );
+            let alpha = if hovered { 0.45 } else { 0.26 };
+            self.rounded(
+                thumb.x,
+                thumb.y,
+                thumb.w,
+                thumb.h,
+                bar_w * 0.5,
+                col(self.colors.fg, alpha),
+            );
+            bars.push(ScrollbarUi {
+                tab_id: pane.tab_id,
+                track,
+                thumb,
+            });
+        }
+        self.ui.scrollbars = bars;
     }
 
     fn draw_split_handles(&mut self) {
@@ -4131,6 +4208,29 @@ mod tests {
             assert_eq!(fg, hex_to_rgb(&theme.selection_foreground));
             assert_ne!(bg, hex_to_rgb(&theme.cursor));
         }
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_scroll_offset() {
+        use super::scrollbar_thumb;
+        let track = Rect::new(100.0, 50.0, 6.0, 300.0);
+        // At the bottom (offset 0) the thumb sits at the bottom of the track.
+        let bottom = scrollbar_thumb(track, 24, 100, 0, 22.0);
+        assert!((bottom.bottom() - track.bottom()).abs() < 1e-4);
+        assert!(bottom.h >= 22.0 && bottom.h <= track.h);
+        // At the top (offset == max) the thumb sits at the top.
+        let top = scrollbar_thumb(track, 24, 100, 100, 22.0);
+        assert!((top.y - track.y).abs() < 1e-4);
+        // Mid-scroll puts the thumb halfway along the travel.
+        let mid = scrollbar_thumb(track, 24, 100, 50, 22.0);
+        let expected = track.y + (track.h - mid.h) * 0.5;
+        assert!((mid.y - expected).abs() < 1e-4);
+        // Short scrollback still yields a grabbable minimum thumb.
+        let small = scrollbar_thumb(track, 1, 100, 0, 22.0);
+        assert!((small.h - 22.0).abs() < 1e-4);
+        // Out-of-range offsets are clamped to the track.
+        let clamped = scrollbar_thumb(track, 24, 10, 999, 22.0);
+        assert!((clamped.y - track.y).abs() < 1e-4);
     }
 
     #[test]

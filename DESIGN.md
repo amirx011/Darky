@@ -134,6 +134,14 @@ resulting change is persisted with the debounced config writer.
 - **Command palette** is a filtered, localized list of 23 actions sharing the
   same input routing as keybindings; unknown shortcut actions in config are
   ignored.
+- **Terminal scrolling and scrollbar.** Wheel notches scroll 5 rows each and
+  accelerate up to 4x during a rapid burst; touchpad/pointer pixel deltas
+  keep their 1.3x base and accelerate with their measured velocity, so scroll
+  distance follows the user's own scrolling speed. Each pane with scrollback
+  shows a draggable vertical scrollbar in its right padding: the thumb tracks
+  `scroll_offset` (offset 0 at the bottom, `max_scroll_offset()` at the top),
+  clicking the track jumps to that position and dragging maps the pointer
+  through the track to the scrollback offset.
 - **Input routing** is modal: shell install prompt → open dropdown menus →
   paste confirmation → palette → search → configured shortcuts → terminal key
   encoding. IME commits follow the same overlay order. Mouse

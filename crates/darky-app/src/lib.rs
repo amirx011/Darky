@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
-    PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SettingsTab, SliderKind,
-    SplitHandleUi, UiState, FONT_FAMILIES,
+    PaletteOverlay, PaneView, Rect, ScrollbarUi, SearchMatch, SearchOverlay, SettingsTab,
+    SliderKind, SplitHandleUi, UiState, FONT_FAMILIES,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -74,10 +74,31 @@ type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
 type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
 type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
 
-/// Wheel/touchpad scrolling speed multiplier (30% faster everywhere).
+/// Base wheel/touchpad scrolling speed multiplier.
 const SCROLL_SPEED_SCALE: f32 = 1.3;
 /// Pixels scrolled per wheel notch in the settings panel.
 const SETTINGS_WHEEL_STEP: f32 = 96.0 * SCROLL_SPEED_SCALE;
+/// Rows per wheel notch, in the same sign convention as winit: positive
+/// values mean the content moves down (revealing older scrollback).
+const WHEEL_ROWS_PER_LINE: f32 = 5.0;
+/// Scroll-speed multiplier from the user's own touchpad/pointer velocity.
+/// Slow movements stay precise; fast swipes cover up to 4x the distance.
+fn scroll_velocity_multiplier(speed_px_s: f32) -> f32 {
+    if !speed_px_s.is_finite() {
+        return 1.0;
+    }
+    let extra = ((speed_px_s - 120.0) / 280.0).clamp(0.0, 3.0);
+    1.0 + extra
+}
+
+/// Scroll-speed multiplier for rapid wheel notches in one burst.
+fn wheel_burst_multiplier(notches: f32) -> f32 {
+    if !notches.is_finite() {
+        return 1.0;
+    }
+    let extra = ((notches - 1.0).max(0.0) * 0.35).clamp(0.0, 3.0);
+    1.0 + extra
+}
 /// How long copy/paste status feedback stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
 
@@ -292,6 +313,14 @@ struct SplitDrag {
 }
 
 #[derive(Clone, Copy)]
+struct ScrollbarDrag {
+    tab_id: usize,
+    track: Rect,
+    thumb_h: f32,
+    grab: f32,
+}
+
+#[derive(Clone, Copy)]
 struct PaletteCmd {
     id: &'static str,
     label: &'static str,
@@ -356,6 +385,13 @@ struct App {
     last_cell_px: (u32, u32),
     /// Fractional rows left over from smooth touchpad/wheel scrolling.
     scroll_remainder: f32,
+    /// Accumulated wheel notches in the current rapid-scroll burst.
+    scroll_wheel_burst: f32,
+    scroll_wheel_at: Option<Instant>,
+    /// Smoothed touchpad/pointer scroll velocity in logical pixels per second.
+    scroll_px_speed: f32,
+    scroll_px_at: Option<Instant>,
+    scroll_drag: Option<ScrollbarDrag>,
     config_stamp: (FileStamp, FileStamp),
     next_config_poll: Instant,
     // Stage 3 state: panes, search, palette, paste guard.
@@ -668,6 +704,11 @@ impl App {
             last_rows: 24,
             last_cell_px: (8, 16),
             scroll_remainder: 0.0,
+            scroll_wheel_burst: 0.0,
+            scroll_wheel_at: None,
+            scroll_px_speed: 0.0,
+            scroll_px_at: None,
+            scroll_drag: None,
             config_stamp,
             next_config_poll: now + Duration::from_millis(500),
             split_trees: BTreeMap::new(),
@@ -2866,6 +2907,32 @@ impl App {
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                 self.ui.font_menu_open = false;
+                if button == Some(MouseButton::Left) {
+                    if let Some(bar) = self.scrollbar_at(x, y) {
+                        if let Some(index) = self.tabs.iter().position(|tab| tab.id == bar.tab_id) {
+                            if index != self.active {
+                                self.select_tab(index);
+                            }
+                        }
+                        let on_thumb = bar.thumb.contains(x, y);
+                        let grab = if on_thumb {
+                            y - bar.thumb.y
+                        } else {
+                            bar.thumb.h * 0.5
+                        };
+                        self.scroll_drag = Some(ScrollbarDrag {
+                            tab_id: bar.tab_id,
+                            track: bar.track,
+                            thumb_h: bar.thumb.h,
+                            grab,
+                        });
+                        if !on_thumb {
+                            self.apply_scroll_drag(y);
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                }
                 if button == Some(MouseButton::Left)
                     && self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y))
                 {
@@ -2982,6 +3049,10 @@ impl App {
                 }
             }
             ElementState::Released => {
+                if self.scroll_drag.take().is_some() {
+                    self.request_redraw();
+                    return;
+                }
                 if self.split_drag.take().is_some() {
                     self.request_redraw();
                     return;
@@ -3086,6 +3157,7 @@ impl App {
             self.apply_split_drag(x, y);
         }
         if let Some(window) = &self.window {
+            let over_scrollbar = self.scroll_drag.is_some() || self.scrollbar_at(x, y).is_some();
             let over_link = self.modifiers.control_key() && self.link_at(x, y).is_some();
             let over_handle = self.split_handle_at(x, y).map(|handle| {
                 if handle.columns {
@@ -3094,7 +3166,7 @@ impl App {
                     CursorIcon::RowResize
                 }
             });
-            let icon = if over_link {
+            let icon = if over_scrollbar || over_link {
                 CursorIcon::Pointer
             } else if let Some(icon) = over_handle {
                 icon
@@ -3108,6 +3180,14 @@ impl App {
         let old_hover = self.ui.hover;
         self.ui.hover = Some((x, y));
         let mut redraw = old_hover != Some((x, y));
+
+        if self.scroll_drag.is_some() {
+            self.apply_scroll_drag(y);
+            if redraw {
+                self.request_redraw();
+            }
+            return;
+        }
 
         if self.split_drag.is_some() {
             return;
@@ -3209,10 +3289,12 @@ impl App {
             // Focus follows the wheel; the next frame refreshes the active grid.
         }
         let lines = wheel_lines(delta);
-        let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32, source, self.ui_scale());
-        if lines == 0.0 && rows == 0.0 {
+        let base_rows =
+            wheel_scroll_rows(delta, self.last_cell_px.1 as f32, source, self.ui_scale());
+        if lines == 0.0 && base_rows == 0.0 {
             return;
         }
+        let rows = base_rows * self.scroll_acceleration(delta, source, self.ui_scale());
         let mouse_mode = self
             .tabs
             .get(self.active)
@@ -3260,6 +3342,110 @@ impl App {
                 self.last_input = Instant::now();
                 self.request_redraw();
             }
+        }
+    }
+
+    /// Scale a wheel/touchpad event by the user's own scrolling speed.
+    /// Discrete wheel notches accelerate during a rapid burst; touchpad and
+    /// pointer deltas accelerate with their measured velocity.
+    fn scroll_acceleration(
+        &mut self,
+        delta: MouseScrollDelta,
+        source: ScrollSource,
+        scale: f32,
+    ) -> f32 {
+        let now = Instant::now();
+        let scale = scale.max(0.01);
+        match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                let notches = y.abs();
+                if notches == 0.0 {
+                    return 1.0;
+                }
+                let gap = self
+                    .scroll_wheel_at
+                    .map(|at| now.saturating_duration_since(at));
+                if gap.is_none_or(|gap| gap > Duration::from_millis(160)) {
+                    self.scroll_wheel_burst = 0.0;
+                }
+                self.scroll_wheel_at = Some(now);
+                self.scroll_wheel_burst += notches;
+                wheel_burst_multiplier(self.scroll_wheel_burst)
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                let y = pos.y as f32;
+                if source == ScrollSource::Wheel {
+                    let notches = (y / (WHEEL_NOTCH_PIXELS * scale)).abs();
+                    if notches == 0.0 {
+                        return 1.0;
+                    }
+                    let gap = self
+                        .scroll_wheel_at
+                        .map(|at| now.saturating_duration_since(at));
+                    if gap.is_none_or(|gap| gap > Duration::from_millis(160)) {
+                        self.scroll_wheel_burst = 0.0;
+                    }
+                    self.scroll_wheel_at = Some(now);
+                    self.scroll_wheel_burst += notches;
+                    wheel_burst_multiplier(self.scroll_wheel_burst)
+                } else {
+                    let gap = self
+                        .scroll_px_at
+                        .map(|at| now.saturating_duration_since(at));
+                    self.scroll_px_at = Some(now);
+                    let Some(gap) = gap.filter(|gap| *gap <= Duration::from_millis(200)) else {
+                        self.scroll_px_speed = 0.0;
+                        return 1.0;
+                    };
+                    let dt = gap.as_secs_f32().clamp(0.004, 0.2);
+                    let logical = y.abs() / scale;
+                    let instant = (logical / dt).min(6000.0);
+                    self.scroll_px_speed = self.scroll_px_speed * 0.6 + instant * 0.4;
+                    scroll_velocity_multiplier(self.scroll_px_speed)
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
+    fn scrollbar_at(&self, x: f32, y: f32) -> Option<ScrollbarUi> {
+        if self.ui.settings_open {
+            if let Some(panel) = self.ui.panel_rect {
+                if panel.contains(x, y) {
+                    return None;
+                }
+            }
+        }
+        let s = self.ui_scale();
+        self.ui.scrollbars.iter().rev().find_map(|bar| {
+            let hit = Rect::new(
+                bar.track.x - 4.0 * s,
+                bar.track.y,
+                bar.track.w + 8.0 * s,
+                bar.track.h,
+            );
+            hit.contains(x, y).then_some(*bar)
+        })
+    }
+
+    fn apply_scroll_drag(&mut self, y: f32) {
+        let Some(drag) = self.scroll_drag else {
+            return;
+        };
+        let travel = (drag.track.h - drag.thumb_h).max(1.0);
+        let thumb_y = (y - drag.grab).clamp(drag.track.y, drag.track.y + travel);
+        let progress = ((thumb_y - drag.track.y) / travel).clamp(0.0, 1.0);
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == drag.tab_id) else {
+            return;
+        };
+        let max = tab.terminal.max_scroll_offset();
+        let offset = ((1.0 - progress) * max as f32).round() as usize;
+        let offset = offset.min(max);
+        if tab.terminal.scroll_offset != offset {
+            tab.terminal.scroll_offset = offset;
+            self.scroll_remainder = 0.0;
+            self.last_input = Instant::now();
+            self.request_redraw();
         }
     }
 
@@ -4017,10 +4203,6 @@ fn wheel_lines(delta: MouseScrollDelta) -> f32 {
         _ => 0.0,
     }
 }
-
-/// Rows per wheel notch, in the same sign convention as winit: positive
-/// values mean the content moves down (revealing older scrollback).
-const WHEEL_ROWS_PER_LINE: f32 = 3.0 * SCROLL_SPEED_SCALE;
 
 /// Convert a wheel/touchpad scroll delta into fractional scrollback rows.
 /// Wheel pixel deltas are converted from notch-sized pixel deltas; touchpad
@@ -5624,28 +5806,44 @@ mod tests {
         assert_eq!(offset, 1);
         assert!((rem - 0.3).abs() < 1e-6);
 
-        // Discrete wheel notches use the boosted 3.9-row step and direction.
+        // Discrete wheel notches use the 5-row step and direction.
         let line = MouseScrollDelta::LineDelta(0.0, 1.0);
-        assert!((wheel_scroll_rows(line, 16.0, ScrollSource::Wheel, 1.0) - 3.9).abs() < 1e-6);
+        assert!((wheel_scroll_rows(line, 16.0, ScrollSource::Wheel, 1.0) - 5.0).abs() < 1e-6);
 
         // Wheel pixel deltas (Wayland without value120): one ~15 logical px
-        // notch maps to the full 3.9-row step at any DPI scale.
+        // notch maps to the full 5-row step at any DPI scale.
         let wheel_px = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 15.0));
-        assert!((wheel_scroll_rows(wheel_px, 16.0, ScrollSource::Wheel, 1.0) - 3.9).abs() < 1e-6);
+        assert!((wheel_scroll_rows(wheel_px, 16.0, ScrollSource::Wheel, 1.0) - 5.0).abs() < 1e-6);
         let wheel_px_2x = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 30.0));
         assert!(
-            (wheel_scroll_rows(wheel_px_2x, 32.0, ScrollSource::Wheel, 2.0) - 3.9).abs() < 1e-6
+            (wheel_scroll_rows(wheel_px_2x, 32.0, ScrollSource::Wheel, 2.0) - 5.0).abs() < 1e-6
         );
-        let (offset, rem) = apply_scroll_rows(0, 100, 0.0, 3.9);
-        assert_eq!(offset, 3);
-        assert!((rem - 0.9).abs() < 1e-6);
-        let (offset, rem) = apply_scroll_rows(3, 100, 0.0, -3.9);
+        let (offset, rem) = apply_scroll_rows(0, 100, 0.0, 5.0);
+        assert_eq!(offset, 5);
+        assert!(rem.abs() < 1e-6);
+        let (offset, rem) = apply_scroll_rows(3, 100, 0.0, -5.0);
         assert_eq!(offset, 0);
-        assert!((rem + 0.9).abs() < 1e-6);
+        assert!(rem.abs() < 1e-6);
 
         // Clamping at either edge drops the stale remainder.
         assert_eq!(apply_scroll_rows(99, 100, 0.5, 5.0), (100, 0.0));
         assert_eq!(apply_scroll_rows(1, 100, 0.5, -5.0), (0, 0.0));
+    }
+
+    #[test]
+    fn scroll_speed_follows_user_velocity() {
+        // Slow movement stays precise; fast swipes accelerate up to 4x.
+        assert!((scroll_velocity_multiplier(0.0) - 1.0).abs() < 1e-6);
+        assert!((scroll_velocity_multiplier(120.0) - 1.0).abs() < 1e-6);
+        assert!((scroll_velocity_multiplier(400.0) - 2.0).abs() < 1e-6);
+        assert!((scroll_velocity_multiplier(5000.0) - 4.0).abs() < 1e-6);
+        assert_eq!(scroll_velocity_multiplier(f32::NAN), 1.0);
+
+        // Rapid wheel notches in one burst speed up, then cap at 4x.
+        assert!((wheel_burst_multiplier(1.0) - 1.0).abs() < 1e-6);
+        assert!((wheel_burst_multiplier(2.0) - 1.35).abs() < 1e-6);
+        assert!((wheel_burst_multiplier(100.0) - 4.0).abs() < 1e-6);
+        assert_eq!(wheel_burst_multiplier(f32::NAN), 1.0);
     }
 
     #[test]
