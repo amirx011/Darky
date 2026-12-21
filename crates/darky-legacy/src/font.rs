@@ -2,10 +2,17 @@
 
 use crate::app;
 use crate::distro;
+use crate::extras;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+
+const NERD_FONT_ASSET: &str = "JetBrainsMono.zip";
+const NERD_FONT_URL: &str =
+    "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip";
+const JETBRAINS_ZIP: &str = "JetBrainsMono-2.304.zip";
+const JETBRAINS_URL: &str = "https://download.jetbrains.com/fonts/JetBrainsMono-2.304.zip";
+const JETBRAINS_SHA_URL: &str =
+    "https://download.jetbrains.com/fonts/JetBrainsMono-2.304.zip.sha256";
 
 fn has_ttf(dir: &Path) -> bool {
     fs::read_dir(dir)
@@ -51,12 +58,49 @@ pub fn nerd_font_installed() -> bool {
     compact.contains("jetbrainsmono") && text.contains("nerd font")
 }
 
-pub fn detect_font_family() -> String {
-    if nerd_font_installed() {
-        "JetBrainsMono Nerd Font".to_string()
-    } else {
-        "JetBrains Mono".to_string()
+/// First installed monospaced family preferred by the system's fontconfig.
+/// Returns the generic `monospace` fallback when fontconfig is unavailable.
+pub fn system_mono_family() -> String {
+    if app::cmd_exists("fc-match") {
+        if let Some(out) = app::output(
+            "fc-match",
+            &["-s", "-f", "%{family}|%{spacing}\n", "monospace"],
+        ) {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let Some((families, spacing)) = line.split_once('|') else {
+                        continue;
+                    };
+                    if spacing.trim() != "100" {
+                        continue;
+                    }
+                    for family in families.split(',') {
+                        let clean: String = family
+                            .trim()
+                            .chars()
+                            .filter(|c| {
+                                c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+')
+                            })
+                            .collect();
+                        let clean = clean.trim();
+                        if !clean.is_empty() {
+                            return clean.to_string();
+                        }
+                    }
+                }
+            }
+        }
     }
+    "monospace".to_string()
+}
+
+/// Font family stored in Darky's config. The default is the system font
+/// (`monospace`, resolved by the app at runtime); the installer can override
+/// it with `DARKY_FONT_FAMILY` / `DARKY_FONT`.
+pub fn detect_font_family() -> String {
+    app::env_nonempty("DARKY_FONT_FAMILY")
+        .or_else(|| app::env_nonempty("DARKY_FONT"))
+        .unwrap_or_else(|| "monospace".to_string())
 }
 
 pub fn ensure_download_tools(manager: &str) {
@@ -85,19 +129,62 @@ pub fn ensure_download_tools(manager: &str) {
     }
 }
 
-fn quiet_fetch(url: &str, dest: &Path, extra_timeout: bool) -> bool {
-    let mut cmd = Command::new("curl");
-    cmd.arg("-fsSL");
-    if extra_timeout {
-        cmd.args(["--connect-timeout", "20"]);
+fn zip_listing_is_safe(zip: &Path) -> bool {
+    let zip = zip.to_string_lossy();
+    app::output("unzip", &["-Z1", zip.as_ref()]).is_some_and(|out| {
+        out.status.success() && extras::zip_entries_safe(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+/// Whether `path` starts with a known TrueType/OpenType collection signature.
+fn is_ttf_font(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
     }
-    cmd.arg(url).arg("-o").arg(dest);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    matches!(&magic, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf")
+}
+
+/// Copy only regular `.ttf` files from `src` (recursively, bounded depth),
+/// never following symlinks. Returns whether at least one file was copied.
+fn copy_ttf_tree(src: &Path, dest: &Path, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(src) else {
+        return false;
+    };
+    let mut copied = false;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            copied |= copy_ttf_tree(&path, dest, depth + 1);
+        } else if kind.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("ttf"))
+                .unwrap_or(false)
+        {
+            if let Some(name) = path.file_name() {
+                if is_ttf_font(&path) && fs::copy(&path, dest.join(name)).is_ok() {
+                    copied = true;
+                }
+            }
+        }
+    }
+    copied
 }
 
 pub fn install_nerd_font(manager: &str) {
@@ -114,7 +201,7 @@ pub fn install_nerd_font(manager: &str) {
     }
 
     if !app::ask("  Install JetBrainsMono Nerd Font for prompt icons?") {
-        app::info("Keeping the plain JetBrains Mono font (no prompt icons).");
+        app::info("Keeping the system monospace font (no prompt icons).");
         return;
     }
 
@@ -123,57 +210,49 @@ pub fn install_nerd_font(manager: &str) {
         app::warn("curl/unzip unavailable — skipping the icon font.");
         return;
     }
-
-    let home = app::home();
-    let zip = home.join(".cache/darky/JetBrainsMonoNerdFont.zip");
-    if let Some(parent) = zip.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let Some(expected) =
+        extras::github_release_asset_sha256("ryanoasis/nerd-fonts", NERD_FONT_ASSET)
+    else {
+        app::warn("Could not fetch the Nerd Font checksum — prompt stays text-only.");
+        return;
+    };
+    let Some(tmp) = extras::private_staging_dir("nerd-font") else {
+        app::warn("Could not create a temporary directory for the Nerd Font download.");
+        return;
+    };
+    let zip = tmp.join(NERD_FONT_ASSET);
+    let extract = tmp.join("extract");
     app::info("Downloading JetBrainsMono Nerd Font...");
-    if !quiet_fetch(
-        "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip",
-        &zip,
-        true,
-    ) {
-        app::warn("Could not download the Nerd Font — prompt stays text-only.");
-        let _ = fs::remove_file(&zip);
+    let downloaded = extras::curl_download(NERD_FONT_URL, &zip, 180);
+    if !downloaded || !extras::verify_sha256_hex(&zip, &expected) {
+        app::warn("Nerd Font download failed checksum verification — prompt stays text-only.");
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+    if !zip_listing_is_safe(&zip)
+        || !app::run_quiet(
+            "unzip",
+            &[
+                "-oq",
+                &zip.to_string_lossy(),
+                "-d",
+                &extract.to_string_lossy(),
+            ],
+        )
+    {
+        app::warn("Nerd Font archive was rejected or could not be extracted.");
+        let _ = fs::remove_dir_all(&tmp);
         return;
     }
 
-    let tmp = std::env::temp_dir().join(format!(
-        "darky-nerdfont-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let home = app::home();
+    let dest = home.join(".local/share/fonts/JetBrainsMonoNerdFont");
+    let copied = fs::create_dir_all(&dest).is_ok() && copy_ttf_tree(&extract, &dest, 0);
     let _ = fs::remove_dir_all(&tmp);
-    if app::run_quiet(
-        "unzip",
-        &["-oq", &zip.to_string_lossy(), "-d", &tmp.to_string_lossy()],
-    ) {
-        let dest = home.join(".local/share/fonts/JetBrainsMonoNerdFont");
-        let _ = fs::create_dir_all(&dest);
-        if let Ok(rd) = fs::read_dir(&tmp) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("ttf"))
-                        .unwrap_or(false)
-                {
-                    if let Some(name) = path.file_name() {
-                        let _ = fs::copy(&path, dest.join(name));
-                    }
-                }
-            }
-        }
+    if !copied {
+        app::warn("Could not copy the Nerd Font files.");
+        return;
     }
-    let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::remove_file(&zip);
     if app::cmd_exists("fc-cache") {
         let fonts = home.join(".local/share/fonts");
         let _ = app::run_quiet("fc-cache", &["-f", &fonts.to_string_lossy()]);
@@ -193,58 +272,43 @@ pub fn install_font_from_zip(manager: &str) -> bool {
     }
 
     app::info("Installing JetBrains Mono via direct download...");
-    let zip = PathBuf::from("/tmp/JetBrainsMono.zip");
-    let tmp = PathBuf::from("/tmp/JetBrainsMono");
-    if !quiet_fetch(
-        "https://download.jetbrains.com/fonts/JetBrainsMono-2.304.zip",
-        &zip,
-        false,
-    ) {
-        app::warn("Download failed. Skipping JetBrains Mono.");
+    let Some(tmp) = extras::private_staging_dir("jetbrains-font") else {
+        app::warn("Could not create a temporary directory for the font download.");
+        return false;
+    };
+    let zip = tmp.join(JETBRAINS_ZIP);
+    let checksum_file = tmp.join(format!("{JETBRAINS_ZIP}.sha256"));
+    let extract = tmp.join("extract");
+    let verified = extras::curl_download(JETBRAINS_URL, &zip, 180)
+        && extras::curl_download(JETBRAINS_SHA_URL, &checksum_file, 30)
+        && extras::parse_checksum_file(&app::read_to_string(&checksum_file))
+            .is_some_and(|expected| extras::verify_sha256_hex(&zip, &expected));
+    if !verified {
+        app::warn("JetBrains Mono download failed checksum verification. Skipping.");
+        let _ = fs::remove_dir_all(&tmp);
         return false;
     }
-
-    let _ = fs::remove_dir_all(&tmp);
-    if !app::run_quiet(
-        "unzip",
-        &["-oq", &zip.to_string_lossy(), "-d", &tmp.to_string_lossy()],
-    ) {
-        app::warn("Could not extract the font archive. Skipping JetBrains Mono.");
+    if !zip_listing_is_safe(&zip)
+        || !app::run_quiet(
+            "unzip",
+            &[
+                "-oq",
+                &zip.to_string_lossy(),
+                "-d",
+                &extract.to_string_lossy(),
+            ],
+        )
+    {
+        app::warn("JetBrains Mono archive was rejected or could not be extracted.");
         let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_file(&zip);
         return false;
     }
     let dest = app::home().join(".local/share/fonts/JetBrainsMono");
-    if fs::create_dir_all(&dest).is_err() {
-        app::warn("Could not create the JetBrains Mono font directory.");
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_file(&zip);
-        return false;
-    }
-    let ttf_dir = tmp.join("fonts/ttf");
-    let mut copied = false;
-    if let Ok(rd) = fs::read_dir(&ttf_dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("ttf"))
-                    .unwrap_or(false)
-            {
-                if let Some(name) = path.file_name() {
-                    if fs::copy(&path, dest.join(name)).is_ok() {
-                        copied = true;
-                    }
-                }
-            }
-        }
-    }
+    let copied =
+        fs::create_dir_all(&dest).is_ok() && copy_ttf_tree(&extract.join("fonts/ttf"), &dest, 0);
     if !copied {
         app::warn("Could not copy the JetBrains Mono font files.");
         let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_file(&zip);
         return false;
     }
     if app::cmd_exists("fc-cache") {
@@ -252,7 +316,6 @@ pub fn install_font_from_zip(manager: &str) -> bool {
         let _ = app::run_quiet("fc-cache", &["-f", &fonts.to_string_lossy()]);
     }
     let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::remove_file(&zip);
     app::success("JetBrains Mono installed.");
     true
 }

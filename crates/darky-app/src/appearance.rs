@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
@@ -137,17 +139,39 @@ pub fn detect_system_light() -> Option<bool> {
 
 pub struct SystemAppearance {
     rx: Receiver<Option<bool>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for SystemAppearance {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl SystemAppearance {
     pub fn start(poll: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let _ = std::thread::Builder::new()
             .name("darky-appearance".into())
             .spawn(move || {
                 let mut last = detect_system_light();
                 loop {
-                    std::thread::sleep(poll);
+                    // Sleep in short slices so dropping the handle stops the
+                    // polling thread even when the appearance never changes.
+                    let mut remaining = poll;
+                    while !remaining.is_zero() {
+                        if thread_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let chunk = remaining.min(Duration::from_millis(250));
+                        std::thread::sleep(chunk);
+                        remaining = remaining.saturating_sub(chunk);
+                    }
+                    if thread_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let current = detect_system_light();
                     if current != last {
                         last = current;
@@ -157,7 +181,7 @@ impl SystemAppearance {
                     }
                 }
             });
-        Self { rx }
+        Self { rx, stop }
     }
 
     /// Drain pending notifications and return the newest preference.

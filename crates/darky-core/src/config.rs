@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +17,46 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically replace `path` with `bytes`, creating a fresh private temp file
+/// (never following a pre-existing symlink) and fsyncing the parent directory.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let mut attempts = 0;
+    let tmp = loop {
+        let candidate = temp_path_for(path);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("could not write {}: {err}", candidate.display()));
+                }
+                break candidate;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(err) => {
+                return Err(format!("could not write {}: {err}", candidate.display()));
+            }
+        }
+    };
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("could not replace {}: {err}", path.display())
+    })?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }
@@ -62,8 +103,6 @@ pub fn save_config_to(path: &Path, raw: &str) -> Result<(), String> {
     let pretty = serde_json::to_string_pretty(&value)
         .map_err(|err| format!("could not format config JSON: {err}"))?;
 
-    ensure_parent_dir(path)?;
-
     // One-time backup of whatever was there before Darky first rewrote it.
     if path.is_file() {
         let name = path
@@ -76,20 +115,9 @@ pub fn save_config_to(path: &Path, raw: &str) -> Result<(), String> {
         }
     }
 
-    let tmp = temp_path_for(path);
-    {
-        let mut file = fs::File::create(&tmp)
-            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-        file.write_all(pretty.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
-            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|err| format!("could not flush {}: {err}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("could not replace {}: {err}", path.display())
-    })
+    let mut raw = pretty;
+    raw.push('\n');
+    write_atomic(path, raw.as_bytes())
 }
 
 pub fn load_config() -> Option<String> {
@@ -111,51 +139,34 @@ pub fn save_config(raw: &str) -> Result<(), String> {
     save_config_to(&config_path(), raw)
 }
 
-/// Session snapshot lives next to the config file.
-pub fn session_path() -> PathBuf {
-    config_path().with_file_name("session.json")
+/// Optional kitty-style, human-editable config next to `config.json`.
+///
+/// Lines are `option value` with `#` comments. When present its values are
+/// applied on top of the JSON config, and the app rewrites it after settings
+/// changes so the two files stay in sync.
+pub fn conf_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("DARKY_CONF") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    config_path().with_file_name("darky.conf")
 }
 
-pub fn load_session_from(path: &Path) -> Option<String> {
+pub fn load_conf_from(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-pub fn load_session() -> Option<String> {
-    load_session_from(&session_path())
+pub fn load_conf() -> Option<String> {
+    load_conf_from(&conf_path())
 }
 
-pub fn save_session_to(path: &Path, raw: &str) -> Result<(), String> {
-    ensure_parent_dir(path)?;
-    let tmp = temp_path_for(path);
-    {
-        let mut file = fs::File::create(&tmp)
-            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-        file.write_all(raw.as_bytes())
-            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|err| format!("could not flush {}: {err}", tmp.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("could not replace {}: {err}", path.display())
-    })
+pub fn save_conf_to(path: &Path, raw: &str) -> Result<(), String> {
+    write_atomic(path, raw.as_bytes())
 }
 
-pub fn save_session(raw: &str) -> Result<(), String> {
-    save_session_to(&session_path(), raw)
-}
-
-/// Remove the session snapshot so the next launch starts with a fresh tab.
-pub fn remove_session() -> Result<(), String> {
-    remove_session_at(&session_path())
-}
-
-pub fn remove_session_at(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("could not remove {}: {err}", path.display())),
-    }
+pub fn save_conf(raw: &str) -> Result<(), String> {
+    save_conf_to(&conf_path(), raw)
 }
 
 #[cfg(test)]
@@ -188,39 +199,9 @@ mod tests {
     }
 
     #[test]
-    fn session_roundtrips_atomically() {
-        let path = temp_path("session");
-        let dir = path.parent().unwrap().to_path_buf();
-        let _ = fs::remove_dir_all(&dir);
-        let raw = r#"{"version":1,"tabs":[{"cwd":"/tmp"}]}"#;
-        save_session_to(&path, raw).unwrap();
-        assert_eq!(load_session_from(&path).as_deref(), Some(raw));
-        let tmp = path.with_extension(format!("json.{}.darky-tmp", std::process::id()));
-        assert!(!tmp.exists());
-        save_session_to(&path, r#"{"version":1,"tabs":[]}"#).unwrap();
-        assert_eq!(
-            load_session_from(&path).as_deref(),
-            Some(r#"{"version":1,"tabs":[]}"#)
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn missing_file_is_none() {
         let path = temp_path("missing");
         assert!(load_config_from(&path).is_none());
-    }
-
-    #[test]
-    fn removing_a_session_is_idempotent() {
-        let path = temp_path("remove-session");
-        let dir = path.parent().unwrap().to_path_buf();
-        let _ = fs::remove_dir_all(&dir);
-        save_session_to(&path, r#"{"version":2,"groups":[]}"#).unwrap();
-        remove_session_at(&path).unwrap();
-        assert!(!path.exists());
-        remove_session_at(&path).unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -232,5 +213,16 @@ mod tests {
         assert!(path.is_file());
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(format!("{name}.darky-backup"));
+    }
+    #[test]
+    fn conf_roundtrips_atomically() {
+        let path = temp_path("conf");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(&dir);
+        let raw = "# Darky config\ntheme rose\nopacity 0.76\n";
+        save_conf_to(&path, raw).unwrap();
+        assert_eq!(load_conf_from(&path).as_deref(), Some(raw));
+        assert!(path.is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

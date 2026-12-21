@@ -1320,3 +1320,128 @@ fn insert_delete_lines_with_oversized_count_respect_horizontal_margins() {
     assert_eq!(row_text(&t, 1), "g    l");
     assert_eq!(row_text(&t, 2), "m    r");
 }
+
+#[test]
+fn decslrm_tabs_and_erase_stay_inside_margins() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b[?69h\x1b[2;4s\x1b[1;3H\t\x1b[0K\x1b[1;9H\x1b[X\x1b[1G\x1b[Z");
+    let (x, _) = t.cursor_position();
+    assert!((1..=3).contains(&x), "cursor escaped margins: {x}");
+}
+
+#[test]
+fn line_feed_clears_pending_wrap_and_stays_below_scroll_region() {
+    let mut t = Terminal::new(4, 3, 10);
+    t.feed(b"abcd\nX");
+    assert_eq!(row_text(&t, 1), "   X");
+    assert_eq!(row_text(&t, 2), "");
+
+    let mut t = Terminal::new(5, 4, 10);
+    t.feed(b"\x1b[1;2r\x1b[4;1H\n");
+    assert_eq!(t.cursor_position().1, 3);
+}
+
+#[test]
+fn wide_chars_respect_autowrap_off_and_narrow_margins() {
+    let mut t = Terminal::new(5, 2, 10);
+    t.feed(b"\x1b[?7labcd");
+    assert_eq!(t.cursor_position(), (4, 0));
+    t.feed("中".as_bytes());
+    assert_eq!(t.lines()[0].cells[3].ch, 'd');
+    assert_eq!(row_text(&t, 0), "abcd");
+    assert_eq!(t.cursor_position(), (4, 0));
+
+    let mut t = Terminal::new(6, 2, 10);
+    t.feed(b"\x1b[?69h\x1b[2;2s\x1b[1;2H");
+    t.feed("中".as_bytes());
+    assert_eq!(t.lines()[0].cells[2].ch, ' ');
+}
+
+#[test]
+fn resize_during_alt_screen_preserves_primary_scrollback() {
+    let mut t = Terminal::new(6, 4, 10);
+    t.feed(b"a\r\nb\r\nc\r\nd");
+    t.feed(b"\x1b[?1049h");
+    t.resize(6, 2);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.scrollback_len(), 2);
+    assert_eq!(row_text(&t, 0), "c");
+    assert_eq!(row_text(&t, 1), "d");
+}
+
+#[test]
+fn kitty_functional_keys_keep_legacy_encodings() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b[>1u");
+    let plain = KeyInput {
+        code: KITTY_KEY_UP,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&plain), b"\x1b[A");
+    let shifted = KeyInput {
+        code: KITTY_KEY_UP,
+        mods: KITTY_MOD_SHIFT,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&shifted), b"\x1b[1;2A");
+    let f5 = KeyInput {
+        code: 57368,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&f5), b"\x1b[15~");
+}
+
+#[test]
+fn app_keypad_mode_emits_ss3_sequences() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b=");
+    let five = KeyInput {
+        code: '5' as u32,
+        text: Some("5".to_string()),
+        keypad: true,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&five), b"\x1bOu");
+    let enter = KeyInput {
+        code: 13,
+        text: Some("\r".to_string()),
+        keypad: true,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&enter), b"\x1bOM");
+    t.feed(b"\x1b>");
+    assert_eq!(t.encode_key(&five), b"5");
+}
+
+#[test]
+fn decscusr_zero_preserves_cursor_blink_override() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b[?12l\x1b[0 q");
+    assert!(!t.cursor_blink);
+}
+
+#[test]
+fn reverse_video_survives_osc_color_reset() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b[?5h");
+    t.feed(b"\x1b]110\x07\x1b]111\x07");
+    assert_ne!(t.default_fg, t.default_bg);
+}
+
+#[test]
+fn sgr_rejects_out_of_range_extended_colors() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b[38;5;300mA\x1b[38;2;300;0;0mB");
+    assert_eq!(t.lines()[0].cells[0].fg, Color::Default);
+    assert_eq!(t.lines()[0].cells[1].fg, Color::Default);
+}
+
+#[test]
+fn kitty_graphics_caps_image_count() {
+    let mut t = Terminal::new(10, 2, 10);
+    for id in 1..=600u32 {
+        let seq = format!("\x1b_Ga=t,f=32,s=1,v=1,i={id};/wAAAA==\x1b\\");
+        t.feed(seq.as_bytes());
+    }
+    assert!(t.graphics.images.len() <= 512);
+}

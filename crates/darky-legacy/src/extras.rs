@@ -6,7 +6,8 @@ use crate::assets;
 use crate::palette::{self, Palette};
 use crate::theme;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,7 +32,7 @@ Usage:
 ";
 
 /// Create a private (0700) staging directory under `~/.cache/darky`.
-fn private_staging_dir(tag: &str) -> Option<PathBuf> {
+pub(crate) fn private_staging_dir(tag: &str) -> Option<PathBuf> {
     let base = app::home().join(".cache/darky");
     fs::create_dir_all(&base).ok()?;
     let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
@@ -42,6 +43,121 @@ fn private_staging_dir(tag: &str) -> Option<PathBuf> {
     let dir = base.join(format!("{tag}-{}-{nanos}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
     Some(dir)
+}
+
+/// Download over HTTPS into `dest` with bounded timeouts. Returns false on
+/// any network/TLS/HTTP failure; callers verify the file's checksum before use.
+pub(crate) fn curl_download(url: &str, dest: &Path, max_time: u32) -> bool {
+    let max_time = max_time.to_string();
+    let dest = dest.to_string_lossy();
+    app::run_quiet(
+        "curl",
+        &[
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            max_time.as_str(),
+            url,
+            "-o",
+            dest.as_ref(),
+        ],
+    )
+}
+
+pub(crate) fn valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extract the SHA-256 digest of `asset_name` from a GitHub release JSON
+/// payload. The API's `digest` field looks like `sha256:<64 hex chars>`.
+pub(crate) fn parse_asset_digest(json: &str, asset_name: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let assets = value.get("assets")?.as_array()?;
+    for item in assets {
+        if item.get("name").and_then(|v| v.as_str()) == Some(asset_name) {
+            let digest = item.get("digest").and_then(|v| v.as_str())?;
+            let hex = digest.strip_prefix("sha256:")?;
+            if valid_sha256_hex(hex) {
+                return Some(hex.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Fetch the expected SHA-256 of a release asset from the GitHub API. Fail
+/// closed when the network, API or digest is unavailable.
+pub(crate) fn github_release_asset_sha256(repo: &str, asset_name: &str) -> Option<String> {
+    if !app::cmd_exists("curl") {
+        return None;
+    }
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let raw = app::run_capture(
+        "curl",
+        &[
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "60",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+            &url,
+        ],
+    )?;
+    parse_asset_digest(&raw, asset_name)
+}
+
+pub(crate) fn sha256_file_hex(path: &Path) -> Option<String> {
+    if !app::cmd_exists("sha256sum") {
+        return None;
+    }
+    let path = path.to_string_lossy();
+    let out = app::run_capture("sha256sum", &["--", path.as_ref()])?;
+    let hex = out.split_whitespace().next()?.to_ascii_lowercase();
+    valid_sha256_hex(&hex).then_some(hex)
+}
+
+pub(crate) fn verify_sha256_hex(path: &Path, expected: &str) -> bool {
+    let expected = expected.to_ascii_lowercase();
+    valid_sha256_hex(&expected) && sha256_file_hex(path).as_deref() == Some(expected.as_str())
+}
+
+/// Parse the first token of a `.sha256` file (`<hex>  filename`).
+pub(crate) fn parse_checksum_file(text: &str) -> Option<String> {
+    let hex = text.split_whitespace().next()?.to_ascii_lowercase();
+    valid_sha256_hex(&hex).then_some(hex)
+}
+
+/// Validate a `unzip -Z1` listing before extraction: no absolute paths, no
+/// parent traversal and no backslashes. Empty archives are rejected.
+pub(crate) fn zip_entries_safe(listing: &str) -> bool {
+    let mut any = false;
+    for line in listing.lines() {
+        let name = line.trim_end_matches('\r').trim();
+        if name.is_empty() {
+            continue;
+        }
+        any = true;
+        if name.starts_with('/')
+            || name.starts_with('\\')
+            || name.contains("..")
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return false;
+        }
+    }
+    any
 }
 
 fn legacy_asset(name: &str, embedded: &str) -> String {
@@ -72,13 +188,90 @@ fn fastfetch_arch(machine: &str) -> Option<&'static str> {
     }
 }
 
+fn fastfetch_deb_asset_name(machine: &str) -> Option<String> {
+    fastfetch_arch(machine).map(|arch| format!("fastfetch-linux-{arch}.deb"))
+}
+
 /// Direct download URL for the Fastfetch `.deb` matching the host CPU.
 fn fastfetch_deb_url(machine: &str) -> Option<String> {
-    fastfetch_arch(machine).map(|arch| {
-        format!(
-            "https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-{arch}.deb"
-        )
+    fastfetch_deb_asset_name(machine).map(|asset| {
+        format!("https://github.com/fastfetch-cli/fastfetch/releases/latest/download/{asset}")
     })
+}
+
+/// Debian architecture name expected inside the release `.deb`.
+fn fastfetch_deb_arch(machine: &str) -> Option<&'static str> {
+    match fastfetch_arch(machine)? {
+        "amd64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        "armv7l" => Some("armhf"),
+        _ => None,
+    }
+}
+
+/// Verify the downloaded `.deb` is the expected Fastfetch package for this
+/// CPU and that its payload contains no unsafe paths or setuid/setgid bits.
+fn deb_is_expected_fastfetch(deb: &Path, machine: &str) -> bool {
+    if !app::cmd_exists("dpkg-deb") {
+        return false;
+    }
+    let Some(arch) = fastfetch_deb_arch(machine) else {
+        return false;
+    };
+    let deb = deb.to_string_lossy();
+    let package = app::capture_trim("dpkg-deb", &["-f", deb.as_ref(), "Package"]);
+    if package != "fastfetch" {
+        return false;
+    }
+    let package_arch = app::capture_trim("dpkg-deb", &["-f", deb.as_ref(), "Architecture"]);
+    if package_arch != arch {
+        return false;
+    }
+    let Some(out) = app::output("dpkg-deb", &["-c", deb.as_ref()]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut entries = 0usize;
+    for line in listing.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let perms = fields.next().unwrap_or("");
+        let mode = perms.as_bytes();
+        if mode.len() < 10 {
+            return false;
+        }
+        // Only regular files and directories are acceptable in the payload;
+        // reject symlinks, devices, FIFOs and sockets.
+        if !matches!(mode[0], b'-' | b'd') {
+            return false;
+        }
+        // Reject setuid/setgid entries: a package payload should never need them.
+        if matches!(mode[3], b's' | b'S') || matches!(mode[6], b's' | b'S') {
+            return false;
+        }
+        // perms owner/group size date time path...
+        for _ in 0..5 {
+            if fields.next().is_none() {
+                return false;
+            }
+        }
+        let path = fields.collect::<Vec<_>>().join(" ");
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.split('/').any(|component| component == "..")
+            || path.contains('\\')
+        {
+            return false;
+        }
+        entries += 1;
+    }
+    entries > 0
 }
 
 /// Step 4: install fastfetch if needed, copy the shipped configs, recolour
@@ -100,39 +293,40 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
                     Some(url) => {
                         if app::ask("  Install fastfetch?") {
                             app::info("Installing fastfetch via direct download...");
+                            let asset = fastfetch_deb_asset_name(&machine).unwrap_or_default();
                             let staging = private_staging_dir("fastfetch");
-                            let deb = staging.as_ref().map(|dir| dir.join("fastfetch.deb"));
-                            let installed = match deb {
-                                Some(deb) => {
+                            let expected =
+                                github_release_asset_sha256("fastfetch-cli/fastfetch", &asset);
+                            let installed = match (staging, expected) {
+                                (Some(dir), Some(expected)) => {
+                                    let deb = dir.join("fastfetch.deb");
                                     let deb_str = deb.to_string_lossy().to_string();
-                                    let downloaded = app::run_quiet(
-                                        "curl",
-                                        &[
-                                            "-fsSL",
-                                            "--connect-timeout",
-                                            "20",
-                                            &url,
-                                            "-o",
-                                            deb_str.as_str(),
-                                        ],
-                                    );
-                                    downloaded
+                                    let ok = curl_download(&url, &deb, 180)
+                                        && verify_sha256_hex(&deb, &expected)
+                                        && deb_is_expected_fastfetch(&deb, &machine)
                                         && app::run_status(
                                             "sudo",
                                             &["apt", "install", "-y", deb_str.as_str()],
-                                        )
+                                        );
+                                    let _ = fs::remove_dir_all(&dir);
+                                    ok
                                 }
-                                None => false,
+                                (staging, _) => {
+                                    if let Some(dir) = staging {
+                                        let _ = fs::remove_dir_all(&dir);
+                                    }
+                                    app::warn(
+                                        "Fastfetch download could not be verified (checksum unavailable) — skipping.",
+                                    );
+                                    false
+                                }
                             };
                             if installed {
                                 app::success("fastfetch installed.");
                             } else {
                                 app::warn(
-                                    "fastfetch could not be installed (download or apt failed). Continuing.",
+                                    "fastfetch could not be verified or installed (download/checksum/apt failed). Continuing.",
                                 );
-                            }
-                            if let Some(dir) = staging {
-                                let _ = fs::remove_dir_all(&dir);
                             }
                         } else {
                             app::warn("Skipped fastfetch.");
@@ -199,33 +393,17 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
             app::warn("Step 'fastfetch logo' did not finish cleanly — continuing with the rest.");
         }
 
-        let startup_line = format!(
-            "fastfetch --config {}/.config/fastfetch/config-startup.jsonc  # Darky",
-            app::home().display()
-        );
-
         if chosen_shell == "fish" {
             if !crate::writers::setup_fish(None) {
                 app::warn("Step 'fish setup' did not finish cleanly — continuing with the rest.");
             }
-        } else if !app::cmd_exists("fastfetch") {
-            app::warn("fastfetch is not on PATH yet — startup line not added.");
-        } else if !dir.join("config-startup.jsonc").is_file() {
-            app::warn("config-startup.jsonc is missing — startup line not added.");
         } else {
             let rc = shell_rc_for(chosen_shell);
-            if app::file_contains(&rc, "config-startup.jsonc") {
+            if crate::writers::strip_fastfetch_startup(&rc) {
                 app::success(&format!(
-                    "Fastfetch startup already present in {}.",
+                    "Removed old fastfetch startup from {}.",
                     rc.display()
                 ));
-            } else {
-                app::ensure_trailing_newline(&rc);
-                if app::append_line(&rc, &startup_line) {
-                    app::success(&format!("Fastfetch startup added to {}.", rc.display()));
-                } else {
-                    app::warn(&format!("Could not write to {}.", rc.display()));
-                }
             }
         }
     } else {
@@ -360,7 +538,7 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
         &format!("\"title\": \"#{}\"", pal.accent),
     );
 
-    if fs::write(&cfg, &text).is_err() {
+    if !app::write_atomic(&cfg, &text) {
         app::warn("Fastfetch: could not recolour config.jsonc.");
         return false;
     }
@@ -369,7 +547,7 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
     if startup.is_file() {
         let original = app::read_lossy(&startup);
         let recoloured = recolor_hex_codes(&original, pal.accent);
-        if fs::write(&startup, &recoloured).is_err() {
+        if !app::write_atomic(&startup, &recoloured) {
             app::warn("Fastfetch: could not recolour config-startup.jsonc.");
         } else if recoloured
             .to_ascii_lowercase()
@@ -492,7 +670,7 @@ pub fn apply_fastfetch_logo() -> bool {
             }
         }
         let updated = lines.join("\n");
-        if fs::write(&cfg, &updated).is_err() {
+        if !app::write_atomic(&cfg, &updated) {
             app::warn("Could not rewrite the fastfetch logo source.");
             return false;
         }
@@ -584,7 +762,7 @@ pub fn apply_fastfetch_logo() -> bool {
     }
 
     let updated = lines.join("\n");
-    if fs::write(&cfg, &updated).is_err() {
+    if !app::write_atomic(&cfg, &updated) {
         app::warn("Could not inject the logo source into config.jsonc.");
         return false;
     }
@@ -610,25 +788,6 @@ fn starship_palette_text(text: &str, key: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn install_starship_via_script() -> bool {
-    let Some(out) = app::output(
-        "curl",
-        &[
-            "-fsSL",
-            "--connect-timeout",
-            "20",
-            "https://starship.rs/install.sh",
-        ],
-    ) else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let script = String::from_utf8_lossy(&out.stdout);
-    app::run_with_input("sh", &["-s", "--", "-y"], &script)
 }
 
 fn nerd_font_installed() -> bool {
@@ -731,9 +890,13 @@ pub fn apply_starship_icons() -> bool {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let _ = fs::write(&cfg, updated);
-    app::success("Starship: prompt icons applied.");
-    true
+    if app::write_atomic(&cfg, &updated) {
+        app::success("Starship: prompt icons applied.");
+        true
+    } else {
+        app::warn("Starship: could not update ~/.config/starship.toml.");
+        false
+    }
 }
 
 /// Point an existing Darky-written starship.toml at this theme's palette.
@@ -753,7 +916,7 @@ pub fn apply_starship_palette(pal: &Palette) -> bool {
         return true;
     }
     let updated = starship_palette_text(&content, pal.key);
-    if fs::write(&cfg, updated).is_ok() {
+    if app::write_atomic(&cfg, &updated) {
         app::success(&format!("Starship: palette set to darky-{}.", pal.key));
         true
     } else {
@@ -781,30 +944,32 @@ pub fn install_starship_from_github() -> bool {
         return false;
     };
     let archive = tmp.join("starship.tar.gz");
-    let downloaded = app::run_quiet(
-        "curl",
-        &[
-            "-fsSL",
-            "--connect-timeout",
-            "20",
-            &url,
-            "-o",
-            archive.to_string_lossy().as_ref(),
-        ],
-    );
+    let checksum_file = tmp.join("starship.tar.gz.sha256");
+    let checksum_url = format!("{url}.sha256");
+    let downloaded = curl_download(&url, &archive, 180)
+        && curl_download(&checksum_url, &checksum_file, 30)
+        && verify_sha256(&archive, &checksum_file)
+        && archive_has_only_starship(&archive);
     let extracted = downloaded
         && app::run_quiet(
             "tar",
             &[
+                "--no-same-owner",
+                "--no-same-permissions",
                 "-xzf",
                 archive.to_string_lossy().as_ref(),
                 "-C",
                 tmp.to_string_lossy().as_ref(),
+                "starship",
             ],
         );
     let binary = tmp.join("starship");
     let mut ok = false;
-    if extracted && binary.is_file() {
+    if extracted
+        && fs::symlink_metadata(&binary)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+    {
         let dest = app::home().join(".local/bin/starship");
         if let Some(parent) = dest.parent() {
             let _ = fs::create_dir_all(parent);
@@ -824,6 +989,35 @@ pub fn install_starship_from_github() -> bool {
     ok
 }
 
+/// Compare the archive digest with the release's `.sha256` file.
+fn verify_sha256(archive: &Path, checksum_file: &Path) -> bool {
+    let Some(expected) = parse_checksum_file(&app::read_to_string(checksum_file)) else {
+        return false;
+    };
+    verify_sha256_hex(archive, &expected)
+}
+
+/// Reject archives that contain anything other than the expected binary, so
+/// a crafted tarball cannot drop files outside the staging directory.
+fn archive_has_only_starship(archive: &Path) -> bool {
+    let out = app::output("tar", &["-tzf", archive.to_string_lossy().as_ref()]);
+    let Some(out) = out else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut entries = listing.lines().filter(|line| !line.is_empty());
+    let Some(first) = entries.next() else {
+        return false;
+    };
+    if first != "starship" && first != "./starship" {
+        return false;
+    }
+    entries.next().is_none()
+}
+
 /// Step 5: install Starship if needed, copy the Darky prompt config, apply
 /// icons and wire the init line into the shell rc.
 pub fn install_starship(
@@ -840,7 +1034,7 @@ pub fn install_starship(
         let _ = fs::create_dir_all(&dir);
         let marker = dir.join("starship-preexisting");
         if !marker.exists() {
-            let _ = fs::write(&marker, "");
+            let _ = app::write_atomic(&marker, "");
         }
     }
 
@@ -856,12 +1050,14 @@ pub fn install_starship(
             app::warn("starship is not installed; add pkgs.starship to configuration.nix.");
         } else if !crate::distro::install_pkg_silent(manager, "starship") {
             app::info(&format!(
-                "starship not available via {manager}. Using official install script..."
+                "starship not available via {manager}. Downloading the official GitHub release..."
             ));
-            if install_starship_via_script() {
-                app::success("Starship installed via install script.");
+            if install_starship_from_github() {
+                let path = format!("{}/.local/bin:{}", app::home().display(), app::path_env());
+                std::env::set_var("PATH", path);
+                app::success("Starship installed to ~/.local/bin.");
             } else {
-                app::warn("The official install script failed.");
+                app::warn("Could not download the official Starship release.");
             }
         }
     } else {
@@ -1034,28 +1230,74 @@ pub fn install_zsh_plugins(chosen_shell: &str) -> bool {
 
 const WATCH_DESKTOP_NAME: &str = "darky-lightdark.desktop";
 
+fn watcher_pid_path() -> PathBuf {
+    app::home().join(".local/share/darky/watch.pid")
+}
+
+/// Whether `pid` is a live Darky watcher process (`... watch`).
+fn pid_is_watcher(pid: u32) -> bool {
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<String> = cmdline
+        .split(|byte| *byte == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if !args.iter().skip(1).any(|arg| arg == "watch") {
+        return false;
+    }
+    let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    exe == app::home().join(".local/bin/darky-theme")
+        || std::env::current_exe().is_ok_and(|current| current == exe)
+}
+
+fn watcher_pid() -> Option<u32> {
+    let raw = fs::read_to_string(watcher_pid_path()).ok()?;
+    let pid: u32 = raw.trim().parse().ok()?;
+    pid_is_watcher(pid).then_some(pid)
+}
+
 fn watcher_running() -> bool {
-    Command::new("pgrep")
-        .args(["-f", "darky-theme.*watch"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    watcher_pid().is_some()
+}
+
+/// Stop only the watcher recorded in the pid file, never arbitrary processes
+/// whose command line happens to match a broad pattern.
+pub fn stop_watcher() {
+    if let Some(pid) = watcher_pid() {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = fs::remove_file(watcher_pid_path());
 }
 
 fn launch_watcher() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    Command::new(exe)
+    match Command::new(exe)
         .arg("watch")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .is_ok()
+    {
+        Ok(child) => {
+            let pid_path = watcher_pid_path();
+            if let Some(parent) = pid_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = app::write_atomic(&pid_path, &child.id().to_string());
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn autostart_desktop_path() -> PathBuf {
@@ -1076,11 +1318,35 @@ pub fn write_lightdark_watcher() -> bool {
     if fs::create_dir_all(&lib).is_err() {
         return false;
     }
+    let binary = app::home().join(".local/bin/darky-theme");
+    let Some(exec) = desktop_exec_quote(&binary.to_string_lossy()) else {
+        return false;
+    };
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Darky Light/Dark Sync\nComment=Keep the Darky terminal theme in sync with desktop light/dark mode\nExec={}/.local/bin/darky-theme watch\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
-        app::home().display()
+        "[Desktop Entry]\nType=Application\nName=Darky Light/Dark Sync\nComment=Keep the Darky terminal theme in sync with desktop light/dark mode\nExec={exec} watch\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
     );
-    fs::write(helper_desktop_path(), content).is_ok()
+    app::write_atomic(&helper_desktop_path(), &content)
+}
+
+/// Quote one argument for a Desktop Entry `Exec=` line, rejecting control
+/// characters that could inject extra keys/lines.
+fn desktop_exec_quote(arg: &str) -> Option<String> {
+    if arg.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let mut out = String::from("\"");
+    for ch in arg.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    Some(out)
 }
 
 fn copy_compat_assets(lib: &Path) {
@@ -1114,6 +1380,47 @@ fn copy_compat_assets(lib: &Path) {
             let _ = fs::write(dest, body);
         }
     }
+}
+
+/// Copy an executable via a same-directory temporary file + rename so an
+/// interrupted install can never leave a truncated binary behind.
+fn copy_executable_atomic(src: &Path, dest: &Path) -> bool {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let staged = parent.join(format!(
+        ".{}.{}.{}.darky-tmp",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("darky"),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let Ok(mut input) = fs::File::open(src) else {
+        return false;
+    };
+    let Ok(mut output) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&staged)
+    else {
+        return false;
+    };
+    if io::copy(&mut input, &mut output).is_err()
+        || output.sync_all().is_err()
+        || fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).is_err()
+        || fs::rename(&staged, dest).is_err()
+    {
+        let _ = fs::remove_file(&staged);
+        return false;
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    true
 }
 
 /// Step 7: install the Rust binary as `~/.local/bin/darky-theme`, remove the
@@ -1155,7 +1462,7 @@ pub fn install_darky_cli(chosen_shell: &str) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    if !same_file && fs::copy(&exe, &dest).is_err() {
+    if !same_file && !copy_executable_atomic(&exe, &dest) {
         app::warn("Could not install ~/.local/bin/darky-theme.");
         return false;
     }
@@ -1312,6 +1619,11 @@ fn watch_read_scheme(mode: &WatchMode) -> String {
 /// Background loop for `darky-theme watch`: poll the desktop appearance
 /// setting every 10 seconds and call `darky-theme theme auto` when it changes.
 pub fn watch_loop() -> i32 {
+    let pid_path = watcher_pid_path();
+    if let Some(parent) = pid_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = app::write_atomic(&pid_path, &std::process::id().to_string());
     let local_bin = app::home().join(".local/bin/darky-theme");
     let bin = if executable(&local_bin) {
         local_bin
@@ -1439,12 +1751,7 @@ fn auto_switch(want: &str) -> i32 {
         }
         "off" => {
             let _ = fs::remove_file(&autostart);
-            let _ = Command::new("pkill")
-                .args(["-f", "darky-theme.*watch"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            stop_watcher();
             println!("Darky no longer follows your desktop's light/dark mode.");
             0
         }
@@ -1529,5 +1836,54 @@ mod tests {
             );
         }
         assert_eq!(fastfetch_deb_url("ppc64le"), None);
+    }
+
+    #[test]
+    fn parses_github_asset_digest_and_rejects_missing_or_malformed() {
+        let hex = "a".repeat(64);
+        let asset = format!("fastfetch-linux-{}.deb", "amd64");
+        let json = format!(
+            r#"{{"assets":[{{"name":"other.deb","digest":"sha256:{hex}"}},{{"name":"{asset}","digest":"sha256:{hex}"}}]}}"#
+        );
+        assert_eq!(
+            parse_asset_digest(&json, &asset).as_deref(),
+            Some(hex.as_str())
+        );
+        assert_eq!(parse_asset_digest(&json, "missing.deb"), None);
+        let malformed = r#"{"assets":[{"name":"a","digest":"sha256:abc"}]}"#;
+        assert_eq!(parse_asset_digest(malformed, "a"), None);
+        assert_eq!(parse_asset_digest("not json", "a"), None);
+    }
+
+    #[test]
+    fn checksum_and_zip_entry_validation_fail_closed() {
+        let hex = "b".repeat(64);
+        assert!(valid_sha256_hex(&hex));
+        assert!(!valid_sha256_hex("abc"));
+        assert_eq!(
+            parse_checksum_file(&format!("{hex} *font.zip\n")).as_deref(),
+            Some(hex.as_str())
+        );
+        assert_eq!(parse_checksum_file("not-a-digest  file.zip"), None);
+        assert!(zip_entries_safe("font.ttf\nsub/other.ttf\n"));
+        assert!(!zip_entries_safe(""));
+        assert!(!zip_entries_safe("../evil.ttf\n"));
+        assert!(!zip_entries_safe("/etc/passwd\n"));
+        assert!(!zip_entries_safe("a\\b.ttf\n"));
+        assert!(!zip_entries_safe("ok.ttf\n../../escape\n"));
+    }
+
+    #[test]
+    fn desktop_exec_quoting_blocks_injection() {
+        assert_eq!(
+            desktop_exec_quote("/home/a b/.local/bin/darky-theme").as_deref(),
+            Some("\"/home/a b/.local/bin/darky-theme\"")
+        );
+        assert_eq!(
+            desktop_exec_quote("/home/$x/\"q\"/100%").as_deref(),
+            Some("\"/home/\\$x/\\\"q\\\"/100%%\"")
+        );
+        assert_eq!(desktop_exec_quote("/home/bad\nExec=/bin/sh"), None);
+        assert_eq!(desktop_exec_quote("/home/bad\r"), None);
     }
 }

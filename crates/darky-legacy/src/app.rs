@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -32,7 +32,24 @@ pub fn error_exit(msg: &str) -> ! {
 }
 
 pub fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+    if let Some(value) = std::env::var_os("HOME") {
+        let path = PathBuf::from(value);
+        if !path.as_os_str().is_empty() && path.is_absolute() {
+            return path;
+        }
+    }
+    // Fall back to the passwd database entry for the real uid instead of
+    // trusting an empty/relative HOME (which could point at `/` or the cwd).
+    let uid = capture_trim("id", &["-u"]);
+    if !uid.is_empty() {
+        let passwd = output_str("getent", &["passwd", &uid]);
+        if let Some(home) = passwd.trim().split(':').nth(5) {
+            if home.starts_with('/') {
+                return PathBuf::from(home);
+            }
+        }
+    }
+    PathBuf::from("/")
 }
 
 pub fn config_home() -> PathBuf {
@@ -239,6 +256,13 @@ pub fn file_contains(path: &Path, needle: &str) -> bool {
     read_lossy(path).contains(needle)
 }
 
+/// Whether `path` has a line that equals `line` after trimming whitespace.
+/// Used for membership checks such as `/etc/shells`, where substring matching
+/// would wrongly treat `/bin/zsh` as listed when only `/usr/bin/zsh` is.
+pub fn file_has_line(path: &Path, line: &str) -> bool {
+    lines_of(path).iter().any(|entry| entry.trim() == line)
+}
+
 pub fn lines_of(path: &Path) -> Vec<String> {
     if !path.exists() {
         return Vec::new();
@@ -260,15 +284,20 @@ pub fn lines_of(path: &Path) -> Vec<String> {
 
 pub fn write_lines(path: &Path, lines: &[String]) -> bool {
     if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
+        if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
             return false;
         }
     }
-    let mut text = lines.join("\n");
+    // Preserve CRLF files' line endings instead of silently converting them.
+    let newline = match fs::read(path) {
+        Ok(raw) if raw.windows(2).any(|w| w == b"\r\n") => "\r\n",
+        _ => "\n",
+    };
+    let mut text = lines.join(newline);
     if !lines.is_empty() {
-        text.push('\n');
+        text.push_str(newline);
     }
-    fs::write(path, text).is_ok()
+    write_atomic(path, &text)
 }
 
 pub fn append_line(path: &Path, line: &str) -> bool {
@@ -329,18 +358,50 @@ pub fn tmp_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 pub fn write_atomic(path: &Path, content: &str) -> bool {
     if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
+        if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
             return false;
         }
     }
-    let tmp = tmp_suffix(path, ".darky-tmp");
-    if fs::write(&tmp, content).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
+    let mode = fs::metadata(path)
+        .map(|m| m.mode() & 0o777)
+        .unwrap_or(0o600);
+    let mut attempts = 0u32;
+    let tmp = loop {
+        let candidate = tmp_suffix(
+            path,
+            &format!(".{}.{}.darky-tmp", std::process::id(), attempts),
+        );
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if file
+                    .write_all(content.as_bytes())
+                    .and_then(|_| file.sync_all())
+                    .is_err()
+                {
+                    let _ = fs::remove_file(&candidate);
+                    return false;
+                }
+                break candidate;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(_) => return false,
+        }
+    };
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     true
 }

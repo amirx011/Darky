@@ -458,7 +458,7 @@ pub fn retheme_palette(pal: &Palette) -> i32 {
         writers::run_terminal_writers(&terminals, pal, &opacity);
     }
     run_step("desktop glass", || {
-        kwin::apply_desktop_glass(desktop, &terminals);
+        kwin::apply_desktop_glass(&desktop, &terminals);
         true
     });
     if desktop == "hyprland" {

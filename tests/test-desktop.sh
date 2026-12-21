@@ -71,7 +71,7 @@ ck "XFCE mode desktop" '"$BIN" __test system-is-light >/dev/null 2>&1'
 newhome watcher
 "$BIN" __test write-watcher
 wdesk="$HOME/.local/share/darky/darky-lightdark.desktop"
-ck "watcher desktop entry generated" '[ -f "$wdesk" ] && grep -qF "Exec=$HOME/.local/bin/darky-theme watch" "$wdesk"'
+ck "watcher desktop entry generated" '[ -f "$wdesk" ] && grep -qF "$HOME/.local/bin/darky-theme" "$wdesk" && grep -qE "^Exec=.*darky-theme.* watch$" "$wdesk"'
 ck "watcher desktop entry is generic" 'grep -qF "desktop light/dark mode" "$wdesk" && grep -qF "X-GNOME-Autostart-enabled=true" "$wdesk"'
 ck "watcher is a Rust binary, not a generated shell script" '[ ! -e "$HOME/.local/share/darky/darky-lightdark.sh" ]'
 

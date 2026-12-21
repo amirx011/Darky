@@ -49,7 +49,8 @@ impl Default for Parser {
     }
 }
 
-const MAX_OSC: usize = 1024 * 1024; // OSC 52 payloads
+const MAX_OSC: usize = 1024 * 1024; // general OSC strings
+const MAX_OSC_52: usize = 1_500_000; // OSC 52 permits 1.4 MB of base64 payload
 const MAX_DCS: usize = 64 * 1024;
 const MAX_APC: usize = 8 * 1024 * 1024; // one kitty-graphics chunk
 const MAX_CSI_PARAMS: usize = 256;
@@ -115,22 +116,31 @@ impl Parser {
             },
             State::CsiEntry => match byte {
                 0x3c..=0x3f => {
-                    if self.prefix.len() < MAX_CSI_PREFIX {
+                    if self.prefix.len() >= MAX_CSI_PREFIX {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
+                    } else {
                         self.prefix.push(byte);
+                        self.state = State::CsiParam;
                     }
-                    self.state = State::CsiParam;
                 }
                 0x30..=0x3b => {
-                    if self.params.len() < MAX_CSI_PARAMS {
+                    if self.params.len() >= MAX_CSI_PARAMS {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
+                    } else {
                         self.params.push(byte);
+                        self.state = State::CsiParam;
                     }
-                    self.state = State::CsiParam;
                 }
                 0x20..=0x2f => {
-                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                    if self.intermediates.len() >= MAX_CSI_INTERMEDIATES {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
+                    } else {
                         self.intermediates.push(byte);
+                        self.state = State::CsiIntermediate;
                     }
-                    self.state = State::CsiIntermediate;
                 }
                 0x40..=0x7e => {
                     term.csi_dispatch(&self.prefix, &self.params, &self.intermediates, byte);
@@ -150,7 +160,11 @@ impl Parser {
             },
             State::CsiParam => match byte {
                 0x30..=0x3b => {
-                    if self.params.len() < MAX_CSI_PARAMS {
+                    if self.params.len() >= MAX_CSI_PARAMS {
+                        // Never dispatch a truncated parameter sequence.
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
+                    } else {
                         self.params.push(byte);
                     }
                 }
@@ -161,10 +175,13 @@ impl Parser {
                     self.state = State::CsiIgnore;
                 }
                 0x20..=0x2f => {
-                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                    if self.intermediates.len() >= MAX_CSI_INTERMEDIATES {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
+                    } else {
                         self.intermediates.push(byte);
+                        self.state = State::CsiIntermediate;
                     }
-                    self.state = State::CsiIntermediate;
                 }
                 0x40..=0x7e => {
                     term.csi_dispatch(&self.prefix, &self.params, &self.intermediates, byte);
@@ -187,7 +204,10 @@ impl Parser {
             },
             State::CsiIntermediate => match byte {
                 0x20..=0x2f => {
-                    if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
+                    if self.intermediates.len() >= MAX_CSI_INTERMEDIATES {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
+                    } else {
                         self.intermediates.push(byte);
                     }
                 }
@@ -240,7 +260,12 @@ impl Parser {
                     self.state = State::Ground;
                 }
                 _ => {
-                    if self.string.len() < MAX_OSC {
+                    let limit = if self.string.starts_with(b"52;") {
+                        MAX_OSC_52
+                    } else {
+                        MAX_OSC
+                    };
+                    if self.string.len() < limit {
                         self.string.push(byte);
                     } else {
                         self.string_overflow = true;

@@ -2,7 +2,7 @@
 name: darky-terminal-engineering
 description: >
   Engineering guide, architecture contract and bug catalog for the Darky
-  terminal. Read before changing the emulator, renderer, panes, session or
+  terminal. Read before changing the emulator, renderer, panes or
   protocols, and run the done checklist after every change.
 metadata:
   project: Darky
@@ -72,7 +72,7 @@ This document keeps three things together:
   regression/fuzz test; clamp lengths, memory and coordinates.
 - **Paste safety:** clipboard text is normalized before sending; `ESC` and
   control characters must not be able to escape a bracketed paste.
-- **Atomic file writes:** config and session are saved with tmp + rename;
+- **Atomic file writes:** config and darky.conf are saved with tmp + rename;
   unknown config keys are preserved.
 - **Never run the legacy installer on a real `$HOME`.** Tests must use a
   temporary HOME.
@@ -138,7 +138,7 @@ Darky/
 ├── crates/
 │   ├── darky-app/              winit application (desktop binary)
 │   │   └── src/
-│   │       ├── lib.rs          ~5k lines: App, panes, input, session, shell/Starship hooks, tests
+│   │       ├── lib.rs          ~5k lines: App, panes, input, shell/Starship hooks, tests
 │   │       ├── main.rs         thin desktop entry calling darky_app::run_desktop()
 │   │       ├── ui.rs           ~3.5k lines: layout, FrameBuilder, hit boxes, settings/dropdowns/modals
 │   │       ├── appearance.rs   system light/dark detection (portal, gsettings, kdeglobals) + watcher
@@ -256,15 +256,21 @@ Darky/
   `assets/mark.svg`; `scripts/gen-icons.py` rasterizes it with PySide6
   `QSvgRenderer` into 16–512 px PNGs used by the dock/window icon and the
   title-bar mark (48 px source scaled to the titlebar height, no wordmark).
-- **Settings panel:** mode segments, colour and Starship dropdowns
-  rendered last in the overlay layer with a background no-op hit box; shell
-  selection validates bash/zsh/fish, shows a permission modal when missing
-  and installs only after confirmation in a background thread
-  (`integrations.rs`: host `pkexec`/`sudo`); the legacy GitHub link opens
-  `https://github.com/amirx011/Darky-legacy` through `open_url`; the body
-  wheel step is 96 px (scaled) with 1:1 pixel scrolling.
-  Cursor/close-on-exit controls were removed from the panel but their config
-  keys remain supported.
+- **Settings panel:** fixed header (`Settings` + close) and a three-tab pill
+  bar — Appearance (mode segments, colour dropdown, surface cards, opacity),
+  Terminal (Typography card with font-family dropdown and size/line
+  height/padding sliders, shell segments, Starship dropdown, Startup banner
+  toggle) and General (Reset to defaults, legacy GitHub link). Only the tab
+  body scrolls; dropdowns are rendered last in the overlay layer with a
+  background no-op hit box; shell selection validates bash/zsh/fish, shows a
+  permission modal when missing and installs only after confirmation in a
+  background thread (`integrations.rs`: host `pkexec`/`sudo`); the legacy
+  GitHub link opens `https://github.com/amirx011/Darky-legacy` through
+  `open_url`; the body wheel step is 96 px × 1.3 (scaled), and wheel
+  `PixelDelta` events (Wayland without value120) are converted back to
+  ~15 logical-px notches so mouse speed matches `LineDelta`. Touchpad/finger
+  pixel deltas track 1:1 × 1.3. Cursor/close-on-exit controls were removed
+  from the panel but their config keys remain supported.
 - **Click order:** UI hit boxes (most recently registered first) -> split
   handles -> pane focus -> Ctrl+click links -> selection/mouse reporting.
 - Search: `search_terminal` uses regex (escaped for plain search), scans
@@ -286,17 +292,21 @@ Darky/
   `DragLeft`/`DragEntered` clear stale data; unit-tested.
 - Panes: `Ctrl+Shift+D/E` to split, `Ctrl+Alt+Arrow` to focus, drag divider
   to resize, collapse tree on pane close.
-- Session: `save_session` on layout change/exit; `restore_session` only when
-  there are no tabs yet and `restoreSession=true` (default off; toggle in
-  Settings clears the snapshot when disabled, as does saving with no tabs).
+- Toolbar split buttons next to new-tab (`HitAction::SplitRight/SplitDown`);
+  `Config.show_banner` (default false, Settings toggle) runs fastfetch's
+  `config-startup.jsonc` in each new tab; shell rc files never auto-run it.
+- Config: `config.json` plus kitty-style `darky.conf` (`Config::apply_conf` /
+  `Config::to_conf`); `darky.conf` overrides JSON when present and is rewritten
+  on save. There is no session snapshot/restore feature.
 
 ### 4.4 `darky-core`
 
 - `pty.rs`: spawn with character and pixel dimensions, resize, write, read
   CWD from `/proc/<pid>/cwd`, graceful close with `SIGHUP` to the process
   group and a background reaper so no zombie remains.
-- `config.rs`: config/session paths, atomic read/write, fallback to the old
-  `~/.config/darky-terminal/config.json`, `DARKY_CONFIG` support.
+- `config.rs`: config + darky.conf paths, atomic read/write, fallback to the
+  old `~/.config/darky-terminal/config.json`, `DARKY_CONFIG`/`DARKY_CONF`
+  support.
 
 ### 4.5 `darky-legacy`
 
@@ -466,8 +476,6 @@ Rules:
   sets `size_limit` for regex.
 - `url_at_view_cell`: walks soft-wrapped lines and maps char -> cell;
   `find_urls` trims only balanced/unmatched closing punctuation.
-- `restore_session`: existing directories only, max 32 panes, split tree must
-  cover every leaf exactly once or fall back to a chain.
 - `close_tab`: fixes `active` when the closed index is before it; picks the
   replacement pane from the same group; collapses the tree.
 - `process_tab_effects`: consumes emulator replies and clipboard requests
@@ -563,9 +571,8 @@ timeout 5s env XDG_CONFIG_HOME=/tmp/opencode/darky-test ./target/debug/darky
 # exit 124 means the timeout fired normally with no panic
 ```
 
-To test split layout/session restore, place a `session.json` under
-`$XDG_CONFIG_HOME/darky/session.json` and capture a screenshot with
-`spectacle`.
+To test split layouts, use the toolbar split buttons or `Ctrl+Shift+D/E` and
+capture a screenshot with `spectacle`.
 
 ---
 
@@ -580,7 +587,7 @@ To test split layout/session restore, place a `session.json` under
 - [ ] Edge cases checked: empty input, missing path, corrupt snapshot,
       Unicode/wide text, multi-line paste, small resize.
 - [ ] `README.md` / `DESIGN.md` / this document updated when behaviour changes.
-- [ ] Unknown config keys preserved and session written atomically.
+- [ ] Unknown config keys preserved; config writes are atomic and darky.conf stays in sync.
 - [ ] Commit uses the correct author and is pushed to `origin main`.
 
 ---
@@ -600,7 +607,7 @@ To test split layout/session restore, place a `session.json` under
 | App icon / title-bar logo | `assets/icon.svg`, `assets/mark.svg`, `scripts/gen-icons.py` |
 | Input, panes, search, palette, session | `crates/darky-app/src/main.rs` |
 | EN/FA strings | `crates/darky-app/src/i18n.rs` |
-| PTY, config, session | `crates/darky-core/src/{pty.rs,config.rs}` |
+| PTY, config | `crates/darky-core/src/{pty.rs,config.rs}` |
 | Packaging/versioning | `packaging/build-packages.sh`, `packaging/package-writers.py`, per-distro dirs, `scripts/bump-version.sh`, `VERSION` |
 | Packaging tests / release workflow | `tests/test-packaging.sh`, `tests/validate_packages.py`, `.github/workflows/{tests,release}.yml` |
 | VM audit reports / evidence | `docs/qa/vm-test-campaign/` |
@@ -617,8 +624,6 @@ To test split layout/session restore, place a `session.json` under
   kept pending until `DragDropped`.
 - The first wheel event on an inactive pane in mouse-reporting mode may be
   lost because the new pane's grid is not ready until the next frame.
-- The session is saved on structural changes/exit; focus-only tab switches
-  may not be captured in the snapshot after a crash.
 - Pane divider resize is mouse-only (no keyboard shortcut) with a fixed 2 px
   gap.
 - Damage-region rendering and a general layout engine (P3) are not

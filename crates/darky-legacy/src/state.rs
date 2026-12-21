@@ -10,6 +10,25 @@ pub fn state_dir() -> PathBuf {
     app::state_dir()
 }
 
+/// A bare file name with no path separators or traversal components.
+fn is_plain_file_name(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+}
+
+/// Whether `candidate` is an absolute path that stays inside `home`.
+fn safe_under_home(home: &Path, candidate: &Path) -> bool {
+    candidate.is_absolute()
+        && candidate.starts_with(home)
+        && !candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 fn rm_quote(s: &str) -> String {
     s.trim().trim_matches(['\'', '"']).trim().to_string()
 }
@@ -227,16 +246,16 @@ pub fn save_theme_snapshot() -> bool {
     let home = app::home();
     let mut konsole_scheme = String::new();
     let kprofile = state_get("KONSOLE_DEFAULT_PROFILE");
-    if !kprofile.is_empty() {
+    if is_plain_file_name(&kprofile) {
         let kfile = home.join(".local/share/konsole").join(&kprofile);
         if kfile.is_file() {
             for line in app::lines_of(&kfile) {
                 if let Some(v) = line.strip_prefix("ColorScheme=") {
-                    konsole_scheme = v.to_string();
+                    konsole_scheme = v.trim().to_string();
                     break;
                 }
             }
-            if !konsole_scheme.is_empty() {
+            if is_plain_file_name(&konsole_scheme) {
                 for cs in [
                     home.join(format!(".local/share/konsole/{konsole_scheme}.colorscheme")),
                     home.join(format!(
@@ -346,6 +365,9 @@ pub fn extra_save(key: &str, value: &str) -> bool {
 }
 
 fn set_default_profile_kwrite(saved: &str) -> bool {
+    if !is_plain_file_name(saved) {
+        return false;
+    }
     let home = app::home();
     let rc = home.join(".config/konsolerc");
     for kw in ["kwriteconfig6", "kwriteconfig5"] {
@@ -380,6 +402,141 @@ fn set_default_profile_remove() {
         .filter(|l| l != "DefaultProfile=Darky.profile")
         .collect();
     app::write_lines(&rc, &lines);
+}
+
+/// Strip Darky's colour-theme integration from terminal config files while
+/// preserving every unrelated user setting. Used by colour-only restore so it
+/// never overwrites a whole config with a pre-install snapshot.
+fn remove_darky_theme_integration(home: &Path) -> bool {
+    fn remove_lines_where(path: &Path, pred: impl Fn(&str) -> bool) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let lines = app::lines_of(path);
+        let kept: Vec<String> = lines.iter().filter(|line| !pred(line)).cloned().collect();
+        if kept.len() == lines.len() {
+            return false;
+        }
+        app::write_lines(path, &kept)
+    }
+
+    let mut did = false;
+
+    // Kitty: drop only the Darky include line.
+    let kitty_cfg = home.join(".config/kitty/kitty.conf");
+    if remove_lines_where(&kitty_cfg, |line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("include")
+            && trimmed
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|arg| arg == "darky.conf" || arg.ends_with("/darky.conf"))
+    }) {
+        did = true;
+    }
+    let kitty_theme = home.join(".config/kitty/darky.conf");
+    if kitty_theme.is_file() && fs::remove_file(&kitty_theme).is_ok() {
+        did = true;
+    }
+
+    // Alacritty: remove only the Darky import entry, keeping user imports.
+    let alac_cfg = home.join(".config/alacritty/alacritty.toml");
+    if alac_cfg.is_file() {
+        let lines = app::lines_of(&alac_cfg);
+        let mut kept = Vec::with_capacity(lines.len());
+        let mut changed = false;
+        for line in lines {
+            if crate::uninstall::is_darky_toml_import_line(&line) {
+                changed = true;
+                continue;
+            }
+            let transformed = crate::uninstall::strip_darky_toml_entries(&line);
+            let line_changed = transformed != line;
+            if line_changed && crate::uninstall::is_empty_import_line(&transformed) {
+                changed = true;
+                continue;
+            }
+            if line_changed {
+                changed = true;
+            }
+            kept.push(transformed);
+        }
+        if changed {
+            let meaningful = kept.iter().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && trimmed != "[general]"
+            });
+            if meaningful {
+                if app::write_lines(&alac_cfg, &kept) {
+                    did = true;
+                }
+            } else if fs::remove_file(&alac_cfg).is_ok() {
+                did = true;
+            }
+        }
+    }
+    let alac_theme = home.join(".config/alacritty/darky.toml");
+    if alac_theme.is_file() && fs::remove_file(&alac_theme).is_ok() {
+        did = true;
+    }
+
+    // Foot: drop only the Darky include line.
+    let foot_cfg = home.join(".config/foot/foot.ini");
+    if remove_lines_where(&foot_cfg, |line| line.contains("darky.ini")) {
+        did = true;
+    }
+    let foot_theme = home.join(".config/foot/darky.ini");
+    if foot_theme.is_file() && fs::remove_file(&foot_theme).is_ok() {
+        did = true;
+    }
+
+    // WezTerm: drop the hook line and generated theme files.
+    let wez_cfg = home.join(".config/wezterm/wezterm.lua");
+    if remove_lines_where(&wez_cfg, |line| {
+        line.contains("darky-hook.lua") || line.contains("require('darky')")
+    }) {
+        did = true;
+    }
+    for file in [
+        home.join(".config/wezterm/darky.lua"),
+        home.join(".config/wezterm/darky-hook.lua"),
+    ] {
+        if file.is_file() && fs::remove_file(&file).is_ok() {
+            did = true;
+        }
+    }
+    if wez_cfg.is_file() {
+        let meaningful = app::lines_of(&wez_cfg).iter().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("--")
+                && !crate::uninstall::is_wezterm_stub(trimmed)
+        });
+        if !meaningful && fs::remove_file(&wez_cfg).is_ok() {
+            did = true;
+        }
+    }
+
+    // Ghostty: drop only the Darky include lines.
+    for cfg in [
+        home.join(".config/ghostty/config"),
+        home.join(".config/ghostty/config.ghostty"),
+    ] {
+        if remove_lines_where(&cfg, |line| line.contains("darky.conf")) {
+            did = true;
+        }
+    }
+    let ghostty_theme = home.join(".config/ghostty/darky.conf");
+    if ghostty_theme.is_file() && fs::remove_file(&ghostty_theme).is_ok() {
+        did = true;
+    }
+
+    // Xterm/urxvt/st: remove the Darky block, keeping unrelated resources.
+    if crate::uninstall::remove_darky_xresources_block(&home.join(".Xresources")) {
+        did = true;
+    }
+
+    did
 }
 
 pub fn restore_theme_only() -> bool {
@@ -420,19 +577,11 @@ pub fn restore_theme_only() -> bool {
             did = true;
         }
     }
-    for (file, target) in [
-        ("kitty.conf", home.join(".config/kitty/kitty.conf")),
-        (
-            "alacritty.toml",
-            home.join(".config/alacritty/alacritty.toml"),
-        ),
-        ("foot.ini", home.join(".config/foot/foot.ini")),
-        (".Xresources", home.join(".Xresources")),
-    ] {
-        let orig = state_dir().join(format!("{file}.darky-orig"));
-        if orig.is_file() && app::copy_file(&orig, &target) {
-            did = true;
-        }
+    // Colour-only restore strips Darky's theme integration from each config
+    // instead of restoring whole-file snapshots, so user edits made after
+    // installing Darky are never discarded.
+    if remove_darky_theme_integration(&home) {
+        did = true;
     }
     if restore_extras() {
         did = true;
@@ -693,20 +842,25 @@ pub fn restore_terminal_state() -> bool {
             set_default_profile_remove();
         }
     }
-    let mut ml4w = state_get("ML4W_TERMINAL");
-    if ml4w.is_empty() {
-        ml4w = home
-            .join(".config/ml4w/settings/terminal.sh")
-            .to_string_lossy()
-            .into();
-    }
-    let orig = state_dir().join("terminal.sh.darky-orig");
-    if orig.is_file() {
-        let target = PathBuf::from(&ml4w);
-        if app::copy_file(&orig, &target) {
-            app::chmod_exec(&target);
-            app::success("ml4w terminal launcher restored.");
+    let recorded_ml4w = state_get("ML4W_TERMINAL");
+    let default_ml4w = home.join(".config/ml4w/settings/terminal.sh");
+    let target = if recorded_ml4w.is_empty() {
+        default_ml4w
+    } else {
+        let candidate = PathBuf::from(&recorded_ml4w);
+        if safe_under_home(&home, &candidate) {
+            candidate
+        } else {
+            app::warn(&format!(
+                "Ignoring recorded ml4w terminal path outside home: {recorded_ml4w}"
+            ));
+            default_ml4w
         }
+    };
+    let orig = state_dir().join("terminal.sh.darky-orig");
+    if orig.is_file() && app::copy_file(&orig, &target) {
+        app::chmod_exec(&target);
+        app::success("ml4w terminal launcher restored.");
     }
     let term = state_get("CURRENT_TERMINAL");
     if term.is_empty() {

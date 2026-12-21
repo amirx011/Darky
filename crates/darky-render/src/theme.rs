@@ -55,14 +55,15 @@ pub fn presets() -> PresetFile {
         .expect("embedded presets.json must be valid")
 }
 
-/// Parse `#rrggbb` (or `#rgb`) into 8-bit RGB.
+/// Parse `#rrggbb` (or `#rgb`) into 8-bit RGB. Malformed input yields black
+/// instead of silently truncating or zeroing individual channels.
 pub fn hex_to_rgb(hex: &str) -> [u8; 3] {
     let value = hex.trim().trim_start_matches('#');
-    if !value.is_ascii() {
+    if !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return [0, 0, 0];
     }
     let expand = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
-    if value.len() >= 6 {
+    if value.len() == 6 {
         [
             expand(&value[0..2]),
             expand(&value[2..4]),
@@ -113,7 +114,8 @@ pub struct Config {
     pub close_on_exit: bool,
     /// User-overridable shortcuts, keyed by action name.
     pub keybindings: std::collections::BTreeMap<String, String>,
-    pub restore_session: bool,
+    /// Show the fastfetch bat banner in each new tab (opt-in, off by default).
+    pub show_banner: bool,
     pub confirm_paste: bool,
     /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
     pub allow_osc52: bool,
@@ -143,6 +145,14 @@ pub const STARSHIP_THEMES: [&str; 12] = [
 
 pub fn is_valid_mode(mode: &str) -> bool {
     MODES.contains(&mode)
+}
+
+fn parse_conf_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether the resolved appearance is light for `mode` and the desktop's
@@ -253,9 +263,9 @@ impl Config {
             cursor_blink: d.cursor_blink,
             shell: d.shell.clone(),
             starship_theme: d.starship_theme.clone(),
-            close_on_exit: false,
+            close_on_exit: true,
             keybindings: default_keybindings(),
-            restore_session: false,
+            show_banner: false,
             confirm_paste: true,
             allow_osc52: false,
         }
@@ -349,8 +359,8 @@ impl Config {
         if let Some(v) = obj.get("closeOnExit").and_then(|v| v.as_bool()) {
             cfg.close_on_exit = v;
         }
-        if let Some(v) = obj.get("restoreSession").and_then(|v| v.as_bool()) {
-            cfg.restore_session = v;
+        if let Some(v) = obj.get("showBanner").and_then(|v| v.as_bool()) {
+            cfg.show_banner = v;
         }
         if let Some(v) = obj.get("confirmPaste").and_then(|v| v.as_bool()) {
             cfg.confirm_paste = v;
@@ -398,7 +408,7 @@ impl Config {
             "shell": self.shell,
             "starshipTheme": self.starship_theme,
             "closeOnExit": self.close_on_exit,
-            "restoreSession": self.restore_session,
+            "showBanner": self.show_banner,
             "confirmPaste": self.confirm_paste,
             "allowOsc52": self.allow_osc52,
             "keybindings": serde_json::Value::Object(
@@ -409,6 +419,193 @@ impl Config {
             ),
         });
         serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Apply a kitty-style `darky.conf` (`option value` lines, `#` comments)
+    /// on top of the current values. Unknown options and invalid values are
+    /// ignored, matching the JSON loader.
+    pub fn apply_conf(&mut self, raw: &str, presets: &PresetFile) {
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let key = parts.next().unwrap_or("");
+            let mut value = parts.next().unwrap_or("").trim();
+            if let Some(rest) = value.strip_prefix('=') {
+                value = rest.trim();
+            }
+            let key = key.to_ascii_lowercase().replace('-', "_");
+            match key.as_str() {
+                "theme" | "color_theme" => {
+                    let base = value.strip_suffix("-light").unwrap_or(value);
+                    if COLOR_THEMES.contains(&base) {
+                        self.theme = base.to_string();
+                        if value.ends_with("-light") {
+                            self.mode = "light".to_string();
+                        }
+                    }
+                }
+                "mode" => {
+                    if is_valid_mode(value) {
+                        self.mode = value.to_string();
+                    }
+                }
+                "preset" => {
+                    if presets.looks.contains_key(value) || value == "custom" {
+                        self.preset = value.to_string();
+                    }
+                }
+                "opacity" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            self.opacity = v.clamp(0.6, 1.0);
+                        }
+                    }
+                }
+                "font_family" | "fontfamily" => {
+                    if !value.is_empty() {
+                        self.font_family = value.to_string();
+                    }
+                }
+                "font_size" | "fontsize" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            self.font_size = v.round().clamp(10.0, 22.0);
+                        }
+                    }
+                }
+                "line_height" | "lineheight" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            self.line_height = v.clamp(1.0, 1.6);
+                        }
+                    }
+                }
+                "padding" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            self.padding = v.round().clamp(0.0, 28.0);
+                        }
+                    }
+                }
+                "cursor_style" | "cursorstyle" => {
+                    if matches!(value, "block" | "bar" | "underline") {
+                        self.cursor_style = value.to_string();
+                    }
+                }
+                "cursor_blink" | "cursorblink" => {
+                    if let Some(v) = parse_conf_bool(value) {
+                        self.cursor_blink = v;
+                    }
+                }
+                "shell" => {
+                    self.shell = value.to_string();
+                }
+                "starship_theme" | "starshiptheme" => {
+                    if STARSHIP_THEMES.contains(&value) {
+                        self.starship_theme = value.to_string();
+                    }
+                }
+                "close_on_exit" | "closeonexit" => {
+                    if let Some(v) = parse_conf_bool(value) {
+                        self.close_on_exit = v;
+                    }
+                }
+                "show_banner" | "showbanner" => {
+                    if let Some(v) = parse_conf_bool(value) {
+                        self.show_banner = v;
+                    }
+                }
+                "confirm_paste" | "confirmpaste" => {
+                    if let Some(v) = parse_conf_bool(value) {
+                        self.confirm_paste = v;
+                    }
+                }
+                "allow_osc52" | "allowosc52" => {
+                    if let Some(v) = parse_conf_bool(value) {
+                        self.allow_osc52 = v;
+                    }
+                }
+                "keybinding" | "bind" => {
+                    if let Some((action, shortcut)) = value.split_once(char::is_whitespace) {
+                        let shortcut = shortcut.trim();
+                        if !shortcut.is_empty() && is_known_action(action) {
+                            self.keybindings
+                                .insert(action.to_string(), shortcut.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Render the current settings as a commented kitty-style `darky.conf`.
+    pub fn to_conf(&self) -> String {
+        fn yes_no(v: bool) -> &'static str {
+            if v {
+                "yes"
+            } else {
+                "no"
+            }
+        }
+        fn num(v: f32, decimals: usize) -> String {
+            let mut s = format!("{v:.decimals$}");
+            if s.contains('.') {
+                while s.ends_with('0') {
+                    s.pop();
+                }
+                if s.ends_with('.') {
+                    s.pop();
+                }
+            }
+            s
+        }
+        let mut out = String::new();
+        out.push_str("# Darky configuration (kitty-style)\n");
+        out.push_str("# One `option value` per line; lines starting with # are comments.\n");
+        out.push_str("# This file mirrors ~/.config/darky/config.json. When present it is\n");
+        out.push_str("# applied on top of config.json, and the app rewrites it when settings\n");
+        out.push_str("# change. Edit it by hand and Darky picks up changes while running.\n\n");
+        out.push_str("# ── Appearance ───────────────────────────────────────────\n");
+        out.push_str("# theme: blue, orange, purple, green, teal, rose\n");
+        out.push_str(&format!("theme {}\n", self.theme));
+        out.push_str("# mode: dark, light, system (follow the desktop)\n");
+        out.push_str(&format!("mode {}\n", self.mode));
+        out.push_str("# preset: glass, matte, solid, custom\n");
+        out.push_str(&format!("preset {}\n", self.preset));
+        out.push_str(&format!("opacity {}\n", num(self.opacity, 2)));
+        out.push_str("\n# ── Typography and surface ───────────────────────────────\n");
+        out.push_str(&format!("font_family {}\n", self.font_family));
+        out.push_str(&format!("font_size {}\n", num(self.font_size, 0)));
+        out.push_str(&format!("line_height {}\n", num(self.line_height, 2)));
+        out.push_str(&format!("padding {}\n", num(self.padding, 0)));
+        out.push_str("\n# ── Cursor ───────────────────────────────────────────────\n");
+        out.push_str("# cursor_style: block, bar, underline\n");
+        out.push_str(&format!("cursor_style {}\n", self.cursor_style));
+        out.push_str(&format!("cursor_blink {}\n", yes_no(self.cursor_blink)));
+        out.push_str("\n# ── Shell, prompt and behaviour ──────────────────────────\n");
+        out.push_str("# shell: absolute path, or empty to use $SHELL\n");
+        if self.shell.trim().is_empty() {
+            out.push_str("shell\n");
+        } else {
+            out.push_str(&format!("shell {}\n", self.shell));
+        }
+        out.push_str("# starship_theme: darky-blue ... darky-rose-light\n");
+        out.push_str(&format!("starship_theme {}\n", self.starship_theme));
+        out.push_str(&format!("close_on_exit {}\n", yes_no(self.close_on_exit)));
+        out.push_str("# show_banner: print the fastfetch bat banner in each new tab\n");
+        out.push_str(&format!("show_banner {}\n", yes_no(self.show_banner)));
+        out.push_str(&format!("confirm_paste {}\n", yes_no(self.confirm_paste)));
+        out.push_str(&format!("allow_osc52 {}\n", yes_no(self.allow_osc52)));
+        out.push_str("\n# ── Keybindings ──────────────────────────────────────────\n");
+        out.push_str("# keybinding <action> <shortcut>; actions are listed in README.md\n");
+        for (action, shortcut) in &self.keybindings {
+            out.push_str(&format!("keybinding {action} {shortcut}\n"));
+        }
+        out
     }
 
     /// Like `to_json`, but keeps keys this version does not know about.
@@ -486,9 +683,10 @@ mod tests {
         assert_eq!(cfg.starship_theme, "darky-blue");
         assert_eq!(cfg.shell, "");
         assert_eq!(p.defaults.starship_theme, "darky-blue");
-        // Dark themes were darkened for the new UI; light themes stay light.
-        assert_eq!(p.themes["blue"].background, "#10161D");
-        assert_eq!(p.themes["purple"].background, "#1F212C");
+        // Dark themes use a near-black background tinted by the colour family;
+        // light themes stay light.
+        assert_eq!(p.themes["blue"].background, "#090B0F");
+        assert_eq!(p.themes["purple"].background, "#0B090F");
         assert_eq!(p.themes["blue-light"].background, "#F4F7FC");
     }
 
@@ -538,7 +736,7 @@ mod tests {
     fn modes_resolve_dark_light_and_system_tables() {
         let p = presets();
         let dark = resolve_theme(&p, "teal", "dark", Some(true)).unwrap();
-        assert_eq!(dark.background, "#0E181A");
+        assert_eq!(dark.background, "#060D0C");
         assert!(!dark.light);
         let light = resolve_theme(&p, "teal", "light", Some(false)).unwrap();
         assert_eq!(light.background, "#F1FBFA");
@@ -546,7 +744,7 @@ mod tests {
         let sys_light = resolve_theme(&p, "rose", "system", Some(true)).unwrap();
         assert_eq!(sys_light.background, "#FDF3F8");
         let sys_dark = resolve_theme(&p, "rose", "system", Some(false)).unwrap();
-        assert_eq!(sys_dark.background, "#1A1016");
+        assert_eq!(sys_dark.background, "#0F070B");
         // Unknown system preference falls back to dark.
         let sys_unknown = resolve_theme(&p, "rose", "system", None).unwrap();
         assert!(!sys_unknown.light);
@@ -562,7 +760,7 @@ mod tests {
         let p = presets();
         let mut cfg = Config::defaults(&p);
         cfg.keybindings.insert("copy".into(), "Ctrl+Alt+C".into());
-        cfg.restore_session = false;
+        cfg.show_banner = true;
         cfg.confirm_paste = false;
         cfg.allow_osc52 = true;
         cfg.starship_theme = "darky-purple".into();
@@ -572,11 +770,11 @@ mod tests {
         assert_eq!(parsed.keybindings["new_tab"], "Ctrl+Shift+T");
         assert_eq!(parsed.keybindings["focus_left"], "Ctrl+Alt+Left");
         assert_eq!(parsed.keybindings["focus_down"], "Ctrl+Alt+Down");
-        assert!(!parsed.restore_session);
+        assert!(parsed.show_banner);
         assert!(!parsed.confirm_paste);
         assert!(parsed.allow_osc52);
         assert!(!Config::defaults(&p).allow_osc52);
-        assert!(!Config::defaults(&p).restore_session);
+        assert!(!Config::defaults(&p).show_banner);
         let unknown = Config::from_json(r#"{"theme":"blue","futureKey":{"nested":true}}"#, &p);
         let merged =
             unknown.to_json_merged(Some(r#"{"theme":"blue","futureKey":{"nested":true}}"#));
@@ -611,6 +809,14 @@ mod tests {
     }
 
     #[test]
+    fn hex_to_rgb_rejects_malformed_lengths_and_digits() {
+        assert_eq!(hex_to_rgb("#ff8000ff"), [0, 0, 0]);
+        assert_eq!(hex_to_rgb("#gggggg"), [0, 0, 0]);
+        assert_eq!(hex_to_rgb("#12345"), [0, 0, 0]);
+        assert_eq!(hex_to_rgb(""), [0, 0, 0]);
+    }
+
+    #[test]
     fn hex_to_rgb_handles_non_ascii_without_panic() {
         assert_eq!(hex_to_rgb("سلام دنیا"), [0, 0, 0]);
         assert_eq!(hex_to_rgb("#🔥🔥🔥"), [0, 0, 0]);
@@ -626,5 +832,70 @@ mod tests {
         assert_eq!(value["future"], 1);
         assert_eq!(value["keybindings"]["future_action"], "Alt+F9");
         assert_eq!(value["keybindings"]["copy"], "Ctrl+Shift+C");
+    }
+
+    #[test]
+    fn dark_themes_are_near_black_and_tinted() {
+        let p = presets();
+        for id in COLOR_THEMES {
+            let bg = hex_to_rgb(&p.themes[id].background);
+            assert!(
+                bg.iter().all(|&c| c <= 0x12),
+                "{id} background {:?} is not near black",
+                bg
+            );
+            assert!(
+                bg.iter().max() != bg.iter().min(),
+                "{id} background {:?} has no colour tint",
+                bg
+            );
+            assert_eq!(
+                p.themes[id].palette[0].to_ascii_uppercase(),
+                p.themes[id].background.to_ascii_uppercase()
+            );
+            assert!(p.themes[id].selection_background.starts_with('#'));
+        }
+        // Light themes are untouched.
+        assert_eq!(p.themes["rose-light"].background, "#FDF3F8");
+        assert_eq!(p.themes["teal-light"].background, "#F1FBFA");
+    }
+
+    #[test]
+    fn conf_file_roundtrips_and_overrides_json() {
+        let p = presets();
+        let mut cfg = Config::defaults(&p);
+        cfg.theme = "rose".into();
+        cfg.mode = "dark".into();
+        cfg.opacity = 0.76;
+        cfg.show_banner = true;
+        cfg.font_family = "JetBrains Mono".into();
+        cfg.shell = "/bin/fish".into();
+        cfg.keybindings.insert("copy".into(), "Ctrl+Alt+C".into());
+        let text = cfg.to_conf();
+        assert!(text.contains("theme rose"), "{text}");
+        assert!(text.contains("show_banner yes"), "{text}");
+        assert!(text.contains("keybinding copy Ctrl+Alt+C"), "{text}");
+        assert!(text.contains("# Darky configuration"), "{text}");
+
+        let mut parsed = Config::from_json(r#"{"theme":"blue","opacity":0.9}"#, &p);
+        parsed.apply_conf(&text, &p);
+        assert_eq!(parsed.theme, "rose");
+        assert_eq!(parsed.mode, "dark");
+        assert!((parsed.opacity - 0.76).abs() < 1e-6);
+        assert!(parsed.show_banner);
+        assert_eq!(parsed.font_family, "JetBrains Mono");
+        assert_eq!(parsed.shell, "/bin/fish");
+        assert_eq!(parsed.keybindings["copy"], "Ctrl+Alt+C");
+
+        let mut legacy = Config::defaults(&p);
+        legacy.apply_conf("theme teal-light\n", &p);
+        assert_eq!(legacy.theme, "teal");
+        assert_eq!(legacy.mode, "light");
+
+        let mut defaults = Config::defaults(&p);
+        defaults.apply_conf("opacity 9\nfont_size 2\nmode neon\nunknown thing\n", &p);
+        assert_eq!(defaults.opacity, 1.0);
+        assert_eq!(defaults.font_size, 10.0);
+        assert_eq!(defaults.mode, p.defaults.mode);
     }
 }

@@ -25,21 +25,32 @@ const XRES_END: &str = "! Darky theme end";
 
 /// The opacity value the writers should use. An empty/missing value falls back
 /// to the legacy installer's fixed glass opacity.
-fn opacity_value(opacity: &str) -> &str {
+fn opacity_value(opacity: &str) -> String {
     let trimmed = opacity.trim();
-    if trimmed.is_empty() {
-        GLASS_OPACITY
-    } else {
-        trimmed
+    match trimmed.parse::<f32>() {
+        Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => trimmed.to_string(),
+        _ => GLASS_OPACITY.to_string(),
     }
 }
 
 /// Font family used by every terminal config. The shell installer detects this
 /// once (`detect_font_family`) and exports it; the writers only consume it.
 fn font_family() -> String {
-    app::env_nonempty("DARKY_FONT_FAMILY")
+    let raw = app::env_nonempty("DARKY_FONT_FAMILY")
         .or_else(|| app::env_nonempty("DARKY_FONT"))
-        .unwrap_or_else(|| "JetBrains Mono".to_string())
+        .unwrap_or_else(crate::font::system_mono_family);
+    // Keep only characters that are safe in every terminal config format;
+    // quotes, newlines or delimiters could inject extra config directives.
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '+'))
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        crate::font::system_mono_family()
+    } else {
+        clean.to_string()
+    }
 }
 
 /// Directory that holds `themes/*.colorscheme` and `Darky.profile`.
@@ -1570,7 +1581,7 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
         ]);
     }
     if has_darkness {
-        xfconf_set(&["-p", "/background-darkness", "-s", opacity]);
+        xfconf_set(&["-p", "/background-darkness", "-s", &opacity]);
     } else {
         xfconf_set(&[
             "-p",
@@ -1579,7 +1590,7 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
             "-t",
             "double",
             "-s",
-            opacity,
+            &opacity,
         ]);
     }
 
@@ -1641,8 +1652,27 @@ values = {
 for key, value in values.items():
     cp.set(section, key, value)
 
-with open(path, "w", encoding="utf-8") as fh:
-    cp.write(fh, space_around_delimiters=True)
+backup = path + ".darky-backup"
+if os.path.exists(path) and not os.path.exists(backup):
+    try:
+        with open(path, "rb") as src, open(backup, "wb") as dst:
+            dst.write(src.read())
+    except OSError:
+        pass
+
+tmp = path + ".%d.darky-tmp" % os.getpid()
+try:
+    with open(tmp, "w", encoding="utf-8") as fh:
+        cp.write(fh, space_around_delimiters=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+except OSError:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise SystemExit(1)
 "##;
 
 pub fn theme_terminator(pal: &Palette, opacity: &str) {
@@ -1679,11 +1709,12 @@ pub fn theme_terminator(pal: &Palette, opacity: &str) {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(TERMINATOR_PY.as_bytes());
     }
-    let _ = child.wait();
+    let ok = child.wait().map(|status| status.success()).unwrap_or(false);
 
-    let updated = app::lines_of(&cfg)
-        .iter()
-        .any(|line| line.trim_start().starts_with("background_color"));
+    let updated = ok
+        && app::lines_of(&cfg)
+            .iter()
+            .any(|line| line.trim_start().starts_with("background_color"));
     if updated {
         app::success(&format!(
             "Terminator: {} written to config (glass transparency enabled).",
@@ -1864,23 +1895,36 @@ pub fn setup_fish(config_path_override: Option<&Path>) -> bool {
     // Fish needs starship init in config.fish (not .bashrc/.zshrc).
     add_fish_starship_init(&cfg);
 
-    // Fish needs fastfetch startup in config.fish too.
-    if app::cmd_exists("fastfetch")
-        && app::home()
-            .join(".config/fastfetch/config-startup.jsonc")
-            .is_file()
-        && !app::file_contains(&cfg, "config-startup.jsonc")
-    {
-        app::ensure_trailing_newline(&cfg);
-        if app::append_line(
-            &cfg,
-            "fastfetch --config ~/.config/fastfetch/config-startup.jsonc  # Darky",
-        ) {
-            app::success("Fish: fastfetch startup added to config.fish.");
-        }
+    // The bat banner is opt-in from Darky's settings now, so drop any old
+    // auto-run fastfetch line left behind by previous installs.
+    if strip_fastfetch_startup(&cfg) {
+        app::success("Fish: removed old fastfetch startup line.");
     }
 
     true
+}
+
+/// A legacy auto-run Fastfetch line (the banner is opt-in now).
+fn is_fastfetch_startup_line(line: &str) -> bool {
+    line.contains("config-startup.jsonc")
+        && (line.contains("fastfetch") || line.contains("# Darky"))
+}
+
+/// Remove legacy auto-run fastfetch lines from a shell rc. The banner is now
+/// opt-in through Darky's `show_banner` setting.
+pub fn strip_fastfetch_startup(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lines = app::lines_of(path);
+    if !lines.iter().any(|line| is_fastfetch_startup_line(line)) {
+        return false;
+    }
+    let kept: Vec<String> = lines
+        .into_iter()
+        .filter(|line| !is_fastfetch_startup_line(line))
+        .collect();
+    app::write_lines(path, &kept)
 }
 
 // ─── Orchestration ───────────────────────────────────────────────
@@ -1942,4 +1986,19 @@ pub fn install_terminal_theme(terminals: &[String], pal: &Palette, opacity: &str
 
     app::success(&format!("Terminal theming done ({}).", pal.name));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opacity_and_font_values_are_sanitized() {
+        assert_eq!(opacity_value("0.75"), "0.75");
+        assert_eq!(opacity_value(" 0.88 "), "0.88");
+        assert_eq!(opacity_value("0.88\nbackground_opacity 0.1"), "0.88");
+        assert_eq!(opacity_value("2.0"), "0.88");
+        assert_eq!(opacity_value("nan"), "0.88");
+        assert_eq!(opacity_value(""), "0.88");
+    }
 }

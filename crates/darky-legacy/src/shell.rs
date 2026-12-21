@@ -11,7 +11,7 @@ use crate::theme;
 use crate::writers;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -45,12 +45,32 @@ const ZOXIDE_GUARD_SUFFIX: &str = "  # Darky guard";
 const ZOXIDE_GUARD_PREFIX: &str = "command -v zoxide >/dev/null 2>&1 && ";
 
 fn user() -> String {
-    app::env_nonempty("USER")
-        .or_else(|| {
-            let name = app::capture_trim("id", &["-un"]);
-            (!name.is_empty()).then_some(name)
-        })
-        .unwrap_or_default()
+    // Resolve the account from the real effective uid via /proc + /etc/passwd
+    // so an untrusted $USER cannot make sudo chsh target another account.
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        if let Some(euid) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+        {
+            if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+                for line in passwd.lines() {
+                    let mut parts = line.split(':');
+                    let name = parts.next().unwrap_or("");
+                    let _password = parts.next();
+                    let uid = parts.next().unwrap_or("");
+                    if uid == euid && !name.is_empty() {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let name = app::capture_trim("id", &["-un"]);
+    if !name.is_empty() {
+        return name;
+    }
+    app::env_nonempty("USER").unwrap_or_default()
 }
 
 /// `getent passwd "$USER" | cut -d: -f7`.
@@ -160,9 +180,34 @@ fn set_login_shell(state: &mut ShellState, shell: &str) -> bool {
         ));
         return false;
     };
-    let shell_path = shell_path.to_string_lossy().into_owned();
+    // Only allow root-owned, non-writable system shell binaries to be
+    // whitelisted in /etc/shells and passed to sudo chsh.
+    let resolved = fs::canonicalize(&shell_path).unwrap_or_else(|_| shell_path.clone());
+    let trusted = fs::metadata(&resolved).ok().is_some_and(|meta| {
+        meta.uid() == 0
+            && meta.is_file()
+            && meta.mode() & 0o022 == 0
+            && [
+                "/usr/bin",
+                "/bin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/sbin",
+                "/run/current-system/sw/bin",
+            ]
+            .iter()
+            .any(|dir| resolved.starts_with(dir))
+    });
+    if !trusted {
+        app::warn(&format!(
+            "Refusing to use a non-system or writable shell binary: {}",
+            resolved.display()
+        ));
+        return false;
+    }
+    let shell_path = resolved.to_string_lossy().into_owned();
 
-    if !app::file_contains(Path::new("/etc/shells"), &shell_path) {
+    if !app::file_has_line(Path::new("/etc/shells"), &shell_path) {
         let _ = sudo_tee_append("/etc/shells", &shell_path);
     }
 
@@ -554,21 +599,8 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
                 app::warn(&format!("Could not write to {}.", zshrc.display()));
             }
         }
-        if !app::file_contains(&zshrc, "config-startup.jsonc")
-            && app::cmd_exists("fastfetch")
-            && app::home()
-                .join(".config/fastfetch/config-startup.jsonc")
-                .is_file()
-        {
-            app::ensure_trailing_newline(&zshrc);
-            if append(
-                &zshrc,
-                "fastfetch --config $HOME/.config/fastfetch/config-startup.jsonc  # Darky",
-            ) {
-                app::success("Fastfetch startup added to ~/.zshrc.");
-            } else {
-                app::warn(&format!("Could not write to {}.", zshrc.display()));
-            }
+        if writers::strip_fastfetch_startup(&zshrc) {
+            app::success("Removed old fastfetch startup from ~/.zshrc.");
         }
     } else if chosen == "fish" && !writers::setup_fish(None) {
         app::warn("Step 'fish setup' did not finish cleanly — continuing with the rest.");
@@ -1420,7 +1452,7 @@ pub fn relaunch_terminal(state: &ShellState) {
             let pid = ppid.to_string();
             parent_name = app::capture_trim("ps", &["-o", "comm=", "-p", &pid]);
         }
-        if !parent_name.is_empty() && parent_name.starts_with(&term) {
+        if !parent_name.is_empty() && parent_name == term {
             std::thread::sleep(Duration::from_secs(1));
             let pid = ppid.to_string();
             app::run_quiet("kill", &["-TERM", &pid]);
@@ -1432,17 +1464,18 @@ pub fn relaunch_terminal(state: &ShellState) {
 
 /// `cleanup`: remove only the unique checkout this run created.
 pub fn cleanup() -> bool {
-    let from_env = app::env_nonempty("DARKY_TMP_DIR").map(std::path::PathBuf::from);
-    let dir = from_env.as_ref().and_then(|legacy| {
-        let name = legacy.file_name()?.to_str()?;
-        let root = legacy.parent()?;
-        let root_name = root.file_name()?.to_str()?;
-        (name == "legacy" && root_name.starts_with("darky-install-")).then(|| root.to_path_buf())
-    });
-    match dir {
-        Some(path) => fs::remove_dir_all(&path).is_ok() || !path.exists(),
-        None => true,
+    let Some(path) = distro::cloned_dir() else {
+        return true;
+    };
+    let valid = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("darky-install-"))
+        && path.parent() == Some(std::env::temp_dir().as_path());
+    if !valid {
+        return true;
     }
+    fs::remove_dir_all(path).is_ok() || !path.exists()
 }
 
 // ─── Uninstall: restore the original shell ────
@@ -1472,11 +1505,24 @@ pub fn strip_darky_shell_lines(path: &Path) -> bool {
     }
 
     if !preexisting {
-        lines.retain(|line| !line.contains("starship init"));
+        // Only drop the exact Starship init boilerplate Darky adds; a
+        // user-authored line that merely mentions `starship init` stays.
+        lines.retain(|line| {
+            let t = line.trim();
+            !(t == "eval \"$(starship init bash)\""
+                || t == "eval \"$(starship init zsh)\""
+                || t == "starship init fish | source")
+        });
     }
-    lines.retain(|line| !line.contains("config-startup.jsonc"));
+    lines.retain(|line| !is_fastfetch_startup_line(line));
 
     app::write_lines(path, &lines)
+}
+
+/// A legacy auto-run Fastfetch line (the banner is opt-in now).
+fn is_fastfetch_startup_line(line: &str) -> bool {
+    line.contains("config-startup.jsonc")
+        && (line.contains("fastfetch") || line.contains("# Darky"))
 }
 
 fn contains_before(line: &str, first: &str, second: &str) -> bool {

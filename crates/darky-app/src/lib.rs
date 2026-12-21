@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
     compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
-    PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SliderKind, SplitHandleUi, UiState,
+    PaletteOverlay, PaneView, Rect, SearchMatch, SearchOverlay, SettingsTab, SliderKind,
+    SplitHandleUi, UiState, FONT_FAMILIES,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -35,7 +36,7 @@ use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event::{
     ButtonSource, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, PointerSource,
-    WindowEvent,
+    ScrollSource, WindowEvent,
 };
 use winit::event_loop::{
     ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy,
@@ -74,8 +75,10 @@ type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
 type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
 type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
 
+/// Wheel/touchpad scrolling speed multiplier (30% faster everywhere).
+const SCROLL_SPEED_SCALE: f32 = 1.3;
 /// Pixels scrolled per wheel notch in the settings panel.
-const SETTINGS_WHEEL_STEP: f32 = 96.0;
+const SETTINGS_WHEEL_STEP: f32 = 96.0 * SCROLL_SPEED_SCALE;
 /// How long copy/paste status feedback stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
 
@@ -89,7 +92,7 @@ fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) 
 /// Positive `delta_y` moves the finger down and therefore scrolls content up.
 fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) -> f32 {
     let max = if max.is_finite() { max.max(0.0) } else { 0.0 };
-    let next = current - delta_y;
+    let next = current - delta_y * SCROLL_SPEED_SCALE;
     if next.is_finite() {
         next.clamp(0.0, max)
     } else {
@@ -97,13 +100,33 @@ fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) -> f32 {
     }
 }
 
+/// Logical pixels reported per wheel notch when a platform delivers wheel
+/// input as pixel deltas (for example Wayland axis events without value120).
+const WHEEL_NOTCH_PIXELS: f32 = 15.0;
+
 /// Map a winit wheel/touchpad event to a settings scroll offset. Line
-/// deltas keep the DPI-aware notch step; pixel deltas track the content 1:1
-/// instead of being amplified through the wheel-line conversion.
-fn settings_scroll_from_delta(current: f32, delta: MouseScrollDelta, scale: f32, max: f32) -> f32 {
+/// deltas keep the DPI-aware notch step. Wheel pixel deltas are converted
+/// back to notches so mice scroll at full speed even when the compositor
+/// does not send discrete axis values; finger/touchpad pixel deltas track
+/// the content 1:1 (with the 30% speed boost).
+fn settings_scroll_from_delta(
+    current: f32,
+    delta: MouseScrollDelta,
+    scale: f32,
+    max: f32,
+    source: ScrollSource,
+) -> f32 {
     match delta {
         MouseScrollDelta::LineDelta(_, y) => settings_scroll_target(current, y, scale, max),
-        MouseScrollDelta::PixelDelta(pos) => settings_scroll_by_pixels(current, pos.y as f32, max),
+        MouseScrollDelta::PixelDelta(pos) => {
+            let y = pos.y as f32;
+            if source == ScrollSource::Wheel {
+                let notches = y / (WHEEL_NOTCH_PIXELS * scale.max(0.01));
+                settings_scroll_target(current, notches, scale, max)
+            } else {
+                settings_scroll_by_pixels(current, y, max)
+            }
+        }
         _ => current.clamp(0.0, max.max(0.0)),
     }
 }
@@ -260,64 +283,6 @@ impl SplitNode {
             }
         }
     }
-
-    fn leaf_tabs(&self, out: &mut Vec<usize>) {
-        match self {
-            SplitNode::Leaf { tab } => out.push(*tab),
-            SplitNode::Split { first, second, .. } => {
-                first.leaf_tabs(out);
-                second.leaf_tabs(out);
-            }
-        }
-    }
-
-    fn to_json(&self, tab_ids: &[usize]) -> serde_json::Value {
-        match self {
-            SplitNode::Leaf { tab } => {
-                let index = tab_ids.iter().position(|id| id == tab).unwrap_or(0);
-                serde_json::json!({ "leaf": index })
-            }
-            SplitNode::Split {
-                axis,
-                ratio,
-                first,
-                second,
-            } => serde_json::json!({
-                "axis": if *axis == SplitAxis::Columns { "columns" } else { "rows" },
-                "ratio": ratio,
-                "first": first.to_json(tab_ids),
-                "second": second.to_json(tab_ids),
-            }),
-        }
-    }
-
-    fn from_json(value: &serde_json::Value, tab_ids: &[usize]) -> Option<SplitNode> {
-        let obj = value.as_object()?;
-        if let Some(index) = obj.get("leaf").and_then(|v| v.as_u64()) {
-            let tab = *tab_ids.get(index as usize)?;
-            return Some(SplitNode::Leaf { tab });
-        }
-        let axis = match obj.get("axis").and_then(|v| v.as_str())? {
-            "columns" => SplitAxis::Columns,
-            "rows" => SplitAxis::Rows,
-            _ => return None,
-        };
-        let ratio = obj.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-        let first = Box::new(SplitNode::from_json(obj.get("first")?, tab_ids)?);
-        let second = Box::new(SplitNode::from_json(obj.get("second")?, tab_ids)?);
-        Some(SplitNode::Split {
-            axis,
-            ratio,
-            first,
-            second,
-        })
-    }
-}
-
-struct PendingGroup<'a> {
-    cwds: Vec<Option<String>>,
-    active: usize,
-    split: Option<&'a serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -392,7 +357,7 @@ struct App {
     last_cell_px: (u32, u32),
     /// Fractional rows left over from smooth touchpad/wheel scrolling.
     scroll_remainder: f32,
-    config_stamp: Option<(SystemTime, u64)>,
+    config_stamp: (FileStamp, FileStamp),
     next_config_poll: Instant,
     // Stage 3 state: panes, search, palette, paste guard.
     split_trees: BTreeMap<usize, SplitNode>,
@@ -471,9 +436,29 @@ fn split_pane_size(cols: usize, rows: usize, axis: SplitAxis) -> (usize, usize) 
     }
 }
 
-fn config_stamp() -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(app_config::config_path()).ok()?;
+type FileStamp = Option<(SystemTime, u64)>;
+
+fn file_stamp(path: std::path::PathBuf) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
+}
+
+fn config_stamp() -> (FileStamp, FileStamp) {
+    (
+        file_stamp(app_config::config_path()),
+        file_stamp(app_config::conf_path()),
+    )
+}
+
+fn banner_config_exists() -> bool {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| {
+            std::path::PathBuf::from(home)
+                .join(".config/fastfetch/config-startup.jsonc")
+                .is_file()
+        })
+        .unwrap_or(false)
 }
 
 fn effective_mono(config: &Config) -> String {
@@ -559,10 +544,15 @@ impl App {
     fn new(proxy: EventLoopProxy) -> Self {
         let presets = presets();
         let raw = app_config::load_config();
-        let config = raw
+        let mut config = raw
             .as_deref()
             .map(|raw| Config::from_json(raw, &presets))
             .unwrap_or_else(|| Config::defaults(&presets));
+        if let Some(conf) = app_config::load_conf() {
+            config.apply_conf(&conf, &presets);
+        } else if let Err(err) = app_config::save_conf(&config.to_conf()) {
+            eprintln!("darky: could not create darky.conf: {err}");
+        }
         let system_light = appearance::detect_system_light();
         let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
         let lang = detect_lang();
@@ -686,6 +676,9 @@ impl App {
         if let Err(err) = app_config::save_config(&json) {
             eprintln!("darky: could not save config: {err}");
         }
+        if let Err(err) = app_config::save_conf(&self.config.to_conf()) {
+            eprintln!("darky: could not save darky.conf: {err}");
+        }
         self.config_stamp = config_stamp();
     }
 
@@ -703,11 +696,35 @@ impl App {
         if stamp == self.config_stamp {
             return false;
         }
+        let old_stamp = self.config_stamp;
         self.config_stamp = stamp;
-        let Some(raw) = app_config::load_config() else {
+        let raw = app_config::load_config();
+        let conf = app_config::load_conf();
+        if raw.is_none() && conf.is_none() {
             return false;
-        };
-        self.config = Config::from_json(&raw, &self.presets);
+        }
+        let json_changed = stamp.0 != old_stamp.0;
+        let conf_changed = stamp.1 != old_stamp.1;
+        let json_only = json_changed && !conf_changed && raw.is_some();
+        let mut config = raw
+            .as_deref()
+            .map(|raw| Config::from_json(raw, &self.presets))
+            .unwrap_or_else(|| Config::defaults(&self.presets));
+        if let Some(conf) = &conf {
+            // When only config.json changed (for example `darky-theme` or a
+            // manual edit), the stale darky.conf must not override the new
+            // JSON values; resync it below instead.
+            if !json_only {
+                config.apply_conf(conf, &self.presets);
+            }
+        }
+        if json_only {
+            if let Err(err) = app_config::save_conf(&config.to_conf()) {
+                eprintln!("darky: could not sync darky.conf: {err}");
+            }
+            self.config_stamp = config_stamp();
+        }
+        self.config = config;
         self.apply_config();
         true
     }
@@ -780,6 +797,7 @@ impl App {
                     .set_theme_colors(fg, bg, cursor, palette, theme.light);
                 tab.terminal.cursor_shape = shape;
                 tab.terminal.default_cursor_shape = shape;
+                tab.terminal.default_cursor_blink = self.config.cursor_blink;
             }
             self.refresh_window_icons(fg, bg);
         }
@@ -810,7 +828,6 @@ impl App {
         let group = self.next_group_id;
         self.next_group_id += 1;
         if self.add_tab_at(None, cols, rows, group, true).is_some() {
-            self.save_session();
             self.request_redraw();
         }
     }
@@ -887,6 +904,14 @@ impl App {
                 None
             }
         };
+        if let Some(id) = pty_id {
+            if self.config.show_banner && banner_config_exists() {
+                let _ = self.pty.write_bytes(
+                    id,
+                    b"fastfetch --config ~/.config/fastfetch/config-startup.jsonc\r",
+                );
+            }
+        }
         // A spawn failure is shown as an in-terminal error and keeps the tab
         // open; only a real shell exit event marks the tab exited (close-on-exit).
         let exited = false;
@@ -944,7 +969,6 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.flush_save();
-            self.save_session();
             return;
         }
         if index < self.active {
@@ -971,7 +995,6 @@ impl App {
         if self.search_open {
             self.recompute_search();
         }
-        self.save_session();
         self.request_redraw();
     }
 
@@ -1810,11 +1833,10 @@ impl App {
             "zoom_out" => self.zoom_font(-1.0),
             "zoom_reset" => self.set_font_size(self.presets.defaults.font_size),
             "font_next" => {
-                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
                 let current = self.config.font_family.as_str();
-                let next = match FONTS.iter().position(|f| *f == current) {
-                    Some(i) => FONTS[(i + 1) % FONTS.len()],
-                    None => "JetBrainsMono Nerd Font",
+                let next = match FONT_FAMILIES.iter().position(|f| *f == current) {
+                    Some(i) => FONT_FAMILIES[(i + 1) % FONT_FAMILIES.len()],
+                    None => FONT_FAMILIES[0],
                 };
                 self.config.font_family = next.to_string();
                 self.apply_config();
@@ -1885,7 +1907,6 @@ impl App {
         }
         self.active = new_index;
         self.group_focus.insert(group, new_id);
-        self.save_session();
         self.request_redraw();
     }
 
@@ -1974,187 +1995,14 @@ impl App {
         true
     }
 
-    fn save_session(&self) {
-        if !self.config.restore_session || self.tabs.is_empty() {
-            if let Err(err) = app_config::remove_session() {
-                eprintln!("darky: could not clear session: {err}");
-            }
-            return;
-        }
-        let groups = self.group_ids();
-        let active_group = self
-            .active_group()
-            .and_then(|g| groups.iter().position(|x| *x == g))
-            .unwrap_or(0);
-        let mut out_groups = Vec::new();
-        for &group in &groups {
-            let pane_indices: Vec<usize> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, tab)| tab.group == group)
-                .map(|(index, _)| index)
-                .collect();
-            if pane_indices.is_empty() {
-                continue;
-            }
-            let tab_ids: Vec<usize> = pane_indices.iter().map(|&i| self.tabs[i].id).collect();
-            let panes: Vec<serde_json::Value> = pane_indices
-                .iter()
-                .map(|&i| serde_json::json!({ "cwd": self.tabs[i].cwd, "title": self.tabs[i].title }))
-                .collect();
-            let active_id = self.group_focus.get(&group).copied().unwrap_or(tab_ids[0]);
-            let active_pane = tab_ids.iter().position(|id| *id == active_id).unwrap_or(0);
-            let split = self
-                .split_trees
-                .get(&group)
-                .map(|tree| tree.to_json(&tab_ids));
-            out_groups.push(serde_json::json!({
-                "active": active_pane,
-                "panes": panes,
-                "split": split,
-            }));
-        }
-        let data = serde_json::json!({
-            "version": 2,
-            "activeGroup": active_group,
-            "groups": out_groups,
-        });
-        if let Err(err) = app_config::save_session(&data.to_string()) {
-            eprintln!("darky: could not save session: {err}");
-        }
-    }
-
-    /// Restore saved tab groups and their split panes before the first tab
-    /// is created.
-    fn restore_session(&mut self) -> bool {
-        if !self.config.restore_session {
-            return false;
-        }
-        let Some(raw) = app_config::load_session() else {
-            return false;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return false;
-        };
-        let Some(saved_groups) = value.get("groups").and_then(|v| v.as_array()) else {
-            return false;
-        };
-        // Validate everything up front so a corrupt snapshot never leaves a
-        // half-restored session behind.
-        let mut specs: Vec<PendingGroup<'_>> = Vec::new();
-        let mut total_panes = 0usize;
-        for saved in saved_groups {
-            let Some(panes) = saved.get("panes").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            if panes.is_empty() {
-                continue;
-            }
-            let cwds: Vec<Option<String>> = panes
-                .iter()
-                .map(|pane| {
-                    pane.get("cwd")
-                        .and_then(|v| v.as_str())
-                        .filter(|p| darky_core::pty::cwd_exists(p))
-                        .map(str::to_string)
-                })
-                .collect();
-            total_panes += cwds.len();
-            if total_panes > 32 {
-                return false;
-            }
-            let active = saved.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let split = saved.get("split").filter(|v| !v.is_null());
-            specs.push(PendingGroup {
-                cwds,
-                active,
-                split,
-            });
-        }
-        if total_panes == 0 {
-            return false;
-        }
-        let wanted_active_group = value
-            .get("activeGroup")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        let mut selected: Option<usize> = None;
-        for (group_pos, group_spec) in specs.into_iter().enumerate() {
-            let PendingGroup {
-                cwds,
-                active: saved_active,
-                split,
-            } = group_spec;
-            let group = self.next_group_id;
-            self.next_group_id += 1;
-            let mut tab_ids = Vec::new();
-            for cwd in &cwds {
-                self.add_tab_at(
-                    cwd.as_deref(),
-                    self.last_cols.max(2),
-                    self.last_rows.max(2),
-                    group,
-                    false,
-                );
-                if let Some(tab) = self.tabs.last() {
-                    tab_ids.push(tab.id);
-                }
-            }
-            if tab_ids.is_empty() {
-                continue;
-            }
-            if tab_ids.len() > 1 {
-                let parsed = split
-                    .and_then(|value| SplitNode::from_json(value, &tab_ids))
-                    .filter(|tree| {
-                        let mut leaves = Vec::new();
-                        tree.leaf_tabs(&mut leaves);
-                        leaves.sort_unstable();
-                        let mut expected = tab_ids.clone();
-                        expected.sort_unstable();
-                        leaves == expected && matches!(tree, SplitNode::Split { .. })
-                    });
-                let tree = parsed.unwrap_or_else(|| {
-                    let mut tree = SplitNode::Leaf { tab: tab_ids[0] };
-                    for &id in &tab_ids[1..] {
-                        tree = SplitNode::Split {
-                            axis: SplitAxis::Columns,
-                            ratio: 0.5,
-                            first: Box::new(tree),
-                            second: Box::new(SplitNode::Leaf { tab: id }),
-                        };
-                    }
-                    tree
-                });
-                self.split_trees.insert(group, tree);
-            }
-            let local_active = saved_active.min(tab_ids.len() - 1);
-            self.group_focus.insert(group, tab_ids[local_active]);
-            if group_pos == wanted_active_group {
-                if let Some(index) = self
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.id == tab_ids[local_active])
-                {
-                    selected = Some(index);
-                }
-            }
-        }
-        if self.tabs.is_empty() {
-            return false;
-        }
-        self.active = selected.unwrap_or(0).min(self.tabs.len().saturating_sub(1));
-        if let Some(tab) = self.tabs.get(self.active) {
-            self.group_focus.insert(tab.group, tab.id);
-        }
-        true
-    }
-
     fn toggle_settings(&mut self) {
         self.ui.settings_open = !self.ui.settings_open;
+        if self.ui.settings_open {
+            self.ui.settings_tab = SettingsTab::Appearance;
+        }
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
+        self.ui.font_menu_open = false;
         self.ui.shell_pending = None;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
@@ -2166,6 +2014,7 @@ impl App {
         self.ui.settings_open = false;
         self.ui.theme_menu_open = false;
         self.ui.starship_menu_open = false;
+        self.ui.font_menu_open = false;
         self.ui.shell_pending = None;
         self.ui.settings_scroll = 0.0;
         self.ui.settings_notice = None;
@@ -2376,10 +2225,14 @@ impl App {
                 | HitAction::Theme(_)
                 | HitAction::StarshipMenuToggle
                 | HitAction::StarshipPick(_)
+                | HitAction::FontMenuToggle
+                | HitAction::FontPick(_)
+                | HitAction::SettingsTab(_)
         );
         if !keep_menu {
             self.ui.theme_menu_open = false;
             self.ui.starship_menu_open = false;
+            self.ui.font_menu_open = false;
         }
         match hit.action {
             HitAction::PaletteItem(index) => {
@@ -2407,8 +2260,23 @@ impl App {
                 self.add_tab();
                 self.request_redraw();
             }
+            HitAction::SplitRight => self.split_pane(SplitAxis::Columns),
+            HitAction::SplitDown => self.split_pane(SplitAxis::Rows),
+            HitAction::ShowBannerToggle => {
+                self.config.show_banner = !self.config.show_banner;
+                self.schedule_save();
+                self.request_redraw();
+            }
             HitAction::CloseTab(index) => {
                 self.close_group_at(index);
+                if self.tabs.is_empty() {
+                    event_loop.exit();
+                }
+            }
+            HitAction::ClosePane(tab_id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+                    self.close_tab(index);
+                }
                 if self.tabs.is_empty() {
                     event_loop.exit();
                 }
@@ -2428,23 +2296,50 @@ impl App {
             }
             HitAction::WinClose => {
                 self.flush_save();
-                self.save_session();
                 event_loop.exit();
+            }
+            HitAction::SettingsTab(tab) => {
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.ui.font_menu_open = false;
+                if self.ui.settings_tab != tab {
+                    self.ui.settings_tab = tab;
+                    self.ui.settings_scroll = 0.0;
+                }
+                self.request_redraw();
             }
             HitAction::ThemeMenuToggle => {
                 self.ui.theme_menu_open = !self.ui.theme_menu_open;
                 self.ui.starship_menu_open = false;
+                self.ui.font_menu_open = false;
                 self.request_redraw();
             }
             HitAction::StarshipMenuToggle => {
                 self.ui.starship_menu_open = !self.ui.starship_menu_open;
                 self.ui.theme_menu_open = false;
+                self.ui.font_menu_open = false;
                 self.request_redraw();
+            }
+            HitAction::FontMenuToggle => {
+                self.ui.font_menu_open = !self.ui.font_menu_open;
+                self.ui.theme_menu_open = false;
+                self.ui.starship_menu_open = false;
+                self.request_redraw();
+            }
+            HitAction::FontPick(id) => {
+                if FONT_FAMILIES.contains(&id.as_str()) {
+                    self.config.font_family = id;
+                    self.ui.font_menu_open = false;
+                    self.apply_config();
+                    self.schedule_save();
+                }
             }
             HitAction::Theme(id) => {
                 if COLOR_THEMES.contains(&id.as_str()) {
                     self.config.theme = id;
                     self.ui.theme_menu_open = false;
+                    self.ui.starship_menu_open = false;
+                    self.ui.font_menu_open = false;
                     self.apply_config();
                     self.schedule_save();
                 }
@@ -2454,6 +2349,7 @@ impl App {
                     self.config.mode = id;
                     self.ui.theme_menu_open = false;
                     self.ui.starship_menu_open = false;
+                    self.ui.font_menu_open = false;
                     self.apply_config();
                     self.schedule_save();
                 }
@@ -2475,17 +2371,6 @@ impl App {
                 self.ui.drag_slider = Some(kind);
                 self.update_slider(kind, hit.rect, _x);
             }
-            HitAction::FontFamily => {
-                const FONTS: [&str; 3] = ["JetBrainsMono Nerd Font", "JetBrains Mono", "monospace"];
-                let current = self.config.font_family.as_str();
-                let next = match FONTS.iter().position(|f| *f == current) {
-                    Some(i) => FONTS[(i + 1) % FONTS.len()],
-                    None => "JetBrainsMono Nerd Font",
-                };
-                self.config.font_family = next.to_string();
-                self.apply_config();
-                self.schedule_save();
-            }
             HitAction::ShellSelect(id) => self.select_shell(&id),
             HitAction::ShellInstallConfirm => self.confirm_shell_install(),
             HitAction::ShellInstallCancel => {
@@ -2493,24 +2378,9 @@ impl App {
                 self.request_redraw();
             }
             HitAction::Noop => {}
-            HitAction::RestoreSessionToggle => {
-                self.config.restore_session = !self.config.restore_session;
-                if !self.config.restore_session {
-                    if let Err(err) = app_config::remove_session() {
-                        eprintln!("darky: could not clear session: {err}");
-                    }
-                } else {
-                    self.save_session();
-                }
-                self.schedule_save();
-                self.request_redraw();
-            }
             HitAction::Reset => {
                 let defaults = Config::defaults(&self.presets);
                 self.config = defaults;
-                if let Err(err) = app_config::remove_session() {
-                    eprintln!("darky: could not clear session: {err}");
-                }
                 // Reset also restores the active Starship palette on disk.
                 let _ = integrations::apply_starship_palette(
                     &integrations::starship_config_path(),
@@ -2518,6 +2388,7 @@ impl App {
                 );
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
+                self.ui.font_menu_open = false;
                 self.ui.settings_notice = None;
                 self.ui.settings_scroll = 0.0;
                 self.apply_config();
@@ -2679,12 +2550,13 @@ impl App {
         if self.ui.shell_installing.is_some() {
             return;
         }
-        if self.ui.theme_menu_open || self.ui.starship_menu_open {
+        if self.ui.theme_menu_open || self.ui.starship_menu_open || self.ui.font_menu_open {
             if event.state == ElementState::Pressed
                 && matches!(event.logical_key, Key::Named(NamedKey::Escape))
             {
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
+                self.ui.font_menu_open = false;
                 self.request_redraw();
             }
             return;
@@ -2757,6 +2629,7 @@ impl App {
             || self.ui.shell_installing.is_some()
             || self.ui.theme_menu_open
             || self.ui.starship_menu_open
+            || self.ui.font_menu_open
             || self.pending_paste.is_some()
         {
             return;
@@ -2945,6 +2818,7 @@ impl App {
                 }
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
+                self.ui.font_menu_open = false;
                 if button == Some(MouseButton::Left)
                     && self.ui.topbar_rect.is_some_and(|rect| rect.contains(x, y))
                 {
@@ -3062,7 +2936,6 @@ impl App {
             }
             ElementState::Released => {
                 if self.split_drag.take().is_some() {
-                    self.save_session();
                     self.request_redraw();
                     return;
                 }
@@ -3246,7 +3119,7 @@ impl App {
         }
     }
 
-    fn handle_wheel(&mut self, delta: MouseScrollDelta, x: f32, y: f32) {
+    fn handle_wheel(&mut self, delta: MouseScrollDelta, source: ScrollSource, x: f32, y: f32) {
         if self.pending_paste.is_some()
             || self.palette_open
             || self.ui.shell_pending.is_some()
@@ -3271,6 +3144,7 @@ impl App {
                         delta,
                         self.ui_scale(),
                         self.ui.max_settings_scroll,
+                        source,
                     );
                     if (next - self.ui.settings_scroll).abs() > 0.01 {
                         self.ui.settings_scroll = next;
@@ -3288,7 +3162,7 @@ impl App {
             // Focus follows the wheel; the next frame refreshes the active grid.
         }
         let lines = wheel_lines(delta);
-        let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32);
+        let rows = wheel_scroll_rows(delta, self.last_cell_px.1 as f32, source, self.ui_scale());
         if lines == 0.0 && rows == 0.0 {
             return;
         }
@@ -3507,6 +3381,8 @@ impl App {
                 let tab = &self.tabs[index];
                 Some(PaneView {
                     tab_id,
+                    group: tab.group,
+                    cwd: &tab.cwd,
                     term: &tab.terminal,
                     rect,
                     selection: view_selection(&tab.terminal, tab.selection),
@@ -3600,9 +3476,6 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.flush_save();
-        if !self.tabs.is_empty() {
-            self.save_session();
-        }
         self.pty.close_all();
     }
 }
@@ -3738,7 +3611,7 @@ impl ApplicationHandler for App {
                 self.last_pad = layout.pad;
             }
         }
-        if self.tabs.is_empty() && !self.restore_session() {
+        if self.tabs.is_empty() {
             self.add_tab();
         }
         self.next_cwd_poll = Instant::now() + Duration::from_millis(450);
@@ -3766,7 +3639,6 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.flush_save();
-                self.save_session();
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.draw(),
@@ -3842,9 +3714,9 @@ impl ApplicationHandler for App {
                 };
                 self.handle_pointer_button(state, position, button, event_loop);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, source, .. } => {
                 let (x, y) = self.ui.hover.unwrap_or((0.0, 0.0));
-                self.handle_wheel(delta, x, y);
+                self.handle_wheel(delta, source, x, y);
             }
             WindowEvent::DragEntered { id, .. } => {
                 self.drop_state.enter();
@@ -4101,19 +3973,32 @@ fn wheel_lines(delta: MouseScrollDelta) -> f32 {
 
 /// Rows per wheel notch, in the same sign convention as winit: positive
 /// values mean the content moves down (revealing older scrollback).
-const WHEEL_ROWS_PER_LINE: f32 = 3.0;
+const WHEEL_ROWS_PER_LINE: f32 = 3.0 * SCROLL_SPEED_SCALE;
 
 /// Convert a wheel/touchpad scroll delta into fractional scrollback rows.
-fn wheel_scroll_rows(delta: MouseScrollDelta, cell_h: f32) -> f32 {
+/// Wheel pixel deltas are converted from notch-sized pixel deltas; touchpad
+/// deltas track physical finger movement in cell heights.
+fn wheel_scroll_rows(
+    delta: MouseScrollDelta,
+    cell_h: f32,
+    source: ScrollSource,
+    scale: f32,
+) -> f32 {
     match delta {
         MouseScrollDelta::LineDelta(_, y) => y * WHEEL_ROWS_PER_LINE,
         MouseScrollDelta::PixelDelta(pos) => {
-            let h = if cell_h.is_finite() && cell_h > 0.0 {
-                cell_h
+            let y = pos.y as f32;
+            if source == ScrollSource::Wheel {
+                let notches = y / (WHEEL_NOTCH_PIXELS * scale.max(0.01));
+                notches * WHEEL_ROWS_PER_LINE
             } else {
-                16.0
-            };
-            pos.y as f32 / h
+                let h = if cell_h.is_finite() && cell_h > 0.0 {
+                    cell_h
+                } else {
+                    16.0
+                };
+                y * SCROLL_SPEED_SCALE / h
+            }
         }
         _ => 0.0,
     }
@@ -5332,36 +5217,6 @@ mod tests {
     }
 
     #[test]
-    fn split_tree_roundtrips_through_json() {
-        let node = SplitNode::Split {
-            axis: SplitAxis::Rows,
-            ratio: 0.35,
-            first: Box::new(SplitNode::Leaf { tab: 7 }),
-            second: Box::new(SplitNode::Split {
-                axis: SplitAxis::Columns,
-                ratio: 0.6,
-                first: Box::new(SplitNode::Leaf { tab: 9 }),
-                second: Box::new(SplitNode::Leaf { tab: 11 }),
-            }),
-        };
-        let ids = [7usize, 9, 11];
-        let json = node.to_json(&ids);
-        let parsed = SplitNode::from_json(&json, &ids).unwrap();
-        let mut leaves = Vec::new();
-        parsed.leaf_tabs(&mut leaves);
-        assert_eq!(leaves, ids);
-        match parsed {
-            SplitNode::Split { axis, ratio, .. } => {
-                assert_eq!(axis, SplitAxis::Rows);
-                assert!((ratio - 0.35).abs() < 1e-6);
-            }
-            _ => panic!("expected split"),
-        }
-        assert!(SplitNode::from_json(&json, &[7, 9]).is_none());
-        assert!(SplitNode::from_json(&serde_json::json!({"axis":"diagonal"}), &ids).is_none());
-    }
-
-    #[test]
     fn command_output_range_tracks_latest_output_block() {
         let marks = [
             ('A', 2),
@@ -5629,11 +5484,11 @@ mod tests {
     #[test]
     fn settings_wheel_is_faster_and_clamps() {
         // A single notch scrolls noticeably more than the old 34 px step.
-        assert_eq!(settings_scroll_target(0.0, -1.0, 1.0, 500.0), 96.0);
+        assert!((settings_scroll_target(0.0, -1.0, 1.0, 500.0) - 124.8).abs() < 1e-4);
         assert!(settings_scroll_target(0.0, -1.0, 1.0, 500.0) > 34.0);
         // DPI scaling scales the step too.
         assert_eq!(settings_scroll_target(0.0, 1.0, 1.25, 500.0), 0.0);
-        assert_eq!(settings_scroll_target(200.0, 1.0, 1.25, 500.0), 80.0);
+        assert!((settings_scroll_target(200.0, 1.0, 1.25, 500.0) - 44.0).abs() < 1e-4);
         // Never overscrolls past either end.
         assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
         assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
@@ -5641,18 +5496,36 @@ mod tests {
     }
 
     #[test]
-    fn settings_pixel_scroll_tracks_raw_pixels_without_amplification() {
-        // Pointer/panel drags and touchpad pixel deltas move the panel one
-        // pixel per pixel, independent of DPI scale.
+    fn settings_pixel_scroll_is_scaled_and_clamped() {
+        // Pointer/touchpad pixel deltas get the same 30% speed boost,
+        // independent of DPI scale.
         let drag = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -120.0));
-        assert_eq!(settings_scroll_from_delta(0.0, drag, 2.75, 500.0), 120.0);
-        assert_eq!(settings_scroll_by_pixels(120.0, 120.0, 500.0), 0.0);
+        assert!(
+            (settings_scroll_from_delta(0.0, drag, 2.75, 500.0, ScrollSource::Finger) - 156.0)
+                .abs()
+                < 1e-4
+        );
+        assert!((settings_scroll_by_pixels(156.0, 120.0, 500.0)).abs() < 1e-4);
         // Small deltas are not rounded away or ignored.
         let fine = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -3.0));
-        assert_eq!(settings_scroll_from_delta(10.0, fine, 3.0, 500.0), 13.0);
+        assert!(
+            (settings_scroll_from_delta(10.0, fine, 3.0, 500.0, ScrollSource::Finger) - 13.9).abs()
+                < 1e-4
+        );
         // Line deltas keep the DPI-aware notch step.
         let notch = MouseScrollDelta::LineDelta(0.0, -1.0);
-        assert_eq!(settings_scroll_from_delta(0.0, notch, 2.0, 500.0), 192.0);
+        assert!(
+            (settings_scroll_from_delta(0.0, notch, 2.0, 500.0, ScrollSource::Wheel) - 249.6).abs()
+                < 1e-4
+        );
+        // Wheel pixel deltas (Wayland without value120) are converted from
+        // notch-sized logical pixels, so a notch still moves a full step.
+        let wheel_px = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -30.0));
+        assert!(
+            (settings_scroll_from_delta(0.0, wheel_px, 2.0, 500.0, ScrollSource::Wheel) - 249.6)
+                .abs()
+                < 1e-4
+        );
         // Pixel and drag scrolling clamp at both ends.
         assert_eq!(settings_scroll_by_pixels(0.0, 50.0, 200.0), 0.0);
         assert_eq!(settings_scroll_by_pixels(180.0, -50.0, 200.0), 200.0);
@@ -5662,26 +5535,42 @@ mod tests {
     #[test]
     fn touchpad_scroll_accumulates_fractional_rows() {
         let pixel = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 4.0));
-        let rows = wheel_scroll_rows(pixel, 16.0);
-        assert!((rows - 0.25).abs() < 1e-6);
+        let rows = wheel_scroll_rows(pixel, 16.0, ScrollSource::Finger, 1.0);
+        assert!((rows - 0.325).abs() < 1e-6);
 
-        // A 4px touchpad event is a quarter row: it must not be rounded away.
+        // A 4px touchpad event is a fractional row (with the 30% boost): it
+        // must not be rounded away.
         let (offset, rem) = apply_scroll_rows(0, 100, 0.0, rows);
         assert_eq!(offset, 0);
-        assert!((rem - 0.25).abs() < 1e-6);
+        assert!((rem - 0.325).abs() < 1e-6);
         let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
         assert_eq!(offset, 0);
+        assert!((rem - 0.65).abs() < 1e-6);
         let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
         assert_eq!(offset, 0);
+        assert!((rem - 0.975).abs() < 1e-6);
         let (offset, rem) = apply_scroll_rows(offset, 100, rem, rows);
         assert_eq!(offset, 1);
-        assert!(rem.abs() < 1e-6);
+        assert!((rem - 0.3).abs() < 1e-6);
 
-        // Discrete wheel notches keep their 3-row step and direction.
+        // Discrete wheel notches use the boosted 3.9-row step and direction.
         let line = MouseScrollDelta::LineDelta(0.0, 1.0);
-        assert_eq!(wheel_scroll_rows(line, 16.0), 3.0);
-        assert_eq!(apply_scroll_rows(0, 100, 0.0, 3.0), (3, 0.0));
-        assert_eq!(apply_scroll_rows(3, 100, 0.0, -3.0), (0, 0.0));
+        assert!((wheel_scroll_rows(line, 16.0, ScrollSource::Wheel, 1.0) - 3.9).abs() < 1e-6);
+
+        // Wheel pixel deltas (Wayland without value120): one ~15 logical px
+        // notch maps to the full 3.9-row step at any DPI scale.
+        let wheel_px = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 15.0));
+        assert!((wheel_scroll_rows(wheel_px, 16.0, ScrollSource::Wheel, 1.0) - 3.9).abs() < 1e-6);
+        let wheel_px_2x = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 30.0));
+        assert!(
+            (wheel_scroll_rows(wheel_px_2x, 32.0, ScrollSource::Wheel, 2.0) - 3.9).abs() < 1e-6
+        );
+        let (offset, rem) = apply_scroll_rows(0, 100, 0.0, 3.9);
+        assert_eq!(offset, 3);
+        assert!((rem - 0.9).abs() < 1e-6);
+        let (offset, rem) = apply_scroll_rows(3, 100, 0.0, -3.9);
+        assert_eq!(offset, 0);
+        assert!((rem + 0.9).abs() < 1e-6);
 
         // Clamping at either edge drops the stale remainder.
         assert_eq!(apply_scroll_rows(99, 100, 0.5, 5.0), (100, 0.0));

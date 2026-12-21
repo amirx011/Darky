@@ -8,7 +8,7 @@ use darky_core::config as app_config;
 use darky_render::theme::STARSHIP_THEMES;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -195,18 +195,47 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("starship.toml");
-    let tmp = path.with_file_name(format!("{name}.{}.darky-tmp", std::process::id()));
-    {
-        let mut file = fs::File::create(&tmp)
-            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-        file.write_all(content.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
-    }
+    let mut attempts = 0u32;
+    let tmp = loop {
+        let candidate = path.with_file_name(format!(
+            "{name}.{}.{}.darky-tmp",
+            std::process::id(),
+            attempts
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file
+                    .write_all(content.as_bytes())
+                    .and_then(|_| file.sync_all())
+                {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("could not write {}: {err}", candidate.display()));
+                }
+                break candidate;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(err) => {
+                return Err(format!("could not write {}: {err}", candidate.display()));
+            }
+        }
+    };
     fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         format!("could not replace {}: {err}", path.display())
-    })
+    })?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn starship_config_path() -> PathBuf {
@@ -218,7 +247,16 @@ pub fn apply_starship_palette(path: &Path, palette: &str) -> Result<(), String> 
     if !STARSHIP_THEMES.contains(&palette) {
         return Err(format!("unknown Starship palette: {palette}"));
     }
-    let existing = fs::read_to_string(path).ok();
+    let existing = match fs::read_to_string(path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "could not read {}: {err} (file left unchanged)",
+                path.display()
+            ))
+        }
+    };
     let next = starship_config_with_palette(existing.as_deref(), palette);
     if existing.as_deref() == Some(next.as_str()) {
         return Ok(());
@@ -230,7 +268,7 @@ pub fn apply_starship_palette(path: &Path, palette: &str) -> Result<(), String> 
             .unwrap_or("starship.toml");
         let backup = path.with_file_name(format!("{name}.darky-backup"));
         if !backup.exists() {
-            let _ = fs::write(&backup, raw);
+            let _ = write_atomic(&backup, raw);
         }
     }
     write_atomic(path, &next)
@@ -301,7 +339,16 @@ fn append_rc_line(text: &mut String, line: &str) {
 pub fn ensure_starship_init(rc: &Path, shell_id: &str) -> Result<bool, String> {
     let init =
         starship_init_line(shell_id).ok_or_else(|| format!("unsupported shell: {shell_id}"))?;
-    let existing = fs::read_to_string(rc).unwrap_or_default();
+    let existing = match fs::read_to_string(rc) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(format!(
+                "could not read {}: {err} (file left unchanged)",
+                rc.display()
+            ))
+        }
+    };
     let mut next = existing.clone();
     if !has_active_line(&next, ".local/bin") {
         let path_line = if shell_id == "fish" {
@@ -417,6 +464,50 @@ fn private_staging_dir(tag: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Verify the release tarball against its published SHA-256 and make sure it
+/// contains only the expected `starship` binary.
+fn verify_starship_archive(archive: &Path, checksum_file: &Path) -> Result<(), String> {
+    let expected = fs::read_to_string(checksum_file)
+        .map_err(|err| format!("could not read Starship checksum: {err}"))?
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the Starship checksum file is malformed".to_string());
+    }
+    let output = Command::new("sha256sum")
+        .arg(archive)
+        .output()
+        .map_err(|err| format!("could not run sha256sum: {err}"))?;
+    if !output.status.success() {
+        return Err("sha256sum failed".to_string());
+    }
+    let actual = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if actual != expected {
+        return Err("the Starship download failed SHA-256 verification".to_string());
+    }
+    let listing = Command::new("tar")
+        .args(["-tzf"])
+        .arg(archive)
+        .output()
+        .map_err(|err| format!("could not run tar: {err}"))?;
+    if !listing.status.success() {
+        return Err("could not list the Starship archive".to_string());
+    }
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    let mut entries = listing.lines().filter(|line| !line.is_empty());
+    let first = entries.next().unwrap_or("");
+    if !matches!(first, "starship" | "./starship") || entries.next().is_some() {
+        return Err("the Starship archive contains unexpected files".to_string());
+    }
+    Ok(())
+}
+
 /// Download the official Starship release into `~/.local/bin` without
 /// requiring administrator rights.
 pub fn install_starship_local() -> Result<PathBuf, String> {
@@ -451,11 +542,28 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
                 short_error(&output)
             ));
         }
+        let checksum_url = format!("{url}.sha256");
+        let checksum_file = tmp.join("starship.tar.gz.sha256");
+        let output = Command::new(&curl)
+            .args(["-fsSL", "--connect-timeout", "20", "--max-time", "60"])
+            .arg(&checksum_url)
+            .arg("-o")
+            .arg(&checksum_file)
+            .output()
+            .map_err(|err| format!("could not run curl: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "could not download Starship checksum: {}",
+                short_error(&output)
+            ));
+        }
+        verify_starship_archive(&archive, &checksum_file)?;
         let output = Command::new(&tar)
-            .arg("-xzf")
+            .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
             .arg(&archive)
             .arg("-C")
             .arg(&tmp)
+            .arg("starship")
             .output()
             .map_err(|err| format!("could not run tar: {err}"))?;
         if !output.status.success() {
@@ -473,8 +581,11 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
         }
-        let staged = dest.with_file_name(format!(".starship.{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&staged);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staged = dest.with_file_name(format!(".starship.{}.{}.tmp", std::process::id(), nanos));
         let staged_result = (|| -> Result<(), String> {
             fs::copy(&binary, &staged)
                 .map_err(|err| format!("could not write {}: {err}", staged.display()))?;

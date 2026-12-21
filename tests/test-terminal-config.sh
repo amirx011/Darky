@@ -42,6 +42,7 @@ ck "fresh config created" '[ -f "$CFG" ]'
 ck "fresh config theme purple" '[[ "$(cfg_get "$CFG" theme)" == purple ]]'
 ck "fresh config matte 0.88" '[[ "$(cfg_get "$CFG" preset)" == matte && "$(cfg_get "$CFG" opacity)" == 0.88 ]]'
 ck "fresh config typography defaults" '[[ "$(cfg_get "$CFG" fontSize)" == 13 && "$(cfg_get "$CFG" lineHeight)" == 1.2 && "$(cfg_get "$CFG" padding)" == 14 && "$(cfg_get "$CFG" cursorStyle)" == block && "$(cfg_get "$CFG" cursorBlink)" == true ]]'
+ck "fresh config default font follows system" '[[ "$(cfg_get "$CFG" fontFamily)" == monospace ]]'
 ck "fresh config has no backup" '[ ! -f "${CFG}.darky-backup" ]'
 
 # ── existing config: merge and preserve user settings ──
@@ -63,6 +64,7 @@ cp "$CFG" "$TEST_TMP/tc-merge-original.json"
 ck "non-interactive update keeps existing look" '[[ "$(cfg_get "$CFG" preset)" == solid && "$(cfg_get "$CFG" opacity)" == 1.0 ]]'
 ck "non-interactive update changes theme" '[[ "$(cfg_get "$CFG" theme)" == orange ]]'
 ck "existing user settings preserved" '[[ "$(cfg_get "$CFG" fontSize)" == 16 && "$(cfg_get "$CFG" shell)" == /bin/zsh && "$(cfg_get "$CFG" customKey)" == keep-me ]]'
+ck "missing font defaults to system monospace" '[[ "$(cfg_get "$CFG" fontFamily)" == monospace ]]'
 ck "defaults filled for missing keys" '[[ "$(cfg_get "$CFG" lineHeight)" == 1.2 && "$(cfg_get "$CFG" cursorStyle)" == block ]]'
 ck "original config backed up once" 'cmp -s "$CFG.darky-backup" "$TEST_TMP/tc-merge-original.json"'
 
@@ -70,6 +72,16 @@ ck "original config backed up once" 'cmp -s "$CFG.darky-backup" "$TEST_TMP/tc-me
 ck "explicit preset updates look" '[[ "$(cfg_get "$CFG" preset)" == glass && "$(cfg_get "$CFG" opacity)" == 0.8 ]]'
 ck "explicit preset still preserves user settings" '[[ "$(cfg_get "$CFG" fontSize)" == 16 && "$(cfg_get "$CFG" shell)" == /bin/zsh && "$(cfg_get "$CFG" customKey)" == keep-me ]]'
 ck "backup is not overwritten on re-run" 'cmp -s "$CFG.darky-backup" "$TEST_TMP/tc-merge-original.json"'
+
+# explicit font family override is preserved across legacy retheme
+newhome tc-font-override
+CFG="$HOME/.config/darky/config.json"
+mkdir -p "$(dirname "$CFG")"
+printf '{"theme":"blue","fontFamily":"JetBrains Mono"}\n' > "$CFG"
+printf 'theme blue\nfont_family JetBrains Mono\n' > "$HOME/.config/darky/darky.conf"
+"$BIN" __test apply-config purple matte 0.88 0 >/dev/null 2>&1
+ck "explicit font override kept in config" '[[ "$(cfg_get "$CFG" fontFamily)" == "JetBrains Mono" ]]'
+ck "explicit font override kept in darky.conf" 'grep -qx "font_family JetBrains Mono" "$HOME/.config/darky/darky.conf"'
 
 # ── retheme updates theme even without legacy terminals ──
 EMPTY_BIN="$TEST_TMP/empty-bin"
@@ -140,7 +152,7 @@ mkdir -p "$(dirname "$CFG")" "$HOME/.local/bin" "$HOME/.local/share/applications
     "$HOME/.local/share/icons/hicolor/128x128/apps" "$HOME/.local/share/icons/hicolor/512x512/apps"
 printf '{"theme":"original"}\n' > "$CFG.darky-backup"
 printf '{"theme":"green","custom":"drop"}\n' > "$CFG"
-printf '#!/bin/sh\n' > "$HOME/.local/bin/darky"
+printf '#!/bin/sh\n# could not save darky.conf DARKY_TERMINAL_CONFIG\n' > "$HOME/.local/bin/darky"
 chmod +x "$HOME/.local/bin/darky"
 printf '[Desktop Entry]\nExec=darky\n' > "$HOME/.local/share/applications/darky.desktop"
 printf 'png' > "$HOME/.local/share/icons/hicolor/128x128/apps/darky.png"

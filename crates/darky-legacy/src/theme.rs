@@ -31,7 +31,7 @@ pub fn writer_alias(term: &str) -> &str {
     }
 }
 
-pub fn detect_desktop() -> &'static str {
+pub fn detect_desktop() -> String {
     let raw = app::env_nonempty("XDG_CURRENT_DESKTOP")
         .or_else(|| app::env_nonempty("XDG_SESSION_DESKTOP"))
         .or_else(|| app::env_nonempty("DESKTOP_SESSION"))
@@ -62,13 +62,7 @@ pub fn detect_desktop() -> &'static str {
             "budgie"
         } else if !xdg.is_empty() {
             // Return the first colon-separated component for unknown desktops.
-            return Box::leak(
-                xdg.split(':')
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-                    .into_boxed_str(),
-            );
+            return xdg.split(':').next().unwrap_or("").to_string();
         } else if app::env_nonempty("GNOME_DESKTOP_SESSION_ID").is_some() {
             "gnome"
         } else if app::cmd_exists("Hyprland") {
@@ -77,7 +71,7 @@ pub fn detect_desktop() -> &'static str {
             "unknown"
         };
     app::info(&format!("Detected desktop: {desktop}"));
-    desktop
+    desktop.to_string()
 }
 
 pub fn detect_terminals() -> Vec<String> {
@@ -140,7 +134,7 @@ pub fn write_current_theme(name: &str) -> bool {
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
     }
-    std::fs::write(dir.join("current-theme"), format!("{name}\n")).is_ok()
+    app::write_atomic(&dir.join("current-theme"), &format!("{name}\n"))
 }
 
 pub fn base_theme(name: &str) -> String {
@@ -369,7 +363,68 @@ pub fn resolve_theme_name(want: &str) -> Option<String> {
 }
 
 pub fn darky_terminal_config_path() -> PathBuf {
+    for key in ["DARKY_CONFIG", "DARKY_TERMINAL_CONFIG"] {
+        if let Some(explicit) = app::env_nonempty(key) {
+            return PathBuf::from(explicit);
+        }
+    }
     app::darky_config_path()
+}
+
+/// Path of the kitty-style `darky.conf` kept in sync with `config.json`.
+pub fn darky_conf_path() -> PathBuf {
+    if let Some(explicit) = app::env_nonempty("DARKY_CONF") {
+        return PathBuf::from(explicit);
+    }
+    darky_terminal_config_path().with_file_name("darky.conf")
+}
+
+/// Update the appearance keys the legacy CLI changes inside an existing
+/// `darky.conf`, preserving comments, ordering and unrelated keys.
+fn sync_darky_conf(theme: &str, preset: Option<&str>, opacity: Option<f64>, font_family: &str) {
+    let path = darky_conf_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut set_key = |keys: &[&str], key: &str, value: String| {
+        let mut replaced = false;
+        for line in lines.iter_mut() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let current = trimmed.split_whitespace().next().unwrap_or("");
+            if keys.iter().any(|k| current.eq_ignore_ascii_case(k)) {
+                *line = format!("{key} {value}");
+                replaced = true;
+            }
+        }
+        if !replaced {
+            lines.push(format!("{key} {value}"));
+        }
+    };
+    set_key(&["theme", "color_theme"], "theme", theme.to_string());
+    if let Some(preset) = preset {
+        set_key(&["preset"], "preset", preset.to_string());
+    }
+    if let Some(opacity) = opacity {
+        let mut s = format!("{opacity:.2}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+        set_key(&["opacity"], "opacity", s);
+    }
+    set_key(
+        &["font_family", "fontfamily"],
+        "font_family",
+        font_family.to_string(),
+    );
+    let content = format!("{}\n", lines.join("\n"));
+    let _ = app::write_atomic(&path, &content);
 }
 
 pub fn resolve_terminal_preset(s: &str) -> Option<&'static str> {
@@ -426,11 +481,32 @@ pub fn apply_darky_terminal_config(
     }
     let existed = cfg.is_file();
     let mut data: Map<String, Value> = if existed {
-        std::fs::read_to_string(&cfg)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        // Never treat an unreadable or invalid config as empty and overwrite
+        // the user's existing file.
+        let raw = match std::fs::read_to_string(&cfg) {
+            Ok(raw) => raw,
+            Err(err) => {
+                app::warn(&format!("Darky: could not read {}: {err}", cfg.display()));
+                return false;
+            }
+        };
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                app::warn(&format!(
+                    "Darky: {} is not a JSON object — keeping it unchanged.",
+                    cfg.display()
+                ));
+                return false;
+            }
+            Err(err) => {
+                app::warn(&format!(
+                    "Darky: {} contains invalid JSON ({err}) — keeping it unchanged.",
+                    cfg.display()
+                ));
+                return false;
+            }
+        }
     } else {
         Map::new()
     };
@@ -450,6 +526,13 @@ pub fn apply_darky_terminal_config(
     for (k, v) in defaults {
         data.entry(k.to_string()).or_insert(v);
     }
+    let effective_font = data
+        .get("fontFamily")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(font_family)
+        .to_string();
     data.insert("theme".into(), Value::String(pal.key.to_string()));
     if mode == "full" && (preset_chosen || !existed) {
         data.insert("preset".into(), Value::String(preset.to_string()));
@@ -460,6 +543,17 @@ pub fn apply_darky_terminal_config(
         app::warn(&format!("Darky: could not write {}.", cfg.display()));
         return false;
     }
+    let conf_preset = if mode == "full" && (preset_chosen || !existed) {
+        Some(preset)
+    } else {
+        None
+    };
+    let conf_opacity = if mode == "full" && (preset_chosen || !existed) {
+        Some(opacity_val)
+    } else {
+        None
+    };
+    sync_darky_conf(pal.key, conf_preset, conf_opacity, &effective_font);
     if mode == "full" {
         app::success(&format!(
             "Darky config written: {} · {}.",

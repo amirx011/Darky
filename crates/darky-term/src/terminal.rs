@@ -130,6 +130,8 @@ pub struct Terminal {
     pub cursor_shape: CursorShape,
     /// Shape configured by the user; `CSI 0 q` returns to this one.
     pub default_cursor_shape: CursorShape,
+    /// Blink state `CSI 0 q` and resets return to (user config / `CSI ?12`).
+    pub default_cursor_blink: bool,
     pub app_cursor_keys: bool,
     pub app_keypad: bool,
     pub bracketed_paste: bool,
@@ -146,6 +148,12 @@ pub struct Terminal {
     base_fg: Rgb,
     base_bg: Rgb,
     base_cursor: Rgb,
+    /// OSC 10/11/12 overrides, stored separately from the swapped defaults
+    /// so DECSCNM (reverse video) can be toggled without losing them.
+    fg_override: Option<Rgb>,
+    bg_override: Option<Rgb>,
+    cursor_override: Option<Rgb>,
+    reverse_video: bool,
     tab_stops: Vec<bool>,
     last_printed: Option<char>,
     pub light_theme: bool,
@@ -204,6 +212,7 @@ impl Terminal {
             cursor_blink: true,
             cursor_shape: CursorShape::Block,
             default_cursor_shape: CursorShape::Block,
+            default_cursor_blink: true,
             app_cursor_keys: false,
             app_keypad: false,
             bracketed_paste: false,
@@ -220,6 +229,10 @@ impl Terminal {
             base_fg: DEFAULT_FG,
             base_bg: DEFAULT_BG,
             base_cursor: DEFAULT_CURSOR,
+            fg_override: None,
+            bg_override: None,
+            cursor_override: None,
+            reverse_video: false,
             tab_stops: (0..cols).map(|i| i % 8 == 0).collect(),
             last_printed: None,
             light_theme: false,
@@ -258,40 +271,43 @@ impl Terminal {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let pen = self.active_screen().pen;
+        // Newly exposed cells are always blank defaults, never a copy of the
+        // active pen (which would paint bold/colours/hyperlinks onto them).
+        let pen = Pen::default();
         let old_rows = self.rows;
-        if !self.alt_active {
-            if rows < old_rows {
-                let mut excess = old_rows - rows;
-                // Blank lines below the cursor go first.
-                while excess > 0
-                    && self.primary.lines.len() > self.primary.cursor_y + 1
-                    && self.primary.lines.last().is_some_and(line_is_blank)
-                {
-                    self.primary.lines.pop();
-                    excess -= 1;
+        // Keep the primary screen's rows and scrollback consistent even while
+        // the alternate screen is active; otherwise resizing in an alt-screen
+        // app silently loses primary lines or fails to pull history back.
+        if rows < old_rows {
+            let mut excess = old_rows - rows;
+            // Blank lines below the cursor go first.
+            while excess > 0
+                && self.primary.lines.len() > self.primary.cursor_y + 1
+                && self.primary.lines.last().is_some_and(line_is_blank)
+            {
+                self.primary.lines.pop();
+                excess -= 1;
+            }
+            // The rest scrolls off the top into the scrollback.
+            for _ in 0..excess {
+                if self.primary.lines.len() <= 1 {
+                    break;
                 }
-                // The rest scrolls off the top into the scrollback.
-                for _ in 0..excess {
-                    if self.primary.lines.len() <= 1 {
-                        break;
-                    }
-                    let line = self.primary.lines.remove(0);
-                    self.scrollback.push(line);
-                    self.scrolled_lines += 1;
-                    self.primary.cursor_y = self.primary.cursor_y.saturating_sub(1);
-                }
-            } else if rows > old_rows {
-                // Pull history back so the prompt stays at the bottom.
-                for _ in 0..(rows - old_rows) {
-                    let Some(mut line) = self.scrollback.lines.pop_back() else {
-                        break;
-                    };
-                    line.resize(cols, &pen);
-                    self.primary.lines.insert(0, line);
-                    self.primary.cursor_y += 1;
-                    self.scrolled_lines = self.scrolled_lines.saturating_sub(1);
-                }
+                let line = self.primary.lines.remove(0);
+                self.scrollback.push(line);
+                self.scrolled_lines += 1;
+                self.primary.cursor_y = self.primary.cursor_y.saturating_sub(1);
+            }
+        } else if rows > old_rows {
+            // Pull history back so the prompt stays at the bottom.
+            for _ in 0..(rows - old_rows) {
+                let Some(mut line) = self.scrollback.lines.pop_back() else {
+                    break;
+                };
+                line.resize(cols, &pen);
+                self.primary.lines.insert(0, line);
+                self.primary.cursor_y += 1;
+                self.scrolled_lines = self.scrolled_lines.saturating_sub(1);
             }
         }
         self.cols = cols;
@@ -472,8 +488,8 @@ impl Terminal {
         self.take_responses()
     }
 
-    /// Install the app theme's base colours. User OSC overrides are preserved
-    /// only when `reset_overrides` is false.
+    /// Install the app theme's base colours, replacing any OSC 10/11/12 or
+    /// palette overrides set by running programs.
     pub fn set_theme_colors(
         &mut self,
         fg: Rgb,
@@ -486,14 +502,35 @@ impl Terminal {
         self.base_bg = bg;
         self.base_cursor = cursor;
         self.light_theme = light;
-        self.default_fg = fg;
-        self.default_bg = bg;
-        self.cursor_color = cursor;
+        self.fg_override = None;
+        self.bg_override = None;
+        self.cursor_override = None;
         self.base_palette = default_palette();
         for (i, rgb) in palette16.into_iter().enumerate() {
             self.base_palette[i] = rgb;
         }
         self.palette = self.base_palette;
+        self.apply_default_colors();
+    }
+
+    /// Recompute effective default colours from base theme colours, OSC
+    /// overrides and the DECSCNM reverse-video flag.
+    fn apply_default_colors(&mut self) {
+        let fg = self.fg_override.unwrap_or(self.base_fg);
+        let bg = self.bg_override.unwrap_or(self.base_bg);
+        if self.reverse_video {
+            self.default_fg = bg;
+            self.default_bg = fg;
+        } else {
+            self.default_fg = fg;
+            self.default_bg = bg;
+        }
+        self.cursor_color = self.cursor_override.unwrap_or(self.base_cursor);
+    }
+
+    fn mark_colors_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_rows.fill(true);
     }
 
     pub fn set_appearance(
@@ -579,14 +616,20 @@ impl Terminal {
             self.append_combining(ch);
             return;
         }
-        let ch = self.translate_charset(ch);
-        let width = if self.cols < 2 { 1 } else { width.min(2) };
+        let mut ch = self.translate_charset(ch);
+        let cols = self.cols;
+        let (left_m, right_m) = self.horizontal_margins();
+        let region = right_m.saturating_sub(left_m).max(1);
+        // A wide glyph needs two columns inside the active horizontal margins.
+        let mut width = if cols < 2 || region < 2 {
+            1
+        } else {
+            width.min(2)
+        };
         if self.wrap_pending(width) {
             self.do_wrap();
         }
-        let cols = self.cols;
-        let (left_m, right_m) = self.horizontal_margins();
-        let x = self.active_screen().cursor_x;
+        let mut x = self.active_screen().cursor_x;
         if x < left_m || x >= right_m {
             let screen = self.active_screen_mut();
             screen.cursor_x = if x < left_m {
@@ -594,14 +637,21 @@ impl Terminal {
             } else {
                 right_m.saturating_sub(1)
             };
+            x = screen.cursor_x;
         }
-        let x = self.active_screen().cursor_x;
         if width == 2 && x + 2 > right_m {
             if self.auto_wrap {
                 self.do_wrap();
+                x = self.active_screen().cursor_x;
+                if x < left_m || x >= right_m || x + 2 > right_m {
+                    x = left_m;
+                    self.active_screen_mut().cursor_x = x;
+                }
             } else {
-                let screen = self.active_screen_mut();
-                screen.cursor_x = right_m.saturating_sub(2).max(left_m);
+                // Autowrap is off and the glyph cannot fit in the last cell:
+                // blank that cell instead of walking backwards over prior text.
+                ch = ' ';
+                width = 1;
             }
         }
         let x = self.active_screen().cursor_x;
@@ -614,23 +664,23 @@ impl Terminal {
         {
             let screen = self.active_screen_mut();
             let line = &mut screen.lines[y];
-            if x < cols {
+            if x < right_m {
                 let mut cell = Cell::from_pen(&pen);
                 cell.ch = ch;
                 cell.width = width as u8;
                 line.cells[x] = cell;
             }
-            if width == 2 && x + 1 < cols {
+            if width == 2 && x + 1 < right_m {
                 let mut spacer = Cell::from_pen(&pen);
                 spacer.ch = ' ';
                 spacer.width = 0;
                 line.cells[x + 1] = spacer;
             }
             // If we overwrote half of an existing wide cell, clean its other half.
-            if x > 0 && line.cells[x - 1].width == 2 {
+            if x > left_m && line.cells[x - 1].width == 2 {
                 line.cells[x - 1] = Cell::blank(&pen);
             }
-            if x + width < cols
+            if x + width < right_m
                 && line
                     .cells
                     .get(x + width)
@@ -770,14 +820,15 @@ impl Terminal {
         let y = self.active_screen().cursor_y;
         let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
         let top = self.active_screen().scroll_top.min(bottom);
+        let s = self.active_screen_mut();
+        s.wrap_next = false;
         if y == bottom {
             self.scroll_up(1);
         } else if y + 1 < self.rows {
             self.active_screen_mut().cursor_y = y + 1;
-        } else {
-            let s = self.active_screen_mut();
-            s.cursor_y = bottom;
         }
+        // Otherwise the cursor is below the scroll region on the last row:
+        // leave it there instead of jumping up to the region's bottom.
         let _ = top;
     }
 
@@ -884,17 +935,18 @@ impl Terminal {
     }
 
     fn tab_forward(&mut self, count: usize) {
-        let cols = self.cols;
-        let mut x = self.active_screen().cursor_x;
+        let (left, right) = self.horizontal_margins();
+        let last = right.saturating_sub(1).max(left);
+        let mut x = self.active_screen().cursor_x.clamp(left, last);
         for _ in 0..count {
-            let mut next = cols.saturating_sub(1);
-            for i in (x + 1)..cols {
+            let mut next = last;
+            for i in (x + 1)..right {
                 if self.tab_stops.get(i).copied().unwrap_or(false) {
                     next = i;
                     break;
                 }
             }
-            if next == x && x >= cols.saturating_sub(1) {
+            if next == x && x >= last {
                 break;
             }
             x = next;
@@ -905,10 +957,12 @@ impl Terminal {
     }
 
     fn tab_backward(&mut self, count: usize) {
-        let mut x = self.active_screen().cursor_x;
+        let (left, right) = self.horizontal_margins();
+        let last = right.saturating_sub(1).max(left);
+        let mut x = self.active_screen().cursor_x.clamp(left, last);
         for _ in 0..count {
-            let mut prev = 0;
-            for i in (0..x).rev() {
+            let mut prev = left;
+            for i in (left..x).rev() {
                 if self.tab_stops.get(i).copied().unwrap_or(false) {
                     prev = i;
                     break;
@@ -1036,11 +1090,17 @@ impl Terminal {
         let cols = self.cols;
         let start = start.min(cols);
         let end = end_exclusive.min(cols);
+        if start >= end {
+            return;
+        }
         let pen = self.erase_pen();
         let screen = self.active_screen_mut();
         if let Some(line) = screen.lines.get_mut(y) {
             for cell in &mut line.cells[start..end] {
                 *cell = Cell::blank(&pen);
+            }
+            if start == 0 && end >= cols {
+                line.wrapped = false;
             }
             normalize_wide(line, &pen);
         }
@@ -1193,7 +1253,7 @@ impl Terminal {
         self.insert_mode = false;
         self.newline_mode = false;
         self.cursor_visible = true;
-        self.cursor_blink = true;
+        self.cursor_blink = self.default_cursor_blink;
         self.cursor_shape = self.default_cursor_shape;
         self.app_cursor_keys = false;
         self.app_keypad = false;
@@ -1211,6 +1271,10 @@ impl Terminal {
         self.prompt_markers.clear();
         self.shell_marks.clear();
         self.current_hyperlink = None;
+        self.reverse_video = false;
+        self.fg_override = None;
+        self.bg_override = None;
+        self.cursor_override = None;
         self.default_fg = self.base_fg;
         self.default_bg = self.base_bg;
         self.cursor_color = self.base_cursor;
@@ -1229,6 +1293,7 @@ impl Terminal {
         self.app_cursor_keys = false;
         self.app_keypad = false;
         self.cursor_visible = true;
+        self.cursor_blink = self.default_cursor_blink;
         self.cursor_shape = self.default_cursor_shape;
         self.kitty_keyboard = KittyKeyboardState::default();
         self.mouse_mode = MouseMode::Off;
@@ -1600,7 +1665,7 @@ impl Terminal {
                 match style {
                     0 => {
                         self.cursor_shape = self.default_cursor_shape;
-                        self.cursor_blink = true;
+                        self.cursor_blink = self.default_cursor_blink;
                     }
                     1 => {
                         self.cursor_shape = CursorShape::Block;
@@ -1865,16 +1930,10 @@ impl Terminal {
         match mode {
             1 => self.app_cursor_keys = on,
             5 => {
-                // DECSCNM reverse video swaps the default fg/bg colours.
-                if on {
-                    self.default_fg = self.base_bg;
-                    self.default_bg = self.base_fg;
-                } else {
-                    self.default_fg = self.base_fg;
-                    self.default_bg = self.base_bg;
-                }
-                self.dirty = true;
-                self.dirty_rows.fill(true);
+                // DECSCNM reverse video swaps the effective default fg/bg.
+                self.reverse_video = on;
+                self.apply_default_colors();
+                self.mark_colors_dirty();
             }
             6 => {
                 let left = self.horizontal_margins().0;
@@ -1892,7 +1951,10 @@ impl Terminal {
                     self.right_margin = self.cols;
                 }
             }
-            12 => self.cursor_blink = on,
+            12 => {
+                self.cursor_blink = on;
+                self.default_cursor_blink = on;
+            }
             25 => self.cursor_visible = on,
             47 => {
                 if on {
@@ -2159,10 +2221,23 @@ impl Terminal {
                         }
                     }
                 }
+                self.mark_colors_dirty();
             }
-            "110" => self.default_fg = self.base_fg,
-            "111" => self.default_bg = self.base_bg,
-            "112" => self.cursor_color = self.base_cursor,
+            "110" => {
+                self.fg_override = None;
+                self.apply_default_colors();
+                self.mark_colors_dirty();
+            }
+            "111" => {
+                self.bg_override = None;
+                self.apply_default_colors();
+                self.mark_colors_dirty();
+            }
+            "112" => {
+                self.cursor_override = None;
+                self.apply_default_colors();
+                self.mark_colors_dirty();
+            }
             "133" => {
                 // Shell integration markers: mark prompt rows for the UI.
                 let marker = rest.chars().next().unwrap_or(' ');
@@ -2198,7 +2273,9 @@ impl Terminal {
                     let rgb = self.default_fg;
                     self.push_response(format!("\x1b]10;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.default_fg = rgb;
+                    self.fg_override = Some(rgb);
+                    self.apply_default_colors();
+                    self.mark_colors_dirty();
                 }
             }
             "11" => {
@@ -2206,7 +2283,9 @@ impl Terminal {
                     let rgb = self.default_bg;
                     self.push_response(format!("\x1b]11;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.default_bg = rgb;
+                    self.bg_override = Some(rgb);
+                    self.apply_default_colors();
+                    self.mark_colors_dirty();
                 }
             }
             "12" => {
@@ -2214,7 +2293,9 @@ impl Terminal {
                     let rgb = self.cursor_color;
                     self.push_response(format!("\x1b]12;{}\x1b\\", format_rgb_osc(rgb)).as_bytes());
                 } else if let Some(rgb) = parse_osc_color(rest) {
-                    self.cursor_color = rgb;
+                    self.cursor_override = Some(rgb);
+                    self.apply_default_colors();
+                    self.mark_colors_dirty();
                 }
             }
             _ => {}
@@ -2223,6 +2304,7 @@ impl Terminal {
 
     fn handle_osc_palette(&mut self, rest: &str) {
         let mut out = String::new();
+        let mut changed = false;
         let mut parts = rest.split(';');
         while let Some(idx_str) = parts.next() {
             let Ok(idx) = idx_str.parse::<usize>() else {
@@ -2242,10 +2324,14 @@ impl Terminal {
                 ));
             } else if let Some(rgb) = parse_osc_color(spec) {
                 self.palette[idx] = rgb;
+                changed = true;
             }
         }
         if !out.is_empty() {
             self.push_response(out.as_bytes());
+        }
+        if changed {
+            self.mark_colors_dirty();
         }
     }
 
@@ -2334,7 +2420,23 @@ impl Terminal {
                     _ => {}
                 }
             }
+            // Functional keys (arrows, Home/End, Insert/Delete/PgUp/PgDn,
+            // F1..F12) keep their legacy CSI/SS3 encodings under the Kitty
+            // protocol, with modifier/event subparameters instead of CSI-u.
+            if let Some(seq) = encode_kitty_special(input, flags, self.app_cursor_keys) {
+                return seq;
+            }
             return encode_kitty_key(input, flags);
+        }
+        // Application keypad mode (DECKPAM) only affects unmodified keypad
+        // keys in legacy mode.
+        if input.keypad && self.app_keypad && input.mods == 0 {
+            if let Some(seq) = app_keypad_sequence(input) {
+                return seq;
+            }
+            if let Some(seq) = legacy_special(input.code, true, 0) {
+                return seq;
+            }
         }
         if let Some(text) = &input.text {
             if !text.is_empty() && !(input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT) != 0) {
@@ -2567,7 +2669,9 @@ fn parse_params(raw: &[u8]) -> Vec<Vec<u16>> {
             let v = if part.is_empty() {
                 0
             } else {
-                part.parse::<u32>().unwrap_or(0).min(u16::MAX as u32) as u16
+                part.parse::<u64>()
+                    .map(|value| value.min(u16::MAX as u64) as u16)
+                    .unwrap_or(0)
             };
             vals.push(v);
         }
@@ -2577,6 +2681,7 @@ fn parse_params(raw: &[u8]) -> Vec<Vec<u16>> {
 }
 
 fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<(Color, usize)> {
+    let channel = |value: u16| (value <= 255).then_some(value as u8);
     let group = groups.get(index)?;
     let mode = group.get(1).copied();
     if let Some(mode) = mode {
@@ -2584,20 +2689,20 @@ fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<
             2 => {
                 if group.len() >= 6 {
                     return Some((
-                        Color::Rgb(group[3] as u8, group[4] as u8, group[5] as u8),
+                        Color::Rgb(channel(group[3])?, channel(group[4])?, channel(group[5])?),
                         0,
                     ));
                 }
                 if group.len() >= 5 {
                     return Some((
-                        Color::Rgb(group[2] as u8, group[3] as u8, group[4] as u8),
+                        Color::Rgb(channel(group[2])?, channel(group[3])?, channel(group[4])?),
                         0,
                     ));
                 }
             }
             5 => {
                 if let Some(v) = group.get(2) {
-                    return Some((Color::Indexed(*v as u8), 0));
+                    return Some((Color::Indexed(channel(*v)?), 0));
                 }
             }
             _ => {}
@@ -2607,13 +2712,13 @@ fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<
     let mode = groups.get(index + 1)?.first().copied()?;
     match mode {
         5 => {
-            let idx = groups.get(index + 2)?.first().copied()? as u8;
+            let idx = channel(groups.get(index + 2)?.first().copied()?)?;
             Some((Color::Indexed(idx), 2))
         }
         2 => {
-            let r = groups.get(index + 2)?.first().copied()? as u8;
-            let g = groups.get(index + 3)?.first().copied()? as u8;
-            let b = groups.get(index + 4)?.first().copied()? as u8;
+            let r = channel(groups.get(index + 2)?.first().copied()?)?;
+            let g = channel(groups.get(index + 3)?.first().copied()?)?;
+            let b = channel(groups.get(index + 4)?.first().copied()?)?;
             Some((Color::Rgb(r, g, b), 4))
         }
         _ => None,
@@ -2638,6 +2743,95 @@ fn is_special_key(code: u32) -> bool {
             | KITTY_KEY_HOME
             | KITTY_KEY_END
     ) || (57364..=57375).contains(&code)
+}
+
+/// Legacy-compatible encoding for functional keys under the Kitty keyboard
+/// protocol: CSI/SS3 sequences with `;modifier:event` subparameters.
+fn encode_kitty_special(input: &KeyInput, flags: u8, app_cursor: bool) -> Option<Vec<u8>> {
+    let code = input.code;
+    let tilde = match code {
+        KITTY_KEY_INSERT => Some(2),
+        KITTY_KEY_DELETE => Some(3),
+        KITTY_KEY_PAGE_UP => Some(5),
+        KITTY_KEY_PAGE_DOWN => Some(6),
+        57368 => Some(15),
+        57369 => Some(17),
+        57370 => Some(18),
+        57371 => Some(19),
+        57372 => Some(20),
+        57373 => Some(21),
+        57374 => Some(23),
+        57375 => Some(24),
+        _ => None,
+    };
+    let final_byte = match code {
+        57364 => Some(b'P'),
+        57365 => Some(b'Q'),
+        57366 => Some(b'R'),
+        57367 => Some(b'S'),
+        KITTY_KEY_UP => Some(b'A'),
+        KITTY_KEY_DOWN => Some(b'B'),
+        KITTY_KEY_RIGHT => Some(b'C'),
+        KITTY_KEY_LEFT => Some(b'D'),
+        KITTY_KEY_HOME => Some(b'H'),
+        KITTY_KEY_END => Some(b'F'),
+        _ => None,
+    };
+    if tilde.is_none() && final_byte.is_none() {
+        return None;
+    }
+    let modifier = 1 + input.mods as u16;
+    let report_events = flags & KITTY_KB_REPORT_EVENTS != 0;
+    let event = match input.event_type {
+        KeyEventType::Press => 1,
+        KeyEventType::Repeat => 2,
+        KeyEventType::Release => 3,
+    };
+    let mut suffix = String::new();
+    if input.mods != 0 || report_events {
+        suffix.push(';');
+        suffix.push_str(&modifier.to_string());
+        if report_events {
+            suffix.push(':');
+            suffix.push_str(&event.to_string());
+        }
+    }
+    if let Some(number) = tilde {
+        return Some(format!("\x1b[{number}{suffix}~").into_bytes());
+    }
+    let final_byte = final_byte?;
+    let is_function_key = (57364..=57367).contains(&code);
+    if !suffix.is_empty() {
+        let mut out = format!("\x1b[1{suffix}").into_bytes();
+        out.push(final_byte);
+        Some(out)
+    } else if app_cursor || is_function_key {
+        Some(vec![0x1b, b'O', final_byte])
+    } else {
+        Some(vec![0x1b, b'[', final_byte])
+    }
+}
+
+/// SS3 sequences for numeric/operator keypad keys in application keypad mode.
+fn app_keypad_sequence(input: &KeyInput) -> Option<Vec<u8>> {
+    if input.code == KITTY_KEY_ENTER {
+        return Some(b"\x1bOM".to_vec());
+    }
+    let ch = match input.code {
+        48..=57 => char::from_u32(input.code)?,
+        _ => input.text.as_deref()?.chars().next()?,
+    };
+    let byte = match ch {
+        '0'..='9' => b'p' + (ch as u8 - b'0'),
+        '.' => b'n',
+        '/' => b'o',
+        '*' => b'j',
+        '-' => b'm',
+        '+' => b'k',
+        '\r' | '\n' => b'M',
+        _ => return None,
+    };
+    Some(vec![0x1b, b'O', byte])
 }
 
 fn encode_kitty_key(input: &KeyInput, flags: u8) -> Vec<u8> {

@@ -10,10 +10,10 @@ permissive licence (MIT / Apache-2.0 / BSD / ISC / Zlib / BSL-1.0 / Unicode).
 
 ```text
 darky-app     winit event loop, tab groups + split panes, overlays, settings,
-              selection, input encoding, search, command palette, session
+              selection, input encoding, search, command palette
 darky-term    Transport-agnostic VT emulator: bytes -> styled cell grid
 darky-render  wgpu + glyphon: scene -> GPU, theme presets, renderer
-darky-core    PTY sessions, config and session file handling
+darky-core    PTY sessions and config file handling (config.json + darky.conf)
 darky-legacy  Original theme installer (kept for the classic look setup)
 ```
 
@@ -104,7 +104,7 @@ resulting change is persisted with the debounced config writer.
   Aurorae assets on Plasma, tinted system icon theme on GTK/GNOME; Breeze
   vector geometry is the fallback). The
   toolbar (`toolbar_h`, slightly lighter) carries the tab strip, new-tab
-  button and settings toggle. `Layout::topbar_h` is their sum and both the
+  button, split-right/split-down buttons and settings toggle. `Layout::topbar_h` is their sum and both the
   terminal and the settings panel start below it.
 - **Settings overlays.** The panel body scrolls at 96 px per wheel notch
   (scaled by DPI), or 1:1 with pixel deltas, under a fixed header. Theme and
@@ -122,13 +122,6 @@ resulting change is persisted with the debounced config writer.
   Closing a pane collapses its split node; closing the last pane closes the
   group. The active pane per group is remembered so switching tabs restores
   focus, and the tab title/path tooltip follow the active pane's directory.
-- **Session restore** (`restoreSession`, default off, also toggled in Settings)
-  serializes groups, panes (cwd/title), active indices and split trees to
-  `~/.config/darky/session.json` atomically (tmp + rename); an empty tab list
-  or disabled setting removes the snapshot.
-  Restore validates the snapshot first (existing directories, ≤32 panes,
-  split tree covers every pane exactly once else falls back to a chain) and
-  never half-restores a corrupt file.
 - **Scrollback search** is an overlay computed from the emulator's
   `searchable_lines()` with a compiled `regex` (escaped for plain search). It
   scans newest-to-oldest, keeps the 500 most recent matches and returns them
@@ -157,6 +150,15 @@ resulting change is persisted with the debounced config writer.
   `DragDropped` (or a late `DataTransferReceived` after an already-recorded
   drop), and `DragLeft`/`DragEntered` clear stale pending data. `winit` is
   pinned to `=0.31.0-beta.5` for this DnD API.
+- **Startup banner is opt-in** (`showBanner` / `show_banner`, default
+  `false`, also toggled in Settings): when enabled, a new tab runs
+  `fastfetch --config ~/.config/fastfetch/config-startup.jsonc` in its PTY;
+  the legacy installer removes old shell-rc auto-run lines instead of adding
+  them.
+- **Human-editable config:** `~/.config/darky/darky.conf` is a commented
+  kitty-style mirror of `config.json` created on first launch. It is parsed
+  with `Config::apply_conf` on top of the JSON values and rewritten with
+  `Config::to_conf` when settings change; both files are polled for edits.
 - **OSC 52 clipboard writes are opt-in** (`allowOsc52`, default `false`):
   the emulator records the requested text, and the app only writes it to the
   system clipboard when the setting is enabled.
@@ -178,8 +180,7 @@ keyed by content, Kitty below-text placements, real XTGETTCAP replies, DECSLRM
 margins, config hot reload, OSC 133 prompt navigation and output selection.
 
 P2 (done): scrollback search, split panes, OSC 8 + auto URL click, command
-palette, font zoom, drag and drop, unsafe paste guard, configurable keybindings,
-session restore.
+palette, font zoom, drag and drop, unsafe paste guard, configurable keybindings.
 
 P3 (next): `darky-layout` (node tree, flex-like + absolute + scroll) and
 porting `ui.rs` off hand-written coordinates.

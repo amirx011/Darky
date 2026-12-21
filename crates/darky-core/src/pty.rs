@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ pub enum PtyEvent {
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: SyncSender<Vec<u8>>,
+    writer: Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     pid: Option<u32>,
     reaped: bool,
@@ -142,7 +142,9 @@ impl PtyManager {
         let pid = child.process_id();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let (writer_tx, writer_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        // Unbounded queue: the UI thread must never block on a stalled shell,
+        // and typed input or terminal protocol replies must never be dropped.
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-writer-{id}"))
             .spawn(move || {
@@ -220,8 +222,17 @@ impl PtyManager {
         let mut sessions = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
         let session = sessions.get_mut(&id).ok_or("unknown terminal session")?;
         if let Some(pid) = session.pid {
-            if let Some(path) = read_session_cwd(pid) {
-                session.last_cwd = path;
+            // Reap first so a reused PID can never leak an unrelated cwd.
+            match session.child.try_wait() {
+                Ok(Some(_)) => {
+                    session.reaped = true;
+                    session.pid = None;
+                }
+                _ => {
+                    if let Some(path) = read_session_cwd(pid) {
+                        session.last_cwd = path;
+                    }
+                }
             }
         }
         Ok(session.last_cwd.to_string_lossy().into_owned())
@@ -239,8 +250,8 @@ impl PtyManager {
         let session = sessions.get(&id).ok_or("unknown terminal session")?;
         session
             .writer
-            .try_send(data.to_vec())
-            .map_err(|err| format!("could not write to terminal: {err}"))
+            .send(data.to_vec())
+            .map_err(|_| "could not write to terminal: session closed".to_string())
     }
 
     pub fn resize(

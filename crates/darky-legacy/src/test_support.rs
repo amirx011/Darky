@@ -5,7 +5,6 @@
 //! building blocks and writers so the tests can assert on each step without
 //! driving an interactive install.
 
-use crate::app;
 use crate::extras;
 use crate::font;
 use crate::hypr;
@@ -175,6 +174,13 @@ pub fn dispatch(args: &[String]) -> i32 {
                 1
             }
         }
+        "restore-theme-only" => {
+            if state::restore_theme_only() {
+                0
+            } else {
+                1
+            }
+        }
         "theme-writer" => {
             let Some(name) = rest.first().map(String::as_str) else {
                 return 2;
@@ -276,8 +282,7 @@ pub fn dispatch(args: &[String]) -> i32 {
             let preset = rest[1].as_str();
             let opacity = rest[2].as_str();
             let chosen = rest[3] == "1";
-            let font = app::env_nonempty("DARKY_FONT_FAMILY")
-                .unwrap_or_else(|| "JetBrains Mono".to_string());
+            let font = font::detect_font_family();
             if theme::apply_darky_terminal_config("full", &pal, preset, opacity, chosen, &font) {
                 0
             } else {

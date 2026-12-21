@@ -10,6 +10,9 @@ const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024; // one RGBA image
 const MAX_TOTAL_BYTES: usize = 320 * 1024 * 1024; // all images in one terminal
 const MAX_PAYLOAD_B64: usize = 180 * 1024 * 1024; // chunked transfer in flight
 const MAX_PLACEMENTS: usize = 1024; // per terminal, oldest evicted first
+const MAX_IMAGES: usize = 512; // bounded image table (tiny 1×1 images)
+const MAX_CONTROL_BYTES: usize = 4096; // APC control section before ';'
+const MAX_CONTROL_ENTRIES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Image {
@@ -59,6 +62,8 @@ pub struct KittyGraphics {
     next_image_id: u32,
     next_generation: u64,
     pub images: HashMap<u32, Image>,
+    /// Running sum of `pixels.len()` across `images` (avoids O(n) scans).
+    total_bytes: usize,
     pub placements: Vec<Placement>,
     chunk: Option<ChunkState>,
     /// Set after a fatal chunk error; further chunks are ignored until `m=0`.
@@ -74,9 +79,16 @@ impl KittyGraphics {
 
     pub fn clear(&mut self) {
         self.images.clear();
+        self.total_bytes = 0;
         self.placements.clear();
         self.chunk = None;
         self.chunk_aborted = false;
+    }
+
+    fn remove_image(&mut self, id: u32) {
+        if let Some(image) = self.images.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(image.pixels.len());
+        }
     }
 
     fn next_image_id(&mut self) -> u32 {
@@ -126,15 +138,36 @@ impl KittyGraphics {
             Some(idx) => (&body[..idx], &body[idx + 1..]),
             None => (body, &[][..]),
         };
+        if control_bytes.len() > MAX_CONTROL_BYTES {
+            let quiet = control_text_quiet(control_bytes);
+            let more = control_text_more(control_bytes);
+            if more {
+                self.chunk_aborted = true;
+            }
+            self.reply(None, quiet, false, "EFBIG:control too large");
+            return None;
+        }
         let control_text = String::from_utf8_lossy(control_bytes);
-        let control: Vec<(String, String)> = control_text
-            .split(',')
-            .filter(|part| !part.is_empty())
-            .filter_map(|part| {
-                let (k, v) = part.split_once('=')?;
-                Some((k.trim().to_string(), v.trim().to_string()))
-            })
-            .collect();
+        let mut control: Vec<(String, String)> = Vec::new();
+        for part in control_text.split(',').filter(|part| !part.is_empty()) {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            if control.len() >= MAX_CONTROL_ENTRIES {
+                let quiet = control_value(&control, "q")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(0);
+                let more = control_value(&control, "m")
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .is_some_and(|v| v == 1);
+                if more {
+                    self.chunk_aborted = true;
+                }
+                self.reply(None, quiet, false, "EINVAL:too many control keys");
+                return None;
+            }
+            control.push((k.trim().to_string(), v.trim().to_string()));
+        }
         let quiet = control
             .iter()
             .find(|(k, _)| k == "q")
@@ -214,12 +247,7 @@ impl KittyGraphics {
         };
         let payload = state.payload;
 
-        let get = |key: &str| -> Option<&str> {
-            control
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-        };
+        let get = |key: &str| -> Option<&str> { control_value(&control, key) };
         let action = get("a").unwrap_or("t");
         let format = get("f").and_then(|v| v.parse::<u32>().ok()).unwrap_or(32);
         let transmit = get("t").unwrap_or("d");
@@ -273,17 +301,22 @@ impl KittyGraphics {
                 } else {
                     self.next_image_id()
                 };
-                let used: usize = self
+                let existing = self
                     .images
-                    .iter()
-                    .filter(|(k, _)| **k != id)
-                    .map(|(_, img)| img.pixels.len())
-                    .sum();
+                    .get(&id)
+                    .map(|img| img.pixels.len())
+                    .unwrap_or(0);
+                let used = self.total_bytes.saturating_sub(existing);
+                if self.images.len() >= MAX_IMAGES && !self.images.contains_key(&id) {
+                    self.reply(Some(id), quiet, false, "ENOSPC:too many images");
+                    return None;
+                }
                 if used.saturating_add(pixels.len()) > MAX_TOTAL_BYTES {
                     self.reply(Some(id), quiet, false, "ENOSPC:image quota exceeded");
                     return None;
                 }
                 self.next_generation += 1;
+                self.total_bytes = used.saturating_add(pixels.len());
                 self.images.insert(
                     id,
                     Image {
@@ -356,7 +389,7 @@ impl KittyGraphics {
                         self.placements.retain(|p| p.image_id != image_id);
                     }
                     "I" => {
-                        self.images.remove(&image_id);
+                        self.remove_image(image_id);
                         self.placements.retain(|p| p.image_id != image_id);
                     }
                     "p" | "P" => {
@@ -375,7 +408,7 @@ impl KittyGraphics {
                             && image_id != 0
                             && !self.placements.iter().any(|p| p.image_id == image_id)
                         {
-                            self.images.remove(&image_id);
+                            self.remove_image(image_id);
                         }
                     }
                     "c" | "C" => {
@@ -474,6 +507,31 @@ impl KittyGraphics {
         });
         (effective_cols, effective_rows)
     }
+}
+
+fn control_value<'a>(control: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    control
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn control_text_quiet(bytes: &[u8]) -> u8 {
+    let text = String::from_utf8_lossy(bytes);
+    text.split(',')
+        .filter_map(|part| part.split_once('='))
+        .find(|(k, _)| k.trim() == "q")
+        .and_then(|(_, v)| v.trim().parse::<u8>().ok())
+        .unwrap_or(0)
+}
+
+fn control_text_more(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.split(',')
+        .filter_map(|part| part.split_once('='))
+        .find(|(k, _)| k.trim() == "m")
+        .and_then(|(_, v)| v.trim().parse::<u8>().ok())
+        .is_some_and(|v| v == 1)
 }
 
 fn decode_raw(

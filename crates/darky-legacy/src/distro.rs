@@ -273,9 +273,12 @@ pub fn detect_distro() -> Result<String, String> {
 
 fn dnf_cmd() -> String {
     // Mirrors install.sh: dnf keeps a preset DNF_CMD; tdnf/microdnf fallbacks
-    // replace it. Unset DNF_CMD falls back to dnf for the uninstall pathway.
+    // replace it. Only known package-manager names are accepted so the
+    // environment cannot make sudo run an arbitrary executable.
+    let env = app::env_nonempty("DNF_CMD")
+        .filter(|value| matches!(value.as_str(), "dnf" | "tdnf" | "microdnf"));
     if app::cmd_exists("dnf") {
-        return app::env_nonempty("DNF_CMD").unwrap_or_else(|| "dnf".to_string());
+        return env.unwrap_or_else(|| "dnf".to_string());
     }
     if app::cmd_exists("tdnf") {
         return "tdnf".to_string();
@@ -283,7 +286,12 @@ fn dnf_cmd() -> String {
     if app::cmd_exists("microdnf") {
         return "microdnf".to_string();
     }
-    app::env_nonempty("DNF_CMD").unwrap_or_else(|| "dnf".to_string())
+    env.unwrap_or_else(|| "dnf".to_string())
+}
+
+/// The temporary checkout created by this run, if any.
+pub fn cloned_dir() -> Option<&'static std::path::PathBuf> {
+    CLONE_DIR.get()
 }
 
 /// Translate an upstream package name for a distro (Gentoo atoms).

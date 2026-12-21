@@ -49,13 +49,13 @@ Darky 0.4 is a packaged native Linux app:
 
 - Custom WGSL renderer using `wgpu` 30 with a `glyphon` text pass
 - Crisp hinted text on a pixel-snapped grid with medium-weight (500) glyphs;
-  the UI font automatically prefers Inter, Adwaita Sans, Noto Sans, Cantarell
-  or Open Sans when installed
+  the UI font follows the system sans-serif font (resolved through fontconfig,
+  with Inter, Adwaita Sans, Noto Sans, Cantarell and Open Sans fallbacks)
 - Offscreen sRGB render target composited to the window with opacity and
   rounded corners; glass, matte and solid surface looks
-- Selectable monospace families: `JetBrainsMono Nerd Font`, `JetBrains Mono`
-  or the system monospace family, sizes 10–22 px, line height 1.00–1.60 and
-  padding 0–28 px
+- Selectable monospace families: system monospace (default, resolved through
+  fontconfig), `JetBrainsMono Nerd Font` or `JetBrains Mono`; sizes 10–22 px,
+  line height 1.00–1.60 and padding 0–28 px
 - Wayland and X11 windowing through `winit`, IME support for Persian and CJK
 - Block, bar and underline cursors with optional blinking; DECSCUSR supported
 
@@ -94,8 +94,9 @@ Darky 0.4 is a packaged native Linux app:
 ### App interface
 
 - Window opens at 980×620, minimum 640×400, frameless two-row top bar: a
-  page-coloured title bar with the bat mark (no wordmark), drag and window
-  controls, and a slightly lighter toolbar for tabs, new-tab and settings
+  page-coloured title bar with the bat mark (no wordmark), the active pane's
+  working directory, drag and window controls, and a slightly lighter toolbar
+  for tabs, new-tab, split buttons and settings
 - Tabs show the current directory basename; hovering shows the full path;
   middle-click closes a tab
 - Window controls match the active desktop: on KDE they follow the window
@@ -105,12 +106,14 @@ Darky 0.4 is a packaged native Linux app:
   icons fall back to Breeze-style vector controls with circular hover states,
   chevron minimize/maximize, a diamond restore glyph and Breeze red close
   hover. Drag to move and double-click the title bar to maximize
-- Settings panel (`Ctrl+,`) with an appearance mode switch (Light / Dark /
-  Follow system), a colour-theme dropdown (six colour families with resolved
-  swatches), surface presets, opacity, typography (font family selector), a
-  shell selector (with a permission prompt and package-manager install for
-  missing bash/zsh/fish), a Starship theme dropdown and a link to the archived
-  desktop edition; native sliders, elided labels and fast wheel scrolling.
+- Settings panel (`Ctrl+,`) organised into three tabs with a fixed header and
+  tab bar — **Appearance** (mode switch, colour-theme dropdown with resolved
+  swatches, surface presets, opacity), **Terminal** (typography: font family,
+  size, line height and padding; shell selector with a permission prompt and
+  package-manager install for missing bash/zsh/fish; Starship theme dropdown;
+  Startup banner toggle) and **General** (reset to defaults, link to the
+  archived desktop edition) — with card layout, native sliders, elided labels
+  and fast wheel scrolling.
 - Selection anchored to absolute lines (survives scrolling and new output),
   theme selection colours, double-click word and triple-click line selection,
   shift-click extend, plus copy/paste and a clipboard bridge with Wayland
@@ -119,9 +122,11 @@ Darky 0.4 is a packaged native Linux app:
   GPU quad layer, case-sensitive toggle (`Ctrl+F` or the clickable `Aa`
   button), regex toggle (`Alt+R` or `.*`), match counter, `Enter` /
   `Shift+Enter` to step; `Ctrl+V` pastes into the search or palette field
-- Split panes: each tab can be split into a nested tree of columns/rows
-  panes, each with its own PTY and working directory; click a pane or use
-  `Ctrl+Alt+Arrow` to focus, drag the divider to resize
+- Split panes: split buttons sit next to the new-tab button in the toolbar;
+  each tab can be split into a nested tree of columns/rows panes, each with
+  its own PTY and working directory; click a pane or use `Ctrl+Alt+Arrow` to
+  focus, drag the divider to resize, and close a pane with its corner × button
+  (or `Ctrl+Shift+W` / the command palette)
 - Clickable links: OSC 8 hyperlinks and automatically detected URLs
   (`https://`, `http://`, `file://`, `mailto:`, `www.`) across soft-wrapped
   lines; holding `Ctrl` shows a pointer cursor and `Ctrl+click` opens the URL
@@ -139,15 +144,18 @@ Darky 0.4 is a packaged native Linux app:
 - Unsafe-paste guard: when bracketed paste is off, multi-line or sensitive
   pastes (`sudo`, `rm -rf`, `mkfs`, `dd if=`, …) ask for confirmation before
   sending anything; disable with `confirmPaste: false`
-- Session restore (off by default): tab groups, split layout and pane working
-  directories are saved to `~/.config/darky/session.json` and restored on the
-  next launch when `restoreSession: true` is enabled (also toggled in Settings)
 - Configurable keybindings: every shortcut in the table below can be remapped
-  through the `keybindings` object in `config.json`
-- Optional `closeOnExit` setting closes a tab when its shell exits and quits
-  when the last tab is gone
-- `config.json` is polled for changes (edits or `darky-theme`) and applied to
-  every tab, pane and overlay without restarting the window
+  through the `keybindings` object in `config.json` or `keybinding` lines in
+  `darky.conf`
+- `closeOnExit` (default `true`) closes a tab/pane when its shell exits and
+  quits when the last one is gone; set it to `false` to keep the window open
+  on the "process exited" message
+- `config.json` and the kitty-style `darky.conf` are polled for changes
+  (edits or `darky-theme`) and applied to every tab, pane and overlay without
+  restarting the window
+- Startup banner is opt-in: the fastfetch bat banner is no longer run by your
+  shell on every open; enable **Startup banner** in Settings (`showBanner` /
+  `show_banner`) to print it in each new tab
 - English by default, LTR; switches to Persian RTL only when the system locale
   starts with `fa` (`fa`, `fa-IR`, `fa_IR`, …)
 
@@ -321,7 +329,11 @@ runs the selected action.
 
 ![Settings panel](docs/screenshots/settings.png)
 
-- **Appearance mode** — three segmented buttons at the top of settings:
+The panel is split into three tabs under a fixed header (`Settings` + close
+button): **Appearance**, **Terminal** and **General**. Only the tab body
+scrolls; the header and tab bar stay put.
+
+- **Appearance mode** — three segmented buttons in the Appearance tab:
   Light, Dark and Follow system (the fresh-install default). The mode decides
   brightness only; it is independent of the colour theme. Follow system
   queries the desktop's colour-scheme preference through the XDG portal
@@ -333,11 +345,14 @@ runs the selected action.
   Green, Teal and Rose). The selected family is resolved to its dark or
   `-light` table for the current mode (12 themes total), and each row
   previews background, accent, secondary and foreground swatches for that
-  brightness. Darker legacy-inspired backgrounds are the default.
+  brightness. Dark themes use a near-black background with a subtle tint of
+  the selected colour family; light themes keep their light backgrounds.
 - **Surface** — Glass (80% opaque), Matte glass (88%, default), Solid (100%);
   the opacity slider creates a custom look between presets.
-- **Typography** — JetBrainsMono Nerd Font (default), JetBrains Mono or
-  system monospace. Size 10–22 px; line height 1.00–1.60; padding 0–28 px.
+- **Typography** (Terminal tab) — a dropdown for system monospace (default,
+  resolved from the desktop's monospace font), JetBrainsMono Nerd Font or
+  JetBrains Mono, always visible without a collapsible section. Size 10–22 px;
+  line height 1.00–1.60; padding 0–28 px.
 - **Shell** — System, Bash, Zsh or Fish buttons. Choosing a shell that is not
   installed shows a prompt explaining that it is missing and asks permission
   before installing it through the system package manager
@@ -353,13 +368,17 @@ runs the selected action.
 - **Darky Legacy on GitHub** — opens
   [`amirx011/Darky-legacy`](https://github.com/amirx011/Darky-legacy), the
   archived standalone desktop edition, in the default browser.
+- **Startup banner** — off by default. When enabled, each new tab runs
+  `fastfetch --config ~/.config/fastfetch/config-startup.jsonc` to show the
+  bat banner; when off (or when that config is missing) nothing is printed.
 - **Reset to defaults** — restores the defaults above (including the default
-  Starship palette).
+  Starship palette and Startup banner off).
 
 Settings changes are applied live and saved automatically. The panel body
-scrolls at 96 px per wheel notch (scaled by DPI); the header with the close
-button stays fixed. Cursor shape, blinking and close-on-exit remain available
-as config-file keys.
+scrolls at 125 px per wheel notch (30% faster, DPI-scaled); on Wayland, mouse
+wheels that deliver pixel deltas instead of discrete axis values are converted
+back to notch steps so scrolling speed matches X11. Cursor shape, blinking and
+close-on-exit remain available as config-file keys.
 
 ### Language and direction
 
@@ -387,12 +406,12 @@ or `"rose-light"` are migrated to the base colour plus `mode: "light"`.
 
 | ID | Name | Mode | Background | Accent |
 | --- | --- | --- | --- | --- |
-| `blue` | Darky Blue | Dark | `#10161D` | `#94B9F8` |
-| `orange` | Darky Orange | Dark | `#15100D` | `#E95420` |
-| `purple` | Darky Purple | Dark | `#1F212C` | `#BD93F9` |
-| `green` | Darky Green | Dark | `#10161D` | `#9DD6A4` |
-| `teal` | Darky Teal | Dark | `#0E181A` | `#5FE0D0` |
-| `rose` | Darky Rose | Dark | `#1A1016` | `#F472B6` |
+| `blue` | Darky Blue | Dark | `#090B0F` | `#94B9F8` |
+| `orange` | Darky Orange | Dark | `#0E0502` | `#E95420` |
+| `purple` | Darky Purple | Dark | `#0B090F` | `#BD93F9` |
+| `green` | Darky Green | Dark | `#090D0A` | `#9DD6A4` |
+| `teal` | Darky Teal | Dark | `#060D0C` | `#5FE0D0` |
+| `rose` | Darky Rose | Dark | `#0F070B` | `#F472B6` |
 | `blue-light` | Darky Blue Light | Light | `#F4F7FC` | `#2E6BD6` |
 | `orange-light` | Darky Orange Light | Light | `#FDF6F0` | `#C2410C` |
 | `purple-light` | Darky Purple Light | Light | `#F8F7FC` | `#6D4AC7` |
@@ -408,18 +427,68 @@ or `"rose-light"` are migrated to the base colour plus `mode: "light"`.
 
 ## Configuration
 
-Darky stores settings in:
+Darky keeps its settings in two files:
 
 ```text
-~/.config/darky/config.json
+~/.config/darky/config.json   # JSON store used by the app and darky-theme
+~/.config/darky/darky.conf    # kitty-style, human-editable mirror
 ```
 
-The legacy location `~/.config/darky-terminal/config.json` is read as a
-migration fallback when the new file does not exist. You can point Darky at a
-specific file with `DARKY_CONFIG=/path/to/config.json`; the pre-0.2
-`DARKY_TERMINAL_CONFIG` variable is still honoured.
+Both are created on first launch (and `darky.conf` is regenerated if missing).
+`darky.conf` uses kitty-style `option value` lines and `#` comments, so it is
+easy to edit by hand; when present its options are applied on top of
+`config.json`, and the app rewrites it whenever settings change so the two
+stay in sync. Darky polls both files for edits and applies them live. Point
+Darky at a specific JSON file with `DARKY_CONFIG=/path/to/config.json` (the
+companion `darky.conf` lives beside it) or at a specific conf file with
+`DARKY_CONF=/path/to/darky.conf`. The legacy location
+`~/.config/darky-terminal/config.json` is read as a migration fallback when
+the new file does not exist; the pre-0.2 `DARKY_TERMINAL_CONFIG` variable is
+still honoured.
 
-Default configuration:
+Example `darky.conf`:
+
+```conf
+# Darky configuration (kitty-style)
+theme blue
+mode system            # dark, light or system
+preset matte           # glass, matte, solid or custom
+opacity 0.88
+font_family monospace
+font_size 13
+line_height 1.2
+padding 14
+cursor_style block     # block, bar or underline
+cursor_blink yes
+shell                  # absolute path, or empty for $SHELL
+starship_theme darky-blue
+close_on_exit yes
+show_banner no         # show the fastfetch bat banner in each new tab
+confirm_paste yes
+allow_osc52 no
+
+keybinding copy Ctrl+Shift+C
+keybinding paste Ctrl+Shift+V
+keybinding new_tab Ctrl+Shift+T
+keybinding close_tab Ctrl+Shift+W
+keybinding search Ctrl+Shift+F
+keybinding palette Ctrl+Shift+P
+keybinding split_right Ctrl+Shift+D
+keybinding split_down Ctrl+Shift+E
+keybinding settings Ctrl+,
+keybinding clear_scrollback Ctrl+Shift+K
+keybinding zoom_in Ctrl+=
+keybinding zoom_out Ctrl+-
+keybinding zoom_reset Ctrl+0
+keybinding focus_left Ctrl+Alt+Left
+keybinding focus_right Ctrl+Alt+Right
+keybinding focus_up Ctrl+Alt+Up
+keybinding focus_down Ctrl+Alt+Down
+keybinding prompt_prev Ctrl+Shift+Up
+keybinding prompt_next Ctrl+Shift+Down
+```
+
+Default `config.json`:
 
 ```json
 {
@@ -427,7 +496,7 @@ Default configuration:
   "mode": "system",
   "preset": "matte",
   "opacity": 0.88,
-  "fontFamily": "JetBrainsMono Nerd Font",
+  "fontFamily": "monospace",
   "fontSize": 13,
   "lineHeight": 1.2,
   "padding": 14,
@@ -435,8 +504,8 @@ Default configuration:
   "cursorBlink": true,
   "shell": "",
   "starshipTheme": "darky-blue",
-  "closeOnExit": false,
-  "restoreSession": false,
+  "closeOnExit": true,
+  "showBanner": false,
   "confirmPaste": true,
   "allowOsc52": false,
   "keybindings": {
@@ -471,29 +540,22 @@ or `system`; a fresh install defaults to Follow system, while an older config
 without `mode` keeps its previous brightness (a `-light` theme maps to the
 base colour + `light`, a dark theme to `dark`). `preset` is `glass`, `matte`,
 `solid` or `custom` (when the opacity slider is between presets). Every key is
-optional: `closeOnExit` selects whether a tab closes when its
-shell exits (and the app quits with the last tab), `cursorStyle` accepts
+optional: `closeOnExit` (default `true`) selects whether a tab/pane closes
+when its shell exits (and the app quits with the last tab), `cursorStyle` accepts
 `block`, `bar`/`beam` and `underline`, `shell` is the shell path for new tabs
 (empty means `$SHELL`), and `starshipTheme` is one of the `darky-*` palettes
 written to `~/.config/starship.toml` when changed in settings (along with
 Starship shell init for the configured and login shells).
-`restoreSession` (default `false`) toggles restoring the previous tab/pane
-layout from `~/.config/darky/session.json`; it can also be toggled in
-Settings, and disabling it clears the saved snapshot. `confirmPaste` toggles the unsafe-paste
+`showBanner` (default `false`, also toggled as **Startup banner** in
+Settings) opts in to running the fastfetch bat banner in each new tab; the
+shell rc files no longer auto-run fastfetch on open. `confirmPaste` toggles the unsafe-paste
 confirmation dialog, and `allowOsc52` (default `false`) opts into applications
 writing to the system clipboard through OSC 52. `keybindings` maps action names (the keys shown in the
 excerpt above) to shortcuts such as `"Ctrl+Alt+C"`, `"Alt+Shift+Left"` or
 `"F2"`; unknown actions and blank shortcuts are ignored. The app and legacy
 installer preserve unknown keys and write a one-time `.darky-backup` before
-updating an existing file.
-
-The session snapshot (`~/.config/darky/session.json`) records each tab's
-panes (working directory and title), the active pane, the split tree and the
-active tab. It is rewritten atomically whenever tabs, panes or dividers change
-and on exit, so a crash never leaves a truncated file. When no tabs remain or
-`restoreSession` is off, the snapshot is removed instead. Missing working
-directories fall back to the shell's initial directory, and at most 32 panes
-are restored.
+updating an existing file; retired keys from older versions are dropped when
+the file is saved.
 
 ## Packaging and releases
 
@@ -747,7 +809,7 @@ The colour scheme files for the eight Darky themes, Starship, Fastfetch, bat
 and terminal templates remain under `legacy/` and are embedded into the
 binary. The legacy stack is tested headlessly with throwaway `$HOME`
 directories and fake desktop/terminal/package-manager binaries, and shares the
-`~/.config/darky/config.json` contract with the Darky app. The app's
+`~/.config/darky/config.json` / `darky.conf` contract with the Darky app. The app's
 uninstaller and legacy cleanup both remove `darky` app files and restore the
 one-time config backup.
 

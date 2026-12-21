@@ -60,6 +60,7 @@ import json, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 presets = json.loads((root / "assets/presets.json").read_text())
 assert presets["defaults"]["mode"] == "system"
+assert presets["defaults"]["fontFamily"] == "monospace"
 themes = presets["themes"]
 expected = {"blue", "orange", "purple", "green", "teal", "rose"}
 expected |= {f"{name}-light" for name in expected}
@@ -74,6 +75,8 @@ app = root / "crates/darky-app/src"
 assert (app / "appearance.rs").is_file()
 ui = (app / "ui.rs").read_text()
 assert "https://github.com/amirx011/Darky-legacy" in ui and "HitAction::Mode" in ui
+renderer = (root / "crates/darky-render/src/renderer.rs").read_text()
+assert "set_monospace_family" in renderer and "resolve_system_mono_family" in renderer
 assert (root / "scripts/gen-icons.py").is_file()
 readme = (root / "README.md").read_text()
 assert "github.com/amirx011/Darky-legacy" in readme

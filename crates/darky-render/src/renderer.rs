@@ -10,7 +10,7 @@ use glyphon::{
     Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
     Wrap,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
@@ -251,15 +251,93 @@ const UI_FONT_CANDIDATES: &[&str] = &[
     "DejaVu Sans",
 ];
 
+const SYSTEM_MONO_FALLBACKS: &[&str] = &[
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "JetBrains Mono",
+    "Adwaita Mono",
+    "Hack",
+    "Source Code Pro",
+];
+
+fn family_installed(font_system: &FontSystem, name: &str, mono: bool) -> bool {
+    font_system.db().faces().any(|face| {
+        face.families.iter().any(|(family, _)| family == name) && (!mono || face.monospaced)
+    })
+}
+
+/// Parse `fc-match -s -f '%{family}|%{spacing}\n'` output into candidate
+/// family names, in fontconfig preference order. For monospace queries only
+/// entries fontconfig marks as monospaced (`spacing == 100`) are accepted.
+fn parse_fc_match_families(output: &str, mono: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some((families, spacing)) = line.split_once('|') else {
+            continue;
+        };
+        if mono && spacing.trim() != "100" {
+            continue;
+        }
+        for family in families.split(',') {
+            let name = family.trim();
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Ask fontconfig for the preferred installed family matching `pattern`,
+/// keeping only families present in the renderer's font database.
+fn fc_match_family(pattern: &str, mono: bool, font_system: &FontSystem) -> Option<String> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-s", "-f", "%{family}|%{spacing}\n", pattern])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_fc_match_families(&stdout, mono)
+        .into_iter()
+        .find(|name| family_installed(font_system, name, mono))
+}
+
+/// Resolve the desktop's monospace font. Fontconfig may alias `monospace` to
+/// a proportional font for Persian/Latin coverage, so only genuinely
+/// monospaced faces are accepted; if fontconfig is unavailable fall back to a
+/// curated list and finally any installed monospaced family.
+fn resolve_system_mono_family(font_system: &FontSystem) -> String {
+    if let Some(name) = fc_match_family("monospace", true, font_system) {
+        return name;
+    }
+    for name in SYSTEM_MONO_FALLBACKS {
+        if family_installed(font_system, name, true) {
+            return (*name).to_string();
+        }
+    }
+    let mut families: Vec<String> = font_system
+        .db()
+        .faces()
+        .filter(|face| face.monospaced && !face.post_script_name.contains("Emoji"))
+        .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+        .collect();
+    families.sort();
+    families
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "Noto Sans Mono".to_string())
+}
+
 fn pick_installed_ui_font(font_system: &FontSystem) -> String {
+    if let Some(name) = fc_match_family("sans-serif", false, font_system) {
+        return name;
+    }
     UI_FONT_CANDIDATES
         .iter()
-        .find(|name| {
-            font_system
-                .db()
-                .faces()
-                .any(|f| f.families.iter().any(|(family, _)| family == *name))
-        })
+        .find(|name| family_installed(font_system, name, false))
         .map(|name| (*name).to_string())
         .unwrap_or_else(|| "DejaVu Sans".to_string())
 }
@@ -646,7 +724,14 @@ impl Renderer {
             ..Default::default()
         });
 
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        // cosmic-text hardcodes Noto Sans Mono / Open Sans after loading fonts;
+        // override the generic families with what the desktop actually uses.
+        let system_mono = resolve_system_mono_family(&font_system);
+        font_system.db_mut().set_monospace_family(system_mono);
+        if let Some(system_sans) = fc_match_family("sans-serif", false, &font_system) {
+            font_system.db_mut().set_sans_serif_family(system_sans);
+        }
         let ui_family = pick_installed_ui_font(&font_system);
         let swash_cache = SwashCache::new();
         let cache = Cache::new(device);
@@ -680,7 +765,7 @@ impl Renderer {
             overlay_text_renderer,
             offscreen: None,
             images: HashMap::new(),
-            mono_family: "JetBrains Mono".to_string(),
+            mono_family: "monospace".to_string(),
             ui_family,
             installed_cache: HashMap::new(),
             quad_buffer: GrowBuffer::new(device, "darky quad instances", BufferUsages::VERTEX),
@@ -841,8 +926,8 @@ impl Renderer {
                 },
             );
         }
-        self.images
-            .retain(|id, _| images.iter().any(|(other, _)| other == id));
+        let live: HashSet<u64> = images.iter().map(|(id, _)| *id).collect();
+        self.images.retain(|id, _| live.contains(id));
     }
 
     /// Measure the advance width of a single-line string in physical pixels.
@@ -1378,6 +1463,24 @@ mod tests {
         assert_eq!(snap_coord(14.4), 14.0);
         assert_eq!(snap_coord(14.6), 15.0);
         assert_eq!(snap_coord(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn fc_match_parser_skips_proportional_alias_for_monospace() {
+        let output = "Vazirmatn|\nNoto Sans Mono|100\nJetBrains Mono NL|100\n";
+        assert_eq!(
+            parse_fc_match_families(output, true),
+            vec!["Noto Sans Mono", "JetBrains Mono NL"]
+        );
+        assert_eq!(
+            parse_fc_match_families(output, false),
+            vec!["Vazirmatn", "Noto Sans Mono", "JetBrains Mono NL"]
+        );
+        assert!(parse_fc_match_families("", true).is_empty());
+        assert_eq!(
+            parse_fc_match_families("Noto Sans Hebrew,Noto Sans Hebrew Light|\n", false),
+            vec!["Noto Sans Hebrew", "Noto Sans Hebrew Light"]
+        );
     }
 
     #[test]
