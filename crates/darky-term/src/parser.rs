@@ -52,7 +52,7 @@ impl Default for Parser {
 const MAX_OSC: usize = 1024 * 1024; // general OSC strings
 const MAX_OSC_52: usize = 1_500_000; // OSC 52 permits 1.4 MB of base64 payload
 const MAX_DCS: usize = 64 * 1024;
-const MAX_APC: usize = 8 * 1024 * 1024; // one kitty-graphics chunk
+const MAX_APC: usize = 8 * 1024 * 1024; // one inline-graphics chunk
 const MAX_CSI_PARAMS: usize = 256;
 const MAX_CSI_PREFIX: usize = 8;
 const MAX_CSI_INTERMEDIATES: usize = 16;

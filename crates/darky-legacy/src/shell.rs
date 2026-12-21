@@ -1415,7 +1415,6 @@ pub fn relaunch_terminal(state: &ShellState) {
     app::info(&format!("Relaunching {term} with Darky theme..."));
     match term.as_str() {
         "konsole" => spawn_detached("konsole", &["--profile", "Darky"]),
-        "kitty" => spawn_detached("kitty", &[]),
         "alacritty" => spawn_detached("alacritty", &[]),
         "wezterm" => spawn_detached("wezterm", &[]),
         "foot" => spawn_detached("foot", &[]),

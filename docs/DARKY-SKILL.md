@@ -31,7 +31,7 @@ This document keeps three things together:
 
 - **No copying code.** Do not copy code from any other terminal or
   open-source project, even permissively licensed ones. You may only study
-  the structure and architecture (for example kitty, alacritty, wezterm) to
+  the structure and architecture (for example alacritty, wezterm, ghostty) to
   learn from it. Every implementation must be our own design and code.
 - **No browser engine.** Never take code from Servo/WebRender/Blitz/Chromium
   or Firefox.
@@ -100,7 +100,7 @@ darky-app  (winit)  -- encode_key / mouse_report / paste --> darky-core::pty -->
         |  PTY events (Data/Exit/Error) <------------------------+
         v
 darky-term::Terminal::feed(bytes)
-        |  grid + scrollback + marks + kitty graphics
+        |  grid + scrollback + marks + inline graphics
         v
 darky-app::draw  ->  Scene (quads / texts / images / ui_quads / ui_texts / overlays / overlay_texts)
         |
@@ -149,7 +149,7 @@ Darky/
 │   │   ├── src/terminal.rs     ~2.7k lines: grid, scrollback, OSC/DCS, marks
 │   │   ├── src/parser.rs       UTF-8/VT parser
 │   │   ├── src/grid.rs         cells, wide/combining characters
-│   │   ├── src/kitty_graphics.rs
+│   │   ├── src/inline_graphics.rs
 │   │   ├── src/color.rs
 │   │   └── tests/emulator.rs   59 regression tests
 │   ├── darky-render/           wgpu + glyphon
@@ -181,7 +181,7 @@ Darky/
   a spacer cell, combining characters live in `cell.extra`.
 - Important state: `scroll_offset` (from the bottom), `scrolled_lines` (total
   lines that left the top of the screen), `prompt_markers` and `shell_marks`
-  (absolute), `graphics.placements/images`, `key_stack` (Kitty keyboard),
+  (absolute), `graphics.placements/images`, `key_stack` (extended keyboard),
   `slrm_enabled/left_margin/right_margin`.
 - `searchable_lines()` feeds search; `shell_marks()` feeds OSC 133
   navigation.
@@ -295,7 +295,7 @@ Darky/
 - Toolbar split buttons next to new-tab (`HitAction::SplitRight/SplitDown`);
   `Config.show_banner` (default false, Settings toggle) runs fastfetch's
   `config-startup.jsonc` in each new tab; shell rc files never auto-run it.
-- Config: `config.json` plus kitty-style `darky.conf` (`Config::apply_conf` /
+- Config: `config.json` plus flat `option value` `darky.conf` (`Config::apply_conf` /
   `Config::to_conf`); `darky.conf` overrides JSON when present and is rewritten
   on save. There is no session snapshot/restore feature.
 
@@ -323,7 +323,7 @@ We have three coordinate systems, and mixing them up is almost always a bug:
 | System | Basis | Example use |
 | --- | --- | --- |
 | viewport row | top of the visible area, 0..rows-1 | mouse clicks, drawing |
-| absolute/mark row | 0 = start of `scrolled_lines` history | OSC 133, Kitty placements, search matches, `selection.anchor/head` |
+| absolute/mark row | 0 = start of `scrolled_lines` history | OSC 133, inline graphics placements, search matches, `selection.anchor/head` |
 
 Conversions:
 
@@ -335,7 +335,7 @@ scrollback_row         = absolute - (scrolled_lines - scrollback.len())
 
 Rules:
 
-- **Anything tied to OSC 133, Kitty placements, search or selection** is
+- **Anything tied to OSC 133, inline graphics placements, search or selection** is
   stored in absolute coordinates and rebased/pruned on ED3 or scrollback
   trim. Never store `selection.anchor/head` relative to the visible or
   scrollback window.
@@ -355,8 +355,8 @@ Rules:
 
 | # | Bug | Fix / current guard |
 | --- | --- | --- |
-| 1 | Kitty graphics advanced the cursor even with `C=1` | `C=0` advances, `C=1` stays; only display actions and real cells |
-| 2 | Incomplete Kitty chunk survived between transfers | Explicit chunk reset on start/failed end |
+| 1 | Inline graphics advanced the cursor even with `C=1` | `C=0` advances, `C=1` stays; only display actions and real cells |
+| 2 | Incomplete inline-graphics chunk survived between transfers | Explicit chunk reset on start/failed end |
 | 3 | `a=p i=0` was accepted instead of rejected | `EINVAL` reply |
 | 4 | `a=t`/`a=T` did not report the allocated id | Report the real `id` |
 | 5 | `d=c` matched the wrong `cell_x`/`abs_row` | Match both coordinates |
@@ -408,9 +408,9 @@ Rules:
 | 36 | Selection stored in scrollback rows shifted on trim/scroll | Absolute-row `anchor/head`, clamped viewport conversion, copy via `absolute_line`; selection test |
 | 37 | Search kept the oldest matches; highlight scan and click targets wrong; prompt marker collisions | Newest 500 kept then sorted ascending, `partition_point` highlights, clickable `Aa`/`.*` hitboxes, `Ctrl+V`, only `'A'` prompt markers, bounded `command_output_range`; tests |
 | 38 | DECSLRM scrolled whole row, cursor/backspace ignored margins, ED3 left `scroll_offset` | Margin-only scroll/IL/DL preserving outer columns, origin cursor shifts by `left_margin`, Backspace clamps at `left_margin`, `erase_saved_lines` resets offset; tests |
-| 39 | Measure cache ignored font family and grew unbounded; shaping cache and image placements unbounded; split/new tab used wrong pane size; URL paren trim and unsafe paste bypasses | Font-keyed 4096 measure cache, 2048 shaped hard cap, 1024 Kitty placements (oldest evicted), `split_pane_size`/`new_tab_size`, balanced URL trimming, `is_unsafe_paste` separator/pipe checks, reap drops fds first and validates PID; tests |
+| 39 | Measure cache ignored font family and grew unbounded; shaping cache and image placements unbounded; split/new tab used wrong pane size; URL paren trim and unsafe paste bypasses | Font-keyed 4096 measure cache, 2048 shaped hard cap, 1024 inline graphics placements (oldest evicted), `split_pane_size`/`new_tab_size`, balanced URL trimming, `is_unsafe_paste` separator/pipe checks, reap drops fds first and validates PID; tests |
 | 40 | OSC 52 wrote the system clipboard unconditionally | Opt-in `allowOsc52` (default `false`), unknown config keys still preserved; roundtrip test |
-| 41 | Kitty placements grew without limit | `MAX_PLACEMENTS = 1024`, oldest evicted first; test |
+| 41 | Inline graphics placements grew without limit | `MAX_PLACEMENTS = 1024`, oldest evicted first; test |
 | 42 | Text looked thin/blurry at 13 px and UI used dated DejaVu Sans | Horizontal hinting + pixel-snapped font/line/text coordinates, medium 500 weight, modern UI font fallback chain; layout/renderer tests |
 | 43 | Dropdown menus/modals over the settings panel let underlying UI text show through | New overlay quad + text layer (`Scene::overlays`/`overlay_texts`, `overlay_text_renderer`), `FrameBuilder::overlay_layer` used for dropdowns and shell modal |
 | 44 | Top bar was a single strip and settings scroll was sluggish (34 px/notch); cursor/close controls cluttered the panel | Split into page-coloured title bar + lighter toolbar (`topbar_heights`), 96 px scaled settings wheel step with clamp, removed cursor/blink/close-on-exit controls from the panel (config keys kept) |
@@ -424,13 +424,13 @@ Rules:
 - **Parser & Terminal Bounds:**
   - `State::EscapeIntermediate` is capped at `MAX_CSI_INTERMEDIATES`; UTF-8 decoding strictly enforces RFC 3629 (rejecting overlong sequences and invalid lead bytes) and flushes partial UTF-8 on `ESC`, C0, and `DEL`.
   - Oversized `OSC`/`APC`/`DCS` payloads are discarded (`string_overflow`) rather than dispatched truncated.
-  - `Cell::append_extra` is capped at `64` bytes; `kitty_keyboard.stack` is capped at `64`; all `Terminal::responses` writes go through `push_response` (`64 KiB` cap).
+  - `Cell::append_extra` is capped at `64` bytes; `keyboard_protocol.stack` is capped at `64`; all `Terminal::responses` writes go through `push_response` (`64 KiB` cap).
   - `parse_osc_color` accepts only `1..=4` ASCII hex digits per component.
-- **Kitty Graphics & GPU Safety:**
+- **Inline Graphics & GPU Safety:**
   - RGBA decoded size is checked against `MAX_IMAGE_BYTES` with checked arithmetic (safe on 32-bit targets).
   - `Terminal::apc_dispatch` clamps image row/col cursor advance to viewport bounds before scrolling.
   - `Renderer::upload_images` skips images exceeding `device.limits().max_texture_dimension_2d` or with mismatched RGBA byte length.
-  - `q=2` suppresses all replies; `d=i` keeps image data while `d=I`/`d=P` frees unused images; Kitty natural dimensions and `x_offset`/`y_offset` use physical pixels.
+  - `q=2` suppresses all replies; `d=i` keeps image data while `d=I`/`d=P` frees unused images; inline image natural dimensions and `x_offset`/`y_offset` use physical pixels.
 - **Input, Paste & PTY Safety:**
   - Drag-and-drop paths containing control characters use ANSI-C `$'...'` quoting and go through `paste_text`.
   - `PtyManager::exit_code` marks `reaped = true` and clears `pid` to prevent PID-reuse `SIGHUP` races; Linux `EIO` on master read is treated as normal EOF; `close_all()` reaps all sessions in parallel under a shared `300 ms` deadline.
@@ -503,7 +503,7 @@ Rules:
 | Stage 2 | `ccad845`, `8bbea86` | persistent buffers, text cache, XTGETTCAP, DECSLRM, negative z, hot reload | 35 emulator tests |
 | Stage 3 | `875a583` | search, panes, links, palette, zoom, OSC 133, DnD, paste guard, keybindings, session | 36 emulator tests |
 | Docs | `ac31109` | engineering skill and references | - |
-| Stage 4 | `40a68c6`, `0cc446a` + follow-ups | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, Kitty placement cap, text quality | 79 workspace tests |
+| Stage 4 | `40a68c6`, `0cc446a` + follow-ups | uniform layout, DnD drop gating, selection/absolute rows, RTL layout, image keys/clip, search/OSC133 fixes, DECSLRM, caps, OSC 52 opt-in, inline placement cap, text quality | 79 workspace tests |
 | Stage 5 | this commit | two-row top bar, darker legacy defaults, theme/Starship dropdowns, shell selector + permission-gated install, overlay render layer, faster settings scroll | 91 workspace tests |
 | Follow-up | working tree | Starship shell init + user-local binary install; vector-drawn title-bar window controls | 97 workspace tests |
 | Stage 6 | `a69d98b` | appearance mode (light/dark/system) separated from six colour families, Teal/Rose tables + 12 Starship palettes, Breeze circular window buttons, unified bat-terminal logo + icon pipeline, Darky-legacy repo + links | 101 workspace tests |
@@ -598,7 +598,7 @@ capture a screenshot with `spectacle`.
 | --- | --- |
 | Escape sequences or VT behaviour | `crates/darky-term/src/terminal.rs` + `tests/emulator.rs` |
 | Parser/UTF-8/grid | `darky-term/src/{parser.rs,grid.rs}` |
-| Kitty graphics | `darky-term/src/kitty_graphics.rs` |
+| Inline graphics | `darky-term/src/inline_graphics.rs` |
 | Layers, GPU buffers, text | `darky-render/src/{renderer.rs,scene.rs,shaders.rs}` |
 | Theme/defaults/shortcuts | `darky-render/src/theme.rs`, `assets/presets.json` |
 | Layout, hit boxes, overlays, window controls | `crates/darky-app/src/ui.rs` |

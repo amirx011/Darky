@@ -139,7 +139,7 @@ pub fn save_config(raw: &str) -> Result<(), String> {
     save_config_to(&config_path(), raw)
 }
 
-/// Optional kitty-style, human-editable config next to `config.json`.
+/// Optional flat option-value, human-editable config next to `config.json`.
 ///
 /// Lines are `option value` with `#` comments. When present its values are
 /// applied on top of the JSON config, and the app rewrites it after settings

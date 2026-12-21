@@ -1,7 +1,7 @@
 # Darky 0.4.0 — native Linux desktop terminal
 
 Darky 0.4.0 is a native Linux terminal emulator written in Rust with a custom
-`wgpu`/`glyphon` renderer and a Kitty-parity VT emulator. It ships twelve
+`wgpu`/`glyphon` renderer and a full VT emulator. It ships twelve
 colour palettes across six colour families with Light, Dark and Follow system
 appearance modes, three surface presets, Breeze-style vector window controls,
 tabs that follow the shell's working directory, configurable typography,

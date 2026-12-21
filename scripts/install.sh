@@ -60,7 +60,7 @@ Usage: bash scripts/install.sh [--no-build | --uninstall]
 
 On first launch Darky opens the default terminal and remembers your theme and
 look preset in ~/.config/darky/config.json. The legacy theme installer
-(kitty, Alacritty, zsh, Starship, ...) is written in Rust in crates/darky-legacy
+(Alacritty, zsh, Starship, ...) is written in Rust in crates/darky-legacy
 and writes the same config file:
   cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install
 EOF

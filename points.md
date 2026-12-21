@@ -1,6 +1,6 @@
 # Developer notes
 
-- Workspace: `darky-core` (PTY, config), `darky-term` (VT emulator, Kitty protocols),
+- Workspace: `darky-core` (PTY, config), `darky-term` (VT emulator, extended keyboard and inline graphics protocols),
   `darky-render` (wgpu + glyphon), `darky-app` (winit UI), `darky-legacy` (theme installer).
 - Config lives in `~/.config/darky/config.json`; unknown keys are preserved.
 - Versioning: edit `VERSION` via `scripts/bump-version.sh`; CI verifies every manifest matches.

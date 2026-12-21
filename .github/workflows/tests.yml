@@ -98,13 +98,13 @@ jobs:
       matrix:
         include:
           - desktop: kde
-            terminals: konsole,kitty,gnome-terminal,xterm,st
+            terminals: konsole,gnome-terminal,xterm,st
           - desktop: gnome
-            terminals: gnome-terminal,kitty,tilix,terminator,xterm
+            terminals: gnome-terminal,tilix,terminator,xterm
           - desktop: xfce
-            terminals: xfce4-terminal,kitty,urxvt,terminator,xterm
+            terminals: xfce4-terminal,urxvt,terminator,xterm
           - desktop: hyprland
-            terminals: kitty,ghostty,foot,alacritty,wezterm,st
+            terminals: ghostty,foot,alacritty,wezterm,st
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

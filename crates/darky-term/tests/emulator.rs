@@ -1,6 +1,6 @@
 use darky_term::terminal::{
-    KITTY_KB_DISAMBIGUATE, KITTY_KEY_BACKSPACE, KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_LEFT,
-    KITTY_KEY_TAB, KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT,
+    KB_DISAMBIGUATE, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_TAB, KEY_UP,
 };
 use darky_term::{
     Color, CursorShape, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal, UnderlineStyle,
@@ -304,27 +304,24 @@ impl RowTextExt for Terminal {
 }
 
 #[test]
-fn kitty_keyboard_stack_and_legacy_encoding() {
+fn keyboard_protocol_stack_and_legacy_encoding() {
     let mut t = Terminal::new(10, 2, 10);
     // Legacy defaults.
-    assert_eq!(t.encode_key(&key(KITTY_KEY_UP, 0, None)), b"\x1b[A");
-    assert_eq!(
-        t.encode_key(&key(KITTY_KEY_UP, KITTY_MOD_CTRL, None)),
-        b"\x1b[1;5A"
-    );
+    assert_eq!(t.encode_key(&key(KEY_UP, 0, None)), b"\x1b[A");
+    assert_eq!(t.encode_key(&key(KEY_UP, KEY_MOD_CTRL, None)), b"\x1b[1;5A");
     assert_eq!(t.encode_key(&key('a' as u32, 0, Some("a"))), b"a");
     assert_eq!(
-        t.encode_key(&key('a' as u32, KITTY_MOD_CTRL, Some("a"))),
+        t.encode_key(&key('a' as u32, KEY_MOD_CTRL, Some("a"))),
         vec![1]
     );
     assert_eq!(
-        t.encode_key(&key('b' as u32, KITTY_MOD_ALT, Some("b"))),
+        t.encode_key(&key('b' as u32, KEY_MOD_ALT, Some("b"))),
         b"\x1bb"
     );
     t.feed(b"\x1b[?1h");
-    assert_eq!(t.encode_key(&key(KITTY_KEY_UP, 0, None)), b"\x1bOA");
+    assert_eq!(t.encode_key(&key(KEY_UP, 0, None)), b"\x1bOA");
     assert_eq!(
-        t.encode_key(&key(KITTY_KEY_LEFT, KITTY_MOD_CTRL, None)),
+        t.encode_key(&key(KEY_LEFT, KEY_MOD_CTRL, None)),
         b"\x1b[1;5D"
     );
 
@@ -332,35 +329,29 @@ fn kitty_keyboard_stack_and_legacy_encoding() {
     t.feed(b"\x1b[?u");
     assert_eq!(t.take_responses(), b"\x1b[?0u");
     t.feed(b"\x1b[>1u");
-    assert_eq!(t.kitty_keyboard_flags(), KITTY_KB_DISAMBIGUATE);
+    assert_eq!(t.keyboard_protocol_flags(), KB_DISAMBIGUATE);
     // Disambiguate-only keeps plain Enter/Tab/Backspace legacy while still
     // reporting Escape and modified keys through CSI-u.
-    assert_eq!(t.encode_key(&key(KITTY_KEY_ENTER, 0, None)), b"\r");
-    assert_eq!(t.encode_key(&key(KITTY_KEY_TAB, 0, None)), b"\t");
-    assert_eq!(t.encode_key(&key(KITTY_KEY_BACKSPACE, 0, None)), vec![0x7f]);
-    assert_eq!(t.encode_key(&key(KITTY_KEY_ESCAPE, 0, None)), b"\x1b[27u");
+    assert_eq!(t.encode_key(&key(KEY_ENTER, 0, None)), b"\r");
+    assert_eq!(t.encode_key(&key(KEY_TAB, 0, None)), b"\t");
+    assert_eq!(t.encode_key(&key(KEY_BACKSPACE, 0, None)), vec![0x7f]);
+    assert_eq!(t.encode_key(&key(KEY_ESCAPE, 0, None)), b"\x1b[27u");
     t.feed(b"\x1b[?u");
     assert_eq!(t.take_responses(), b"\x1b[?1u");
     t.feed(b"\x1b[>5u");
-    assert_eq!(t.kitty_keyboard_flags(), 5);
+    assert_eq!(t.keyboard_protocol_flags(), 5);
     t.feed(b"\x1b[<u");
-    assert_eq!(t.kitty_keyboard_flags(), 1);
+    assert_eq!(t.keyboard_protocol_flags(), 1);
     t.feed(b"\x1b[=13;2u");
-    assert_eq!(t.kitty_keyboard_flags(), 1 | 13);
+    assert_eq!(t.keyboard_protocol_flags(), 1 | 13);
     t.feed(b"\x1b[=4;3u");
-    assert_eq!(t.kitty_keyboard_flags(), 9);
+    assert_eq!(t.keyboard_protocol_flags(), 9);
 
     // Encoding under disambiguate + all keys + report events + alternate keys + associated text.
     t.feed(b"\x1b[=31;1u");
-    assert_eq!(t.kitty_keyboard_flags(), 31);
-    assert_eq!(
-        t.encode_key(&key(KITTY_KEY_ESCAPE, 0, None)),
-        b"\x1b[27;1:1u"
-    );
-    assert_eq!(
-        t.encode_key(&key(KITTY_KEY_ENTER, 0, None)),
-        b"\x1b[13;1:1u"
-    );
+    assert_eq!(t.keyboard_protocol_flags(), 31);
+    assert_eq!(t.encode_key(&key(KEY_ESCAPE, 0, None)), b"\x1b[27;1:1u");
+    assert_eq!(t.encode_key(&key(KEY_ENTER, 0, None)), b"\x1b[13;1:1u");
     assert_eq!(
         t.encode_key(&KeyInput {
             code: 'a' as u32,
@@ -375,14 +366,14 @@ fn kitty_keyboard_stack_and_legacy_encoding() {
             shifted: Some('B' as u32),
             base_layout: Some('b' as u32),
             text: Some("B".into()),
-            mods: KITTY_MOD_SHIFT,
+            mods: KEY_MOD_SHIFT,
             ..Default::default()
         }),
         b"\x1b[98:66:98;2:1;66u"
     );
     assert_eq!(
         t.encode_key(&KeyInput {
-            code: KITTY_KEY_BACKSPACE,
+            code: KEY_BACKSPACE,
             event_type: KeyEventType::Release,
             ..Default::default()
         }),
@@ -390,11 +381,11 @@ fn kitty_keyboard_stack_and_legacy_encoding() {
     );
     // The stack only contains the earlier pushed values (0 then 1).
     t.feed(b"\x1b[<u");
-    assert_eq!(t.kitty_keyboard_flags(), 0);
+    assert_eq!(t.keyboard_protocol_flags(), 0);
     t.feed(b"\x1b[<u");
-    assert_eq!(t.kitty_keyboard_flags(), 0);
+    assert_eq!(t.keyboard_protocol_flags(), 0);
     t.feed(b"\x1b[<u");
-    assert_eq!(t.kitty_keyboard_flags(), 0);
+    assert_eq!(t.keyboard_protocol_flags(), 0);
 }
 
 #[test]
@@ -432,7 +423,7 @@ fn responses_queries_and_dcs() {
 }
 
 #[test]
-fn kitty_graphics_transfer_placement_and_delete() {
+fn inline_graphics_transfer_placement_and_delete() {
     let mut t = Terminal::new(10, 4, 10);
     t.feed(b"\x1b[2;2H");
     // Raw RGB 2x1 pixels: (255,0,0), (0,255,0).
@@ -553,7 +544,7 @@ fn hostile_osc_strings_do_not_panic() {
 }
 
 #[test]
-fn kitty_graphics_rejects_oversized_images() {
+fn inline_graphics_rejects_oversized_images() {
     let mut t = Terminal::new(80, 24, 100);
     // 60000×60000 RGBA PNG header: valid signature/IHDR, but far beyond the cap.
     t.feed(b"\x1b_Ga=t,f=100;");
@@ -583,7 +574,7 @@ fn ctrl_symbol_keys_map_to_control_bytes() {
         ('2', 0x00),
         ('6', 0x1e),
     ] {
-        let encoded = t.encode_key(&key(ch as u32, KITTY_MOD_CTRL, Some(&ch.to_string())));
+        let encoded = t.encode_key(&key(ch as u32, KEY_MOD_CTRL, Some(&ch.to_string())));
         assert_eq!(encoded, vec![byte], "Ctrl+{ch:?}");
     }
 }
@@ -600,7 +591,7 @@ fn window_pixel_queries_report_cell_and_screen_size() {
 }
 
 #[test]
-fn kitty_placement_is_pinned_to_its_absolute_line() {
+fn inline_placement_is_pinned_to_its_absolute_line() {
     let mut t = Terminal::new(10, 3, 10);
     t.feed(b"\x1b[3;1H");
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1;/wAAAP8A\x1b\\");
@@ -653,7 +644,7 @@ fn assert_wide_consistent(t: &Terminal) {
 }
 
 #[test]
-fn kitty_cursor_advance_natural_size_and_scroll() {
+fn inline_cursor_advance_natural_size_and_scroll() {
     let mut t = Terminal::new(10, 3, 10);
     t.cell_px = (10, 20);
     // 20x40 raw RGBA is 2 cells wide and 2 rows tall.
@@ -674,7 +665,7 @@ fn kitty_cursor_advance_natural_size_and_scroll() {
 }
 
 #[test]
-fn kitty_non_display_commands_do_not_advance_cursor() {
+fn inline_non_display_commands_do_not_advance_cursor() {
     let mut t = Terminal::new(10, 3, 10);
     t.cell_px = (10, 20);
     t.feed(b"\x1b[2;3H");
@@ -690,7 +681,7 @@ fn kitty_non_display_commands_do_not_advance_cursor() {
 }
 
 #[test]
-fn kitty_abandoned_chunk_does_not_pollute_next_command() {
+fn inline_abandoned_chunk_does_not_pollute_next_command() {
     let mut t = Terminal::new(10, 3, 10);
     t.feed(b"\x1b_Ga=t,f=24,s=2,v=1,i=5,m=1;AAAA\x1b\\");
     assert!(t.graphics.images.is_empty());
@@ -702,7 +693,7 @@ fn kitty_abandoned_chunk_does_not_pollute_next_command() {
 }
 
 #[test]
-fn kitty_plot_requires_image_id() {
+fn inline_plot_requires_image_id() {
     let mut t = Terminal::new(10, 3, 10);
     let _ = t.take_responses();
     t.feed(b"\x1b_Ga=p,i=0;\x1b\\");
@@ -713,7 +704,7 @@ fn kitty_plot_requires_image_id() {
 }
 
 #[test]
-fn kitty_delete_cursor_uses_absolute_line() {
+fn inline_delete_cursor_uses_absolute_line() {
     let mut t = Terminal::new(10, 4, 10);
     t.feed(b"\x1b[2;1H");
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
@@ -1014,7 +1005,7 @@ fn erase_saved_lines_resets_scroll_offset() {
 }
 
 #[test]
-fn kitty_placements_are_capped_oldest_first() {
+fn inline_placements_are_capped_oldest_first() {
     let mut t = Terminal::new(10, 4, 10);
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1;/wAAAP8A\x1b\\");
     assert_eq!(t.graphics.placements.len(), 1);
@@ -1101,7 +1092,7 @@ fn osc_color_rejects_oversized_or_signed_hex() {
 }
 
 #[test]
-fn kitty_huge_rows_advance_clamped() {
+fn inline_huge_rows_advance_clamped() {
     let mut t = Terminal::new(5, 3, 10);
     t.feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,r=4294967295;/wAAAQ==\x1b\\");
     let (x, y) = t.cursor_position();
@@ -1110,7 +1101,7 @@ fn kitty_huge_rows_advance_clamped() {
 }
 
 #[test]
-fn kitty_png_grayscale_quota_enforced() {
+fn inline_png_grayscale_quota_enforced() {
     let mut t = Terminal::new(10, 3, 10);
     // Valid PNG header: 20000x20000 grayscale, RGBA expansion is 1.6 GB.
     t.feed(b"\x1b_Ga=t,f=100;iVBORw0KGgoAAAANSUhEUgAATiAAAE4gCAAAAADGGxnl\x1b\\");
@@ -1120,7 +1111,7 @@ fn kitty_png_grayscale_quota_enforced() {
 }
 
 #[test]
-fn kitty_quiet_mode_2_and_delete_variants() {
+fn inline_quiet_mode_2_and_delete_variants() {
     let mut t = Terminal::new(10, 4, 10);
     // q=2 suppresses both success and error replies.
     t.feed(b"\x1b_Ga=t,f=24,q=2;***\x1b\\");
@@ -1151,7 +1142,7 @@ fn kitty_quiet_mode_2_and_delete_variants() {
 }
 
 #[test]
-fn kitty_keyboard_stack_bounded() {
+fn keyboard_protocol_stack_bounded() {
     let mut t = Terminal::new(10, 2, 10);
     for i in 1..=200u8 {
         t.feed(format!("\x1b[>{}u", i % 32).as_bytes());
@@ -1159,9 +1150,9 @@ fn kitty_keyboard_stack_bounded() {
     for _ in 0..64 {
         t.feed(b"\x1b[<u");
     }
-    assert_eq!(t.kitty_keyboard_flags(), 200 % 32);
+    assert_eq!(t.keyboard_protocol_flags(), 200 % 32);
     t.feed(b"\x1b[<u");
-    assert_eq!(t.kitty_keyboard_flags(), 0);
+    assert_eq!(t.keyboard_protocol_flags(), 0);
 }
 
 #[test]
@@ -1229,7 +1220,7 @@ fn decslrm_insert_mode_and_cnl_cpl_respect_margins() {
 }
 
 #[test]
-fn ed2_preserves_scrollback_kitty_placements() {
+fn ed2_preserves_scrollback_inline_placements() {
     let mut t = Terminal::new(10, 3, 10);
     t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
     t.feed(b"\x1b[3;1H\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
@@ -1245,7 +1236,7 @@ fn ed2_preserves_scrollback_kitty_placements() {
 }
 
 #[test]
-fn kitty_delete_uppercase_p_frees_unused_image() {
+fn inline_delete_uppercase_p_frees_unused_image() {
     let mut t = Terminal::new(10, 3, 10);
     t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,p=1;/wAAAP8A\x1b\\");
     assert!(t.graphics.images.contains_key(&1));
@@ -1256,7 +1247,7 @@ fn kitty_delete_uppercase_p_frees_unused_image() {
 }
 
 #[test]
-fn kitty_abandoned_implicit_chunk_cleared_by_delete() {
+fn inline_abandoned_implicit_chunk_cleared_by_delete() {
     let mut t = Terminal::new(10, 3, 10);
     let _ = t.take_responses();
     t.feed(b"\x1b_Gf=32,s=1,v=1,m=1;AAAA\x1b\\");
@@ -1370,17 +1361,17 @@ fn resize_during_alt_screen_preserves_primary_scrollback() {
 }
 
 #[test]
-fn kitty_functional_keys_keep_legacy_encodings() {
+fn keyboard_protocol_functional_keys_keep_legacy_encodings() {
     let mut t = Terminal::new(10, 2, 10);
     t.feed(b"\x1b[>1u");
     let plain = KeyInput {
-        code: KITTY_KEY_UP,
+        code: KEY_UP,
         ..Default::default()
     };
     assert_eq!(t.encode_key(&plain), b"\x1b[A");
     let shifted = KeyInput {
-        code: KITTY_KEY_UP,
-        mods: KITTY_MOD_SHIFT,
+        code: KEY_UP,
+        mods: KEY_MOD_SHIFT,
         ..Default::default()
     };
     assert_eq!(t.encode_key(&shifted), b"\x1b[1;2A");
@@ -1437,7 +1428,7 @@ fn sgr_rejects_out_of_range_extended_colors() {
 }
 
 #[test]
-fn kitty_graphics_caps_image_count() {
+fn inline_graphics_caps_image_count() {
     let mut t = Terminal::new(10, 2, 10);
     for id in 1..=600u32 {
         let seq = format!("\x1b_Ga=t,f=32,s=1,v=1,i={id};/wAAAA==\x1b\\");

@@ -6,7 +6,7 @@
 
 <p align="center">
   A calmer, sharper terminal for Linux — a native Rust GPU
-  renderer, a Kitty-parity emulator and a focused, themeable interface. No
+  renderer, a full VT emulator and a focused, themeable interface. No
   browser, no WebKit, no Electron.
 </p>
 
@@ -36,7 +36,7 @@ Darky 0.4 is a packaged native Linux app:
   separate appearance modes (Light, Dark, Follow system), three surface presets,
   translucent rounded window
 - tabs titled with the shell's current directory and full-path tooltips
-- Kitty keyboard protocol, Kitty graphics protocol, full SGR, hyperlinks,
+- extended keyboard protocol (CSI u), inline graphics protocol (APC G), full SGR, hyperlinks,
   clipboard, mouse reporting, shell integration markers and scrollback
 - multi-architecture Linux packages for `x86_64` and `aarch64`:
   Debian `.deb`, Fedora/RHEL/openSUSE `.rpm`, Arch `.pkg.tar.zst`, Alpine
@@ -77,9 +77,9 @@ Darky 0.4 is a packaged native Linux app:
   OSC 4/10/11/12 colour queries
 - Device attributes, DSR/CPR, DECRQM private-mode queries, DECSCUSR,
   `CSI 14t`/`CSI 16t`/`CSI 18t` window-size reports
-- Kitty keyboard protocol: flag stack, progressive enhancement, key
+- extended keyboard protocol (CSI u): flag stack, progressive enhancement, key
   reporting modes and associated text (including `u`-encoded keys)
-- Kitty graphics protocol: PNG/RGB/RGBA payloads, chunked transfers,
+- inline graphics protocol (APC G): PNG/RGB/RGBA payloads, chunked transfers,
   placements pinned to absolute lines, cursor advance (`C=1`), deletions and
   error replies; images render as GPU quads, including negative-z images
   drawn below text
@@ -150,7 +150,7 @@ Darky 0.4 is a packaged native Linux app:
 - `closeOnExit` (default `true`) closes a tab/pane when its shell exits and
   quits when the last one is gone; set it to `false` to keep the window open
   on the "process exited" message
-- `config.json` and the kitty-style `darky.conf` are polled for changes
+- `config.json` and the flat `option value` `darky.conf` are polled for changes
   (edits or `darky-theme`) and applied to every tab, pane and overlay without
   restarting the window
 - Startup banner is opt-in: the fastfetch bat banner is no longer run by your
@@ -250,7 +250,7 @@ cargo build --release --locked -p darky
 
 The original Darky shell/theme installer has been rewritten in Rust in
 `crates/darky-legacy`, while its themes and templates remain under `legacy/`.
-It provides the full theme stack (Starship, Fastfetch, kitty/Alacritty/WezTerm/
+It provides the full theme stack (Starship, Fastfetch, Alacritty/WezTerm/
 Ghostty/Foot presets, KDE/Hyprland glass and zsh plugins) in addition to the
 Darky app, and writes the same `~/.config/darky/config.json` that Darky reads:
 
@@ -431,11 +431,11 @@ Darky keeps its settings in two files:
 
 ```text
 ~/.config/darky/config.json   # JSON store used by the app and darky-theme
-~/.config/darky/darky.conf    # kitty-style, human-editable mirror
+~/.config/darky/darky.conf    # flat option value, human-editable mirror
 ```
 
 Both are created on first launch (and `darky.conf` is regenerated if missing).
-`darky.conf` uses kitty-style `option value` lines and `#` comments, so it is
+`darky.conf` uses flat `option value` lines and `#` comments, so it is
 easy to edit by hand; when present its options are applied on top of
 `config.json`, and the app rewrites it whenever settings change so the two
 stay in sync. Darky polls both files for edits and applies them live. Point
@@ -449,7 +449,7 @@ still honoured.
 Example `darky.conf`:
 
 ```conf
-# Darky configuration (kitty-style)
+# Darky configuration (option value format)
 theme blue
 mode system            # dark, light or system
 preset matte           # glass, matte, solid or custom
@@ -734,9 +734,9 @@ already exists it exits with an error instead of modifying it. Pushing to
 │   │   ├── src/appearance.rs   # system light/dark detection + watcher
 │   │   ├── src/icons.rs        # KDE decoration / icon theme window controls
 │   │   └── src/i18n.rs         # EN/FA strings, locale detection, RTL
-│   ├── darky-term/             # VT/Kitty emulator (parser, grid, protocols)
+│   ├── darky-term/             # VT emulator (parser, grid, protocols)
 │   │   ├── src/terminal.rs     # CSI/OSC/DCS/APC dispatch, SGR, modes
-│   │   ├── src/kitty_graphics.rs
+│   │   ├── src/inline_graphics.rs
 │   │   └── tests/emulator.rs   # 59 integration tests
 │   ├── darky-render/           # wgpu/glyphon renderer and theme model
 │   │   ├── src/renderer.rs     # offscreen target, quad/image/text passes
@@ -776,11 +776,11 @@ serialises clean rounded JSON.
 
 `Terminal` is transport-agnostic: it consumes bytes and produces a styled cell
 grid, cursor state, title/CWD, clipboard and hyperlink events, emulator
-responses and Kitty keyboard/graphics state. It implements main/alt screens,
+responses and extended keyboard/inline graphics state. It implements main/alt screens,
 scrollback with viewport scrolling, scroll regions, wide and combining cells,
 all SGR variants including dotted/dashed/curly underlines and underline colour,
-OSC 0/2/4/7/8/10/11/12/52/133, DA/DSR/DECRQM, private modes, legacy and Kitty
-keyboard encodings, mouse report encodings and Kitty graphics PNG/RGB payloads
+OSC 0/2/4/7/8/10/11/12/52/133, DA/DSR/DECRQM, private modes, legacy and extended
+keyboard encodings, mouse report encodings and inline graphics PNG/RGB payloads
 with chunking. `crates/darky-term/tests/emulator.rs` covers these paths.
 
 ### App (`crates/darky-app`)
@@ -793,7 +793,7 @@ and clipboard bridge; `main.rs` is the thin desktop entry point.
 `darky-render::theme::{resolve_theme, theme_for_color}` combine the colour
 family with the appearance mode. `ui.rs` builds the renderer scene each frame:
 custom top bar with system-theme window controls (Breeze-style fallback),
-tabs, terminal viewport with selection/cursor/hyperlinks/Kitty images,
+tabs, terminal viewport with selection/cursor/hyperlinks/inline images,
 tooltips and the scrollable settings panel. `darky-core::pty` owns PTY spawning, I/O and
 `/proc/<pid>/cwd` lookup; `darky-core::config` resolves paths
 (`DARKY_CONFIG`, `~/.config/darky`, migration fallback), validates JSON and

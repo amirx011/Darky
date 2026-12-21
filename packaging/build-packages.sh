@@ -313,7 +313,7 @@ if wants deb; then
         printf 'Homepage: https://github.com/amirx011/Darky\n'
         printf 'Description: native GPU terminal with themes, tabs and matte glass\n'
         printf ' Darky is a native Linux terminal emulator written in Rust with a\n'
-        printf ' custom wgpu/winit GPU renderer, a Kitty-parity VT emulator and\n'
+        printf ' custom wgpu/winit GPU renderer, a full VT emulator and\n'
         printf ' no WebKit or browser dependency. It ships twelve colour palettes\n'
         printf ' across six colour families with Light, Dark and Follow system\n'
         printf ' appearance modes, three surface presets, tabs that follow the\n'

@@ -1,7 +1,7 @@
 # Legacy Darky shell themes (Rust)
 
 This directory contains the original Darky shell-theme assets: Starship,
-Fastfetch, bat, terminal profiles (kitty, Alacritty, WezTerm, Ghostty, Foot,
+Fastfetch, bat, terminal profiles (Alacritty, WezTerm, Ghostty, Foot,
 Konsole, GNOME Terminal, XFCE Terminal, …), colour schemes and templates.
 
 The legacy installer, uninstaller, state backup module and `darky-theme`

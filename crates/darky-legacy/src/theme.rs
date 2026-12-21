@@ -7,9 +7,8 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const TERMINAL_TABLE: [(&str, &str); 14] = [
+pub const TERMINAL_TABLE: [(&str, &str); 13] = [
     ("konsole", "konsole"),
-    ("kitty", "kitty"),
     ("alacritty", "alacritty"),
     ("wezterm", "wezterm"),
     ("foot", "foot"),
@@ -371,7 +370,7 @@ pub fn darky_terminal_config_path() -> PathBuf {
     app::darky_config_path()
 }
 
-/// Path of the kitty-style `darky.conf` kept in sync with `config.json`.
+/// Path of the option-value style `darky.conf` kept in sync with `config.json`.
 pub fn darky_conf_path() -> PathBuf {
     if let Some(explicit) = app::env_nonempty("DARKY_CONF") {
         return PathBuf::from(explicit);

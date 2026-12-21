@@ -870,7 +870,7 @@ impl Renderer {
                 continue;
             }
             let texture = device.create_texture(&TextureDescriptor {
-                label: Some("darky kitty image"),
+                label: Some("darky inline image"),
                 size: Extent3d {
                     width: image.width,
                     height: image.height,

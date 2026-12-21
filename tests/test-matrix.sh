@@ -13,7 +13,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # individual fake tool scripts, never on PATH wholesale (it contains every
 # terminal).
 ALL_DESKTOPS="kde gnome xfce hyprland"
-ALL_TERMS="konsole kitty alacritty wezterm foot ghostty blackbox tilix gnome-terminal xfce4-terminal terminator xterm urxvt st"
+ALL_TERMS="konsole alacritty wezterm foot ghostty blackbox tilix gnome-terminal xfce4-terminal terminator xterm urxvt st"
 DESKTOPS="${DARKY_TEST_DESKTOP:-$ALL_DESKTOPS}"
 TERMS="${DARKY_TEST_TERMINALS:-$ALL_TERMS}"
 DESKTOPS="${DESKTOPS//,/ }"
@@ -57,10 +57,6 @@ check_term_theme() {
             [ -f "$HOME/.local/share/konsole/Darky.profile" ] \
                 && grep -q '^ColorScheme=DarkyBlue' "$HOME/.local/share/konsole/Darky.profile" \
                 && [ -f "$HOME/.local/share/konsole/DarkyBlue.colorscheme" ]
-            ;;
-        kitty)
-            [ -f "$HOME/.config/kitty/darky.conf" ] \
-                && grep -q '151C24' "$HOME/.config/kitty/darky.conf"
             ;;
         alacritty)
             [ -f "$HOME/.config/alacritty/darky.toml" ] \

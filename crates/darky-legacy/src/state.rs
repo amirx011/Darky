@@ -38,7 +38,6 @@ pub fn detect_current_terminal() -> String {
         matches!(
             t,
             "konsole"
-                | "kitty"
                 | "alacritty"
                 | "wezterm"
                 | "foot"
@@ -83,7 +82,6 @@ pub fn detect_current_terminal() -> String {
     }
     for t in [
         "konsole",
-        "kitty",
         "alacritty",
         "wezterm",
         "foot",
@@ -201,7 +199,6 @@ pub fn save_terminal_state(terminals: &[String]) -> bool {
     }
     for f in [
         home.join(".config/konsolerc"),
-        home.join(".config/kitty/kitty.conf"),
         home.join(".config/alacritty/alacritty.toml"),
         home.join(".config/wezterm/wezterm.lua"),
         home.join(".config/foot/foot.ini"),
@@ -270,17 +267,6 @@ pub fn save_theme_snapshot() -> bool {
             }
         }
     }
-    let mut kitty_theme = String::new();
-    let kitty = home.join(".config/kitty/kitty.conf");
-    if kitty.is_file() {
-        for line in app::lines_of(&kitty) {
-            let t = line.trim_start();
-            if t.starts_with("include ") || t.starts_with("include\t") {
-                kitty_theme = t.split_whitespace().nth(1).unwrap_or("").to_string();
-                break;
-            }
-        }
-    }
     let alacritty = home.join(".config/alacritty/alacritty.toml");
     let alacritty_theme = if alacritty.is_file() && app::file_contains(&alacritty, "[colors]") {
         "custom"
@@ -326,7 +312,6 @@ pub fn save_theme_snapshot() -> bool {
         "# Darky — colour themes used BEFORE theming".to_string(),
         format!("SAVED_AT={now}"),
         format!("KONSOLE_SCHEME={konsole_scheme}"),
-        format!("KITTY_THEME={kitty_theme}"),
         format!("ALACRITTY_THEME={alacritty_theme}"),
         format!("FOOT_THEME={foot_theme}"),
         format!("XTERM_THEME={xterm_theme}"),
@@ -421,23 +406,6 @@ fn remove_darky_theme_integration(home: &Path) -> bool {
     }
 
     let mut did = false;
-
-    // Kitty: drop only the Darky include line.
-    let kitty_cfg = home.join(".config/kitty/kitty.conf");
-    if remove_lines_where(&kitty_cfg, |line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("include")
-            && trimmed
-                .split_whitespace()
-                .nth(1)
-                .is_some_and(|arg| arg == "darky.conf" || arg.ends_with("/darky.conf"))
-    }) {
-        did = true;
-    }
-    let kitty_theme = home.join(".config/kitty/darky.conf");
-    if kitty_theme.is_file() && fs::remove_file(&kitty_theme).is_ok() {
-        did = true;
-    }
 
     // Alacritty: remove only the Darky import entry, keeping user imports.
     let alac_cfg = home.join(".config/alacritty/alacritty.toml");
@@ -809,7 +777,6 @@ pub fn restore_terminal_state() -> bool {
     let mut restored = false;
     for (name, target) in [
         ("konsolerc", home.join(".config/konsolerc")),
-        ("kitty.conf", home.join(".config/kitty/kitty.conf")),
         (
             "alacritty.toml",
             home.join(".config/alacritty/alacritty.toml"),
@@ -885,7 +852,6 @@ pub fn restore_terminal_state() -> bool {
     app::info(&format!("Reopening your previous terminal ({term})..."));
     let known = [
         "konsole",
-        "kitty",
         "alacritty",
         "wezterm",
         "foot",

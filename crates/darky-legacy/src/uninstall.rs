@@ -322,7 +322,6 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
     let konsole_dir = home.join(".local/share/konsole");
     let konsolerc = home.join(".config/konsolerc");
 
-    let kitty_conf = home.join(".config/kitty/darky.conf");
     let alacritty_theme = home.join(".config/alacritty/darky.toml");
     let wezterm_theme = home.join(".config/wezterm/darky.lua");
     let wezterm_hook = home.join(".config/wezterm/darky-hook.lua");
@@ -341,7 +340,6 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
     let mut found = false;
     found |= konsole_dir.join("Darky.profile").is_file();
     found |= has_darky_files(&konsole_dir, ".colorscheme");
-    found |= kitty_conf.is_file();
     found |= alacritty_theme.is_file();
     found |= wezterm_theme.is_file() || wezterm_hook.is_file();
     found |= foot_theme.is_file();
@@ -376,13 +374,6 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
         let _ = fs::remove_file(konsole_dir.join("Darky.profile"));
         remove_darky_files(&konsole_dir, ".colorscheme");
         app::success("Konsole: theme files removed.");
-    }
-
-    // Kitty.
-    if kitty_conf.is_file() {
-        let _ = fs::remove_file(&kitty_conf);
-        remove_matching(&home.join(".config/kitty/kitty.conf"), "include darky.conf");
-        app::success("Kitty: theme removed.");
     }
 
     // Alacritty — remove only the Darky entry, never the user's other imports.

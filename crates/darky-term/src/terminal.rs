@@ -1,42 +1,42 @@
-//! Native terminal emulator: VT parser state, Kitty keyboard/graphics
+//! Native terminal emulator: VT parser state, extended keyboard / inline graphics
 //! protocols, scrollback, SGR, cursor and screen modes.
 
 use crate::color::{Cell, Color, Pen, Rgb, UnderlineStyle};
 use crate::grid::{Line, SavedCursor, Screen, Scrollback};
-use crate::kitty_graphics::KittyGraphics;
+use crate::inline_graphics::InlineGraphics;
 use crate::parser::Parser;
 use unicode_width::UnicodeWidthChar;
 
-pub const KITTY_MOD_SHIFT: u8 = 0x01;
-pub const KITTY_MOD_ALT: u8 = 0x02;
-pub const KITTY_MOD_CTRL: u8 = 0x04;
-pub const KITTY_MOD_SUPER: u8 = 0x08;
-pub const KITTY_MOD_HYPER: u8 = 0x10;
-pub const KITTY_MOD_META: u8 = 0x20;
-pub const KITTY_MOD_CAPS_LOCK: u8 = 0x40;
-pub const KITTY_MOD_NUM_LOCK: u8 = 0x80;
+pub const KEY_MOD_SHIFT: u8 = 0x01;
+pub const KEY_MOD_ALT: u8 = 0x02;
+pub const KEY_MOD_CTRL: u8 = 0x04;
+pub const KEY_MOD_SUPER: u8 = 0x08;
+pub const KEY_MOD_HYPER: u8 = 0x10;
+pub const KEY_MOD_META: u8 = 0x20;
+pub const KEY_MOD_CAPS_LOCK: u8 = 0x40;
+pub const KEY_MOD_NUM_LOCK: u8 = 0x80;
 
-pub const KITTY_KB_DISAMBIGUATE: u8 = 0x01;
-pub const KITTY_KB_REPORT_EVENTS: u8 = 0x02;
-pub const KITTY_KB_ALTERNATE_KEYS: u8 = 0x04;
-pub const KITTY_KB_ALL_KEYS: u8 = 0x08;
-pub const KITTY_KB_ASSOCIATED_TEXT: u8 = 0x10;
+pub const KB_DISAMBIGUATE: u8 = 0x01;
+pub const KB_REPORT_EVENTS: u8 = 0x02;
+pub const KB_ALTERNATE_KEYS: u8 = 0x04;
+pub const KB_ALL_KEYS: u8 = 0x08;
+pub const KB_ASSOCIATED_TEXT: u8 = 0x10;
 
-pub const KITTY_KEY_ESCAPE: u32 = 27;
-pub const KITTY_KEY_ENTER: u32 = 13;
-pub const KITTY_KEY_TAB: u32 = 9;
-pub const KITTY_KEY_BACKSPACE: u32 = 127;
-pub const KITTY_KEY_INSERT: u32 = 57348;
-pub const KITTY_KEY_DELETE: u32 = 57349;
-pub const KITTY_KEY_LEFT: u32 = 57417;
-pub const KITTY_KEY_RIGHT: u32 = 57418;
-pub const KITTY_KEY_UP: u32 = 57419;
-pub const KITTY_KEY_DOWN: u32 = 57420;
-pub const KITTY_KEY_PAGE_UP: u32 = 57421;
-pub const KITTY_KEY_PAGE_DOWN: u32 = 57422;
-pub const KITTY_KEY_HOME: u32 = 57423;
-pub const KITTY_KEY_END: u32 = 57424;
-pub const KITTY_KEY_F1: u32 = 57364;
+pub const KEY_ESCAPE: u32 = 27;
+pub const KEY_ENTER: u32 = 13;
+pub const KEY_TAB: u32 = 9;
+pub const KEY_BACKSPACE: u32 = 127;
+pub const KEY_INSERT: u32 = 57348;
+pub const KEY_DELETE: u32 = 57349;
+pub const KEY_LEFT: u32 = 57417;
+pub const KEY_RIGHT: u32 = 57418;
+pub const KEY_UP: u32 = 57419;
+pub const KEY_DOWN: u32 = 57420;
+pub const KEY_PAGE_UP: u32 = 57421;
+pub const KEY_PAGE_DOWN: u32 = 57422;
+pub const KEY_HOME: u32 = 57423;
+pub const KEY_END: u32 = 57424;
+pub const KEY_F1: u32 = 57364;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyEventType {
@@ -89,7 +89,7 @@ pub enum TerminalEvent {
 }
 
 #[derive(Clone, Debug, Default)]
-struct KittyKeyboardState {
+struct KeyboardProtocolState {
     flags: u8,
     stack: Vec<u8>,
 }
@@ -103,7 +103,7 @@ pub struct Terminal {
     scrollback: Scrollback,
     pub scroll_offset: usize,
     /// Total lines ever pushed to the scrollback (used to pin the viewport
-    /// and Kitty placements while output keeps arriving).
+    /// and inline graphics placements while output keeps arriving).
     pub scrolled_lines: u64,
     /// Pixel size of one cell and of the text area, set by the UI.
     pub cell_px: (u32, u32),
@@ -138,8 +138,8 @@ pub struct Terminal {
     pub focus_reporting: bool,
     pub mouse_mode: MouseMode,
     pub mouse_encoding: MouseEncoding,
-    kitty_keyboard: KittyKeyboardState,
-    pub graphics: KittyGraphics,
+    keyboard_protocol: KeyboardProtocolState,
+    pub graphics: InlineGraphics,
     pub default_fg: Rgb,
     pub default_bg: Rgb,
     pub cursor_color: Rgb,
@@ -219,8 +219,8 @@ impl Terminal {
             focus_reporting: false,
             mouse_mode: MouseMode::Off,
             mouse_encoding: MouseEncoding::X10,
-            kitty_keyboard: KittyKeyboardState::default(),
-            graphics: KittyGraphics::new(),
+            keyboard_protocol: KeyboardProtocolState::default(),
+            graphics: InlineGraphics::new(),
             default_fg: DEFAULT_FG,
             default_bg: DEFAULT_BG,
             cursor_color: DEFAULT_CURSOR,
@@ -459,8 +459,8 @@ impl Terminal {
         self.alt_active
     }
 
-    pub fn kitty_keyboard_flags(&self) -> u8 {
-        self.kitty_keyboard.flags
+    pub fn keyboard_protocol_flags(&self) -> u8 {
+        self.keyboard_protocol.flags
     }
 
     pub fn take_responses(&mut self) -> Vec<u8> {
@@ -1261,7 +1261,7 @@ impl Terminal {
         self.focus_reporting = false;
         self.mouse_mode = MouseMode::Off;
         self.mouse_encoding = MouseEncoding::X10;
-        self.kitty_keyboard = KittyKeyboardState::default();
+        self.keyboard_protocol = KeyboardProtocolState::default();
         self.slrm_enabled = false;
         self.left_margin = 0;
         self.right_margin = cols;
@@ -1295,7 +1295,7 @@ impl Terminal {
         self.cursor_visible = true;
         self.cursor_blink = self.default_cursor_blink;
         self.cursor_shape = self.default_cursor_shape;
-        self.kitty_keyboard = KittyKeyboardState::default();
+        self.keyboard_protocol = KeyboardProtocolState::default();
         self.mouse_mode = MouseMode::Off;
         self.bracketed_paste = false;
         self.focus_reporting = false;
@@ -1816,8 +1816,8 @@ impl Terminal {
                 self.push_response(b"\x1b[?62;4;6;22c");
             }
             b'u' => {
-                // Kitty keyboard query
-                let flags = self.kitty_keyboard.flags;
+                // Extended keyboard protocol query
+                let flags = self.keyboard_protocol.flags;
                 self.push_response(format!("\x1b[?{}u", flags).as_bytes());
             }
             b'p' => {
@@ -1837,12 +1837,14 @@ impl Terminal {
         match final_byte {
             b'u' => {
                 let flags = values.first().copied().unwrap_or(0).min(31) as u8;
-                const MAX_KITTY_KB_STACK: usize = 64;
-                if self.kitty_keyboard.stack.len() >= MAX_KITTY_KB_STACK {
-                    self.kitty_keyboard.stack.remove(0);
+                const MAX_KEY_STACK: usize = 64;
+                if self.keyboard_protocol.stack.len() >= MAX_KEY_STACK {
+                    self.keyboard_protocol.stack.remove(0);
                 }
-                self.kitty_keyboard.stack.push(self.kitty_keyboard.flags);
-                self.kitty_keyboard.flags = flags;
+                self.keyboard_protocol
+                    .stack
+                    .push(self.keyboard_protocol.flags);
+                self.keyboard_protocol.flags = flags;
             }
             b'c' => {
                 // DA2
@@ -1866,10 +1868,10 @@ impl Terminal {
         if final_byte == b'u' {
             let count = values.first().copied().unwrap_or(1).max(1) as usize;
             for _ in 0..count {
-                if let Some(flags) = self.kitty_keyboard.stack.pop() {
-                    self.kitty_keyboard.flags = flags;
+                if let Some(flags) = self.keyboard_protocol.stack.pop() {
+                    self.keyboard_protocol.flags = flags;
                 } else {
-                    self.kitty_keyboard.flags = 0;
+                    self.keyboard_protocol.flags = 0;
                     break;
                 }
             }
@@ -1882,9 +1884,9 @@ impl Terminal {
             let flags = values.first().copied().unwrap_or(0).min(31) as u8;
             let mode = values.get(1).copied().unwrap_or(1);
             match mode {
-                2 => self.kitty_keyboard.flags |= flags,
-                3 => self.kitty_keyboard.flags &= !flags,
-                _ => self.kitty_keyboard.flags = flags,
+                2 => self.keyboard_protocol.flags |= flags,
+                3 => self.keyboard_protocol.flags &= !flags,
+                _ => self.keyboard_protocol.flags = flags,
             }
         }
     }
@@ -2393,14 +2395,14 @@ impl Terminal {
         }
     }
 
-    /// Encode a key event using the current Kitty keyboard protocol stack,
+    /// Encode a key event using the current extended keyboard protocol stack,
     /// falling back to legacy xterm escape sequences when flags are zero.
     pub fn encode_key(&self, input: &KeyInput) -> Vec<u8> {
-        let flags = self.kitty_keyboard.flags;
+        let flags = self.keyboard_protocol.flags;
         let special = is_special_key(input.code);
         let has_mods = input.mods != 0;
         if flags != 0
-            && ((flags & KITTY_KB_ALL_KEYS) != 0
+            && ((flags & KB_ALL_KEYS) != 0
                 || has_mods
                 || special
                 || input.event_type != KeyEventType::Press)
@@ -2409,24 +2411,21 @@ impl Terminal {
             // Backspace keys keep their legacy encoding; only modified
             // presses or the "report all keys" flag use CSI-u. This matters
             // for full-screen shells like fish that enable disambiguation.
-            if (flags & KITTY_KB_ALL_KEYS) == 0
-                && !has_mods
-                && input.event_type == KeyEventType::Press
-            {
+            if (flags & KB_ALL_KEYS) == 0 && !has_mods && input.event_type == KeyEventType::Press {
                 match input.code {
-                    KITTY_KEY_ENTER => return b"\r".to_vec(),
-                    KITTY_KEY_TAB => return b"\t".to_vec(),
-                    KITTY_KEY_BACKSPACE => return vec![0x7f],
+                    KEY_ENTER => return b"\r".to_vec(),
+                    KEY_TAB => return b"\t".to_vec(),
+                    KEY_BACKSPACE => return vec![0x7f],
                     _ => {}
                 }
             }
             // Functional keys (arrows, Home/End, Insert/Delete/PgUp/PgDn,
-            // F1..F12) keep their legacy CSI/SS3 encodings under the Kitty
+            // F1..F12) keep their legacy CSI/SS3 encodings under the inline graphics
             // protocol, with modifier/event subparameters instead of CSI-u.
-            if let Some(seq) = encode_kitty_special(input, flags, self.app_cursor_keys) {
+            if let Some(seq) = encode_extended_special(input, flags, self.app_cursor_keys) {
                 return seq;
             }
-            return encode_kitty_key(input, flags);
+            return encode_extended_key(input, flags);
         }
         // Application keypad mode (DECKPAM) only affects unmodified keypad
         // keys in legacy mode.
@@ -2439,7 +2438,7 @@ impl Terminal {
             }
         }
         if let Some(text) = &input.text {
-            if !text.is_empty() && !(input.mods & (KITTY_MOD_CTRL | KITTY_MOD_ALT) != 0) {
+            if !text.is_empty() && !(input.mods & (KEY_MOD_CTRL | KEY_MOD_ALT) != 0) {
                 return text.as_bytes().to_vec();
             }
         }
@@ -2449,9 +2448,9 @@ impl Terminal {
             return seq;
         }
         if let Some(ch) = input.text.as_ref().and_then(|t| t.chars().next()) {
-            if input.mods & KITTY_MOD_CTRL != 0 {
+            if input.mods & KEY_MOD_CTRL != 0 {
                 if let Some(byte) = ctrl_byte(ch) {
-                    return if input.mods & KITTY_MOD_ALT != 0 {
+                    return if input.mods & KEY_MOD_ALT != 0 {
                         vec![0x1b, byte]
                     } else {
                         vec![byte]
@@ -2459,7 +2458,7 @@ impl Terminal {
                 }
             }
             let mut out = Vec::new();
-            if input.mods & KITTY_MOD_ALT != 0 {
+            if input.mods & KEY_MOD_ALT != 0 {
                 out.push(0x1b);
             }
             let mut buf = [0u8; 4];
@@ -2472,7 +2471,7 @@ impl Terminal {
                 return ch.encode_utf8(&mut buf).as_bytes().to_vec();
             }
         }
-        if input.mods & KITTY_MOD_ALT != 0 {
+        if input.mods & KEY_MOD_ALT != 0 {
             vec![0x1b]
         } else {
             Vec::new()
@@ -2728,32 +2727,32 @@ fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<
 fn is_special_key(code: u32) -> bool {
     matches!(
         code,
-        KITTY_KEY_ESCAPE
-            | KITTY_KEY_ENTER
-            | KITTY_KEY_TAB
-            | KITTY_KEY_BACKSPACE
-            | KITTY_KEY_INSERT
-            | KITTY_KEY_DELETE
-            | KITTY_KEY_LEFT
-            | KITTY_KEY_RIGHT
-            | KITTY_KEY_UP
-            | KITTY_KEY_DOWN
-            | KITTY_KEY_PAGE_UP
-            | KITTY_KEY_PAGE_DOWN
-            | KITTY_KEY_HOME
-            | KITTY_KEY_END
+        KEY_ESCAPE
+            | KEY_ENTER
+            | KEY_TAB
+            | KEY_BACKSPACE
+            | KEY_INSERT
+            | KEY_DELETE
+            | KEY_LEFT
+            | KEY_RIGHT
+            | KEY_UP
+            | KEY_DOWN
+            | KEY_PAGE_UP
+            | KEY_PAGE_DOWN
+            | KEY_HOME
+            | KEY_END
     ) || (57364..=57375).contains(&code)
 }
 
-/// Legacy-compatible encoding for functional keys under the Kitty keyboard
+/// Legacy-compatible encoding for functional keys under the extended keyboard
 /// protocol: CSI/SS3 sequences with `;modifier:event` subparameters.
-fn encode_kitty_special(input: &KeyInput, flags: u8, app_cursor: bool) -> Option<Vec<u8>> {
+fn encode_extended_special(input: &KeyInput, flags: u8, app_cursor: bool) -> Option<Vec<u8>> {
     let code = input.code;
     let tilde = match code {
-        KITTY_KEY_INSERT => Some(2),
-        KITTY_KEY_DELETE => Some(3),
-        KITTY_KEY_PAGE_UP => Some(5),
-        KITTY_KEY_PAGE_DOWN => Some(6),
+        KEY_INSERT => Some(2),
+        KEY_DELETE => Some(3),
+        KEY_PAGE_UP => Some(5),
+        KEY_PAGE_DOWN => Some(6),
         57368 => Some(15),
         57369 => Some(17),
         57370 => Some(18),
@@ -2769,19 +2768,19 @@ fn encode_kitty_special(input: &KeyInput, flags: u8, app_cursor: bool) -> Option
         57365 => Some(b'Q'),
         57366 => Some(b'R'),
         57367 => Some(b'S'),
-        KITTY_KEY_UP => Some(b'A'),
-        KITTY_KEY_DOWN => Some(b'B'),
-        KITTY_KEY_RIGHT => Some(b'C'),
-        KITTY_KEY_LEFT => Some(b'D'),
-        KITTY_KEY_HOME => Some(b'H'),
-        KITTY_KEY_END => Some(b'F'),
+        KEY_UP => Some(b'A'),
+        KEY_DOWN => Some(b'B'),
+        KEY_RIGHT => Some(b'C'),
+        KEY_LEFT => Some(b'D'),
+        KEY_HOME => Some(b'H'),
+        KEY_END => Some(b'F'),
         _ => None,
     };
     if tilde.is_none() && final_byte.is_none() {
         return None;
     }
     let modifier = 1 + input.mods as u16;
-    let report_events = flags & KITTY_KB_REPORT_EVENTS != 0;
+    let report_events = flags & KB_REPORT_EVENTS != 0;
     let event = match input.event_type {
         KeyEventType::Press => 1,
         KeyEventType::Repeat => 2,
@@ -2814,7 +2813,7 @@ fn encode_kitty_special(input: &KeyInput, flags: u8, app_cursor: bool) -> Option
 
 /// SS3 sequences for numeric/operator keypad keys in application keypad mode.
 fn app_keypad_sequence(input: &KeyInput) -> Option<Vec<u8>> {
-    if input.code == KITTY_KEY_ENTER {
+    if input.code == KEY_ENTER {
         return Some(b"\x1bOM".to_vec());
     }
     let ch = match input.code {
@@ -2834,12 +2833,10 @@ fn app_keypad_sequence(input: &KeyInput) -> Option<Vec<u8>> {
     Some(vec![0x1b, b'O', byte])
 }
 
-fn encode_kitty_key(input: &KeyInput, flags: u8) -> Vec<u8> {
+fn encode_extended_key(input: &KeyInput, flags: u8) -> Vec<u8> {
     let mut seq = String::from("\x1b[");
     seq.push_str(&input.code.to_string());
-    if flags & KITTY_KB_ALTERNATE_KEYS != 0
-        && (input.shifted.is_some() || input.base_layout.is_some())
-    {
+    if flags & KB_ALTERNATE_KEYS != 0 && (input.shifted.is_some() || input.base_layout.is_some()) {
         seq.push(':');
         if let Some(shifted) = input.shifted {
             seq.push_str(&shifted.to_string());
@@ -2856,23 +2853,20 @@ fn encode_kitty_key(input: &KeyInput, flags: u8) -> Vec<u8> {
         KeyEventType::Release => 3,
     };
     let mut wrote_modifiers = false;
-    if flags & KITTY_KB_REPORT_EVENTS != 0
-        || input.mods != 0
-        || input.event_type != KeyEventType::Press
-    {
+    if flags & KB_REPORT_EVENTS != 0 || input.mods != 0 || input.event_type != KeyEventType::Press {
         seq.push(';');
         seq.push_str(&modifiers.to_string());
-        if flags & KITTY_KB_REPORT_EVENTS != 0 {
+        if flags & KB_REPORT_EVENTS != 0 {
             seq.push(':');
             seq.push_str(&event_type.to_string());
         }
         wrote_modifiers = true;
     }
-    if flags & KITTY_KB_ASSOCIATED_TEXT != 0 && input.event_type != KeyEventType::Release {
+    if flags & KB_ASSOCIATED_TEXT != 0 && input.event_type != KeyEventType::Release {
         if let Some(text) = &input.text {
             if !text.is_empty() {
                 if !wrote_modifiers {
-                    seq.push_str(if flags & KITTY_KB_REPORT_EVENTS != 0 {
+                    seq.push_str(if flags & KB_REPORT_EVENTS != 0 {
                         ";1:1"
                     } else {
                         ";1"
@@ -2911,10 +2905,10 @@ fn legacy_special(code: u32, app_cursor: bool, mods: u8) -> Option<Vec<u8>> {
     let modifier = 1 + mods as u16;
     // Tilde-style keys (Insert/Delete/PageUp/PageDown/F5..F12).
     let tilde = match code {
-        KITTY_KEY_INSERT => Some(2),
-        KITTY_KEY_DELETE => Some(3),
-        KITTY_KEY_PAGE_UP => Some(5),
-        KITTY_KEY_PAGE_DOWN => Some(6),
+        KEY_INSERT => Some(2),
+        KEY_DELETE => Some(3),
+        KEY_PAGE_UP => Some(5),
+        KEY_PAGE_DOWN => Some(6),
         57368 => Some(15),
         57369 => Some(17),
         57370 => Some(18),
@@ -2938,12 +2932,12 @@ fn legacy_special(code: u32, app_cursor: bool, mods: u8) -> Option<Vec<u8>> {
         57365 => b'Q',
         57366 => b'R',
         57367 => b'S',
-        KITTY_KEY_UP => b'A',
-        KITTY_KEY_DOWN => b'B',
-        KITTY_KEY_RIGHT => b'C',
-        KITTY_KEY_LEFT => b'D',
-        KITTY_KEY_HOME => b'H',
-        KITTY_KEY_END => b'F',
+        KEY_UP => b'A',
+        KEY_DOWN => b'B',
+        KEY_RIGHT => b'C',
+        KEY_LEFT => b'D',
+        KEY_HOME => b'H',
+        KEY_END => b'F',
         _ => return None,
     };
     let is_function_key = (57364..=57367).contains(&code);

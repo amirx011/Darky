@@ -190,7 +190,6 @@ pub fn dispatch(args: &[String]) -> i32 {
             let pal = palette_or_blue(theme_key);
             let writer: Option<fn(&palette::Palette, &str)> = match name {
                 "konsole" => Some(writers::theme_konsole),
-                "kitty" => Some(writers::theme_kitty),
                 "alacritty" => Some(writers::theme_alacritty),
                 "wezterm" => Some(writers::theme_wezterm),
                 "ghostty" => Some(writers::theme_ghostty),

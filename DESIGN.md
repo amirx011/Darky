@@ -23,8 +23,8 @@ The offscreen target uses two render passes so UI chrome can sit above
 terminal text without a second surface:
 
 1. `Clear` pass — scene quads (pane backgrounds, cell backgrounds, selection,
-   search highlights), below-text images (negative-z Kitty placements),
-   terminal text (`text_renderer`), then regular images (Kitty placements,
+   search highlights), below-text images (negative-z inline graphics placements),
+   terminal text (`text_renderer`), then regular images (inline graphics placements,
    logos; each instance carries its own clip rect)
 2. `Load` pass — UI quads (`ui_quads`: two-row top bar, split handles,
    settings background, search bar, palette, paste dialog, tooltips), UI text
@@ -81,7 +81,7 @@ cell and text-area sizes to the emulator. The emulator answers `CSI 14t`
 (text area pixels), `CSI 16t` (cell pixels) and `CSI 18t` (rows/cols) from that,
 and the PTY receives matching text-area pixel sizes on spawn and resize.
 
-Kitty placements store the absolute scrollback+screen line they were created on,
+Inline graphics placements store the absolute scrollback+screen line they were created on,
 so images scroll with the text instead of sticking to the viewport. Negative-z
 placements are routed to a below-text image list in the scene. At most 1024
 placements are retained; the oldest is evicted first.
@@ -156,7 +156,7 @@ resulting change is persisted with the debounced config writer.
   the legacy installer removes old shell-rc auto-run lines instead of adding
   them.
 - **Human-editable config:** `~/.config/darky/darky.conf` is a commented
-  kitty-style mirror of `config.json` created on first launch. It is parsed
+  flat `option value` mirror of `config.json` created on first launch. It is parsed
   with `Config::apply_conf` on top of the JSON values and rewritten with
   `Config::to_conf` when settings change; both files are polled for edits.
 - **OSC 52 clipboard writes are opt-in** (`allowOsc52`, default `false`):
@@ -176,7 +176,7 @@ safety without `unsafe`, per-cell glyph placement, IME preedit and cursor area,
 hyperlink interaction, word/line selection on absolute lines.
 
 P1 (done): persistent growable instance/vertex buffers, shaped-line text cache
-keyed by content, Kitty below-text placements, real XTGETTCAP replies, DECSLRM
+keyed by content, inline below-text placements, real XTGETTCAP replies, DECSLRM
 margins, config hot reload, OSC 133 prompt navigation and output selection.
 
 P2 (done): scrollback search, split panes, OSC 8 + auto URL click, command

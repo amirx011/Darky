@@ -43,7 +43,7 @@ Recommends:     wl-clipboard
 
 %description
 Darky is a native Linux terminal emulator written in Rust with a custom
-wgpu/winit GPU text renderer, a Kitty-parity VT emulator and no WebKit or
+wgpu/winit GPU text renderer, a full VT emulator and no WebKit or
 browser dependency. It ships twelve hand-tuned colour palettes across six
 colour families with Light, Dark and Follow system appearance modes, three
 surface presets, tabs that follow the shell's working directory, configurable

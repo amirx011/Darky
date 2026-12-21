@@ -93,13 +93,10 @@ ck "Xresources block incl glass removed" 'grep -qx "\*userResource: keep" "$HOME
 # colour-only restore strips Darky integration without clobbering user edits
 newhome un7
 mkdir -p "$HOME/.config/darky-backup/terminal-themes" \
-    "$HOME/.config/kitty" "$HOME/.config/alacritty" "$HOME/.config/foot" \
+    "$HOME/.config/alacritty" "$HOME/.config/foot" \
     "$HOME/.config/wezterm" "$HOME/.config/ghostty"
 printf 'SAVED_AT=old\n' > "$HOME/.config/darky-backup/terminal-themes/themes"
 # stale snapshots must never overwrite current user config
-printf 'include darky.conf\nfont_size 9\n' > "$HOME/.config/darky-backup/kitty.conf.darky-orig"
-printf 'include darky.conf\nfont_size 15\nuser_option yes\n' > "$HOME/.config/kitty/kitty.conf"
-printf 'background #000000\n' > "$HOME/.config/kitty/darky.conf"
 printf 'import = ["~/.config/alacritty/darky.toml"]\n' > "$HOME/.config/darky-backup/alacritty.toml.darky-orig"
 printf 'import = ["~/my-theme.toml", "~/.config/alacritty/darky.toml"]\n\n[window]\nopacity = 0.9\n' > "$HOME/.config/alacritty/alacritty.toml"
 printf '[colors]\n' > "$HOME/.config/alacritty/darky.toml"
@@ -120,7 +117,6 @@ URxvt*font: xft:JetBrains Mono:size=11
 EOF
 out="$("$BIN" __test restore-theme-only 2>&1)"; rc=$?
 ck "restore-theme-only succeeds" '[[ $rc -eq 0 && "$out" == *"Colour themes restored"* ]]'
-ck "kitty keeps post-install user edits, drops Darky include" 'grep -qx "font_size 15" "$HOME/.config/kitty/kitty.conf" && grep -qx "user_option yes" "$HOME/.config/kitty/kitty.conf" && ! grep -q "darky" "$HOME/.config/kitty/kitty.conf" && [ ! -f "$HOME/.config/kitty/darky.conf" ]'
 ck "alacritty keeps user import and settings, drops Darky import" 'grep -q "my-theme.toml" "$HOME/.config/alacritty/alacritty.toml" && ! grep -q "darky" "$HOME/.config/alacritty/alacritty.toml" && grep -q "opacity = 0.9" "$HOME/.config/alacritty/alacritty.toml" && [ ! -f "$HOME/.config/alacritty/darky.toml" ]'
 ck "foot keeps user edits, drops Darky include" 'grep -qx "font_size=15" "$HOME/.config/foot/foot.ini" && ! grep -q "darky" "$HOME/.config/foot/foot.ini" && [ ! -f "$HOME/.config/foot/darky.ini" ]'
 ck "wezterm keeps user lua, drops Darky require" 'grep -q "config.font_size = 14" "$HOME/.config/wezterm/wezterm.lua" && ! grep -q "darky" "$HOME/.config/wezterm/wezterm.lua" && [ ! -f "$HOME/.config/wezterm/darky.lua" ]'

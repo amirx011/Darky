@@ -147,7 +147,7 @@ impl SourceIcon {
     fn image(&self, id: u32, tint: [u8; 3], force_tint: bool, generation: u64) -> Image {
         let pixels = if force_tint || self.monochrome {
             let mut pixels = Vec::with_capacity(self.pixels.len());
-            for px in self.pixels.chunks_exact(4) {
+            for px in self.pixels.as_chunks::<4>().0 {
                 pixels.extend_from_slice(&[tint[0], tint[1], tint[2], px[3]]);
             }
             pixels
@@ -622,8 +622,10 @@ fn rasterize_svg(
     resources_dir: Option<&Path>,
     size: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let mut options = resvg::usvg::Options::default();
-    options.resources_dir = resources_dir.map(Path::to_path_buf);
+    let options = resvg::usvg::Options {
+        resources_dir: resources_dir.map(Path::to_path_buf),
+        ..Default::default()
+    };
     let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
     let original = tree.size();
     let w = original.width();
@@ -649,7 +651,7 @@ fn detect_monochrome(pixels: &[u8]) -> bool {
     let mut min = [255u8; 3];
     let mut max = [0u8; 3];
     let mut visible = 0usize;
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         if px[3] < 32 {
             continue;
         }
@@ -743,13 +745,17 @@ mod tests {
         let hover = source.image(WIN_MIN_HOVER_ID, [200, 210, 220], true, 1);
         let opaque = normal
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .find(|px| px[3] > 200)
             .expect("opaque pixel");
         assert_eq!(&opaque[..3], &[10, 20, 30]);
         let hover_px = hover
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .find(|px| px[3] > 200)
             .expect("opaque hover pixel");
         assert_eq!(&hover_px[..3], &[200, 210, 220]);

@@ -1678,7 +1678,7 @@ impl<'a> FrameBuilder<'a> {
         let cursor_color = term.theme_cursor();
         let (sel_bg, sel_fg) = selection_colors(self.theme);
 
-        // Kitty graphics placements.
+        // Inline graphics placements.
         let mut placements: Vec<_> = term.graphics.placements.iter().collect();
         placements.sort_by_key(|p| p.z_index);
         for placement in placements {

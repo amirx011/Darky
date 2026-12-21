@@ -421,7 +421,7 @@ impl Config {
         serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Apply a kitty-style `darky.conf` (`option value` lines, `#` comments)
+    /// Apply a flat option-value `darky.conf` (`option value` lines, `#` comments)
     /// on top of the current values. Unknown options and invalid values are
     /// ignored, matching the JSON loader.
     pub fn apply_conf(&mut self, raw: &str, presets: &PresetFile) {
@@ -542,7 +542,7 @@ impl Config {
         }
     }
 
-    /// Render the current settings as a commented kitty-style `darky.conf`.
+    /// Render the current settings as a commented flat option-value `darky.conf`.
     pub fn to_conf(&self) -> String {
         fn yes_no(v: bool) -> &'static str {
             if v {
@@ -564,7 +564,7 @@ impl Config {
             s
         }
         let mut out = String::new();
-        out.push_str("# Darky configuration (kitty-style)\n");
+        out.push_str("# Darky configuration (option value format)\n");
         out.push_str("# One `option value` per line; lines starting with # are comments.\n");
         out.push_str("# This file mirrors ~/.config/darky/config.json. When present it is\n");
         out.push_str("# applied on top of config.json, and the app rewrites it when settings\n");

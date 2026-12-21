@@ -160,9 +160,9 @@ pub struct Scene {
     pub quads: Vec<Quad>,
     /// Text items positioned in physical pixels.
     pub texts: Vec<TextItem>,
-    /// Kitty graphics placements drawn in front of text.
+    /// Inline graphics placements drawn in front of text.
     pub images: Vec<ImageDraw>,
-    /// Kitty graphics placements with a negative z-index (behind text).
+    /// Inline graphics placements with a negative z-index (behind text).
     pub images_below: Vec<ImageDraw>,
     /// Chrome quads drawn above terminal text but beneath UI text/overlays.
     pub ui_quads: Vec<Quad>,

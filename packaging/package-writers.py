@@ -33,7 +33,7 @@ import zipfile
 DESCRIPTION = "Native GPU terminal with themes, tabs and matte glass"
 LONG_DESCRIPTION = (
     "Darky is a native Linux terminal emulator written in Rust with a custom "
-    "wgpu/winit GPU renderer, a Kitty-parity VT emulator and no WebKit or "
+    "wgpu/winit GPU renderer, a full VT emulator and no WebKit or "
     "browser dependency. It ships twelve colour palettes across six colour "
     "families with Light, Dark and Follow system appearance modes, three "
     "surface presets, tabs that follow the shell's working directory and an "

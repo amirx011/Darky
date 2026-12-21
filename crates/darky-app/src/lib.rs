@@ -12,10 +12,9 @@ use darky_core::pty::{PtyEvent, PtyManager};
 use darky_render::theme::{is_valid_mode, resolve_theme, COLOR_THEMES};
 use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
 use darky_term::terminal::{
-    KITTY_KB_REPORT_EVENTS, KITTY_KEY_BACKSPACE, KITTY_KEY_DELETE, KITTY_KEY_DOWN, KITTY_KEY_END,
-    KITTY_KEY_ENTER, KITTY_KEY_ESCAPE, KITTY_KEY_F1, KITTY_KEY_HOME, KITTY_KEY_INSERT,
-    KITTY_KEY_LEFT, KITTY_KEY_PAGE_DOWN, KITTY_KEY_PAGE_UP, KITTY_KEY_RIGHT, KITTY_KEY_TAB,
-    KITTY_KEY_UP, KITTY_MOD_ALT, KITTY_MOD_CTRL, KITTY_MOD_SHIFT, KITTY_MOD_SUPER,
+    KB_REPORT_EVENTS, KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_F1,
+    KEY_HOME, KEY_INSERT, KEY_LEFT, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_MOD_SUPER,
+    KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RIGHT, KEY_TAB, KEY_UP,
 };
 use darky_term::{
     CursorShape, Image, KeyEventType, KeyInput, Line, MouseEncoding, MouseMode, Rgb, Terminal,
@@ -562,8 +561,10 @@ impl App {
         let save_dirty = false;
 
         let window_icon_sources = icons::WindowIconSources::load();
-        let mut ui = UiState::default();
-        ui.window_icons = window_icon_sources.availability();
+        let ui = UiState {
+            window_icons: window_icon_sources.availability(),
+            ..Default::default()
+        };
 
         let mut logos = Vec::new();
         if let Some(img) = logo_image(
@@ -2532,7 +2533,7 @@ impl App {
 
     fn handle_key(&mut self, event: KeyEvent, event_loop: &dyn ActiveEventLoop) {
         // Modifier keys never produce terminal input on their own. Encoding
-        // them while the Kitty keyboard protocol is active would emit a bogus
+        // them while the extended keyboard protocol is active would emit a bogus
         // CSI-u key event and, worse, clear the selection before Ctrl+Shift+C
         // or Ctrl+Shift+V is handled.
         if is_modifier_key(&event.logical_key) {
@@ -2586,21 +2587,21 @@ impl App {
         if event.state == ElementState::Pressed && self.handle_shortcut(&event, event_loop) {
             return;
         }
-        let kitty_flags = match self.tabs.get(self.active) {
-            Some(tab) => tab.terminal.kitty_keyboard_flags(),
+        let keyboard_flags = match self.tabs.get(self.active) {
+            Some(tab) => tab.terminal.keyboard_protocol_flags(),
             None => return,
         };
-        let kitty_active = kitty_flags != 0;
-        if event.state == ElementState::Released && (kitty_flags & KITTY_KB_REPORT_EVENTS) == 0 {
+        let keyboard_active = keyboard_flags != 0;
+        if event.state == ElementState::Released && (keyboard_flags & KB_REPORT_EVENTS) == 0 {
             return;
         }
-        let input = build_key_input(&event, self.modifiers, kitty_active);
+        let input = build_key_input(&event, self.modifiers, keyboard_active);
         let bytes = {
             let Some(tab) = self.tabs.get(self.active) else {
                 return;
             };
-            if !kitty_active
-                && input.code == KITTY_KEY_TAB
+            if !keyboard_active
+                && input.code == KEY_TAB
                 && self.modifiers.shift_key()
                 && !self.modifiers.control_key()
                 && !self.modifiers.alt_key()
@@ -4084,7 +4085,7 @@ fn physical_base_char(code: KeyCode) -> Option<char> {
     })
 }
 
-fn numpad_kitty_code(code: KeyCode) -> Option<u32> {
+fn numpad_key_code(code: KeyCode) -> Option<u32> {
     use KeyCode::*;
     Some(match code {
         Numpad0 => 57399,
@@ -4109,78 +4110,78 @@ fn numpad_kitty_code(code: KeyCode) -> Option<u32> {
     })
 }
 
-fn named_to_kitty(key: NamedKey) -> Option<u32> {
+fn named_to_key_code(key: NamedKey) -> Option<u32> {
     Some(match key {
-        NamedKey::Escape => KITTY_KEY_ESCAPE,
-        NamedKey::Enter => KITTY_KEY_ENTER,
-        NamedKey::Tab => KITTY_KEY_TAB,
-        NamedKey::Backspace => KITTY_KEY_BACKSPACE,
-        NamedKey::Insert => KITTY_KEY_INSERT,
-        NamedKey::Delete => KITTY_KEY_DELETE,
-        NamedKey::ArrowLeft => KITTY_KEY_LEFT,
-        NamedKey::ArrowRight => KITTY_KEY_RIGHT,
-        NamedKey::ArrowUp => KITTY_KEY_UP,
-        NamedKey::ArrowDown => KITTY_KEY_DOWN,
-        NamedKey::PageUp => KITTY_KEY_PAGE_UP,
-        NamedKey::PageDown => KITTY_KEY_PAGE_DOWN,
-        NamedKey::Home => KITTY_KEY_HOME,
-        NamedKey::End => KITTY_KEY_END,
-        NamedKey::F1 => KITTY_KEY_F1,
-        NamedKey::F2 => KITTY_KEY_F1 + 1,
-        NamedKey::F3 => KITTY_KEY_F1 + 2,
-        NamedKey::F4 => KITTY_KEY_F1 + 3,
-        NamedKey::F5 => KITTY_KEY_F1 + 4,
-        NamedKey::F6 => KITTY_KEY_F1 + 5,
-        NamedKey::F7 => KITTY_KEY_F1 + 6,
-        NamedKey::F8 => KITTY_KEY_F1 + 7,
-        NamedKey::F9 => KITTY_KEY_F1 + 8,
-        NamedKey::F10 => KITTY_KEY_F1 + 9,
-        NamedKey::F11 => KITTY_KEY_F1 + 10,
-        NamedKey::F12 => KITTY_KEY_F1 + 11,
-        NamedKey::F13 => KITTY_KEY_F1 + 12,
-        NamedKey::F14 => KITTY_KEY_F1 + 13,
-        NamedKey::F15 => KITTY_KEY_F1 + 14,
-        NamedKey::F16 => KITTY_KEY_F1 + 15,
-        NamedKey::F17 => KITTY_KEY_F1 + 16,
-        NamedKey::F18 => KITTY_KEY_F1 + 17,
-        NamedKey::F19 => KITTY_KEY_F1 + 18,
-        NamedKey::F20 => KITTY_KEY_F1 + 19,
-        NamedKey::F21 => KITTY_KEY_F1 + 20,
-        NamedKey::F22 => KITTY_KEY_F1 + 21,
-        NamedKey::F23 => KITTY_KEY_F1 + 22,
-        NamedKey::F24 => KITTY_KEY_F1 + 23,
-        NamedKey::F25 => KITTY_KEY_F1 + 24,
-        NamedKey::F26 => KITTY_KEY_F1 + 25,
-        NamedKey::F27 => KITTY_KEY_F1 + 26,
-        NamedKey::F28 => KITTY_KEY_F1 + 27,
-        NamedKey::F29 => KITTY_KEY_F1 + 28,
-        NamedKey::F30 => KITTY_KEY_F1 + 29,
-        NamedKey::F31 => KITTY_KEY_F1 + 30,
-        NamedKey::F32 => KITTY_KEY_F1 + 31,
-        NamedKey::F33 => KITTY_KEY_F1 + 32,
-        NamedKey::F34 => KITTY_KEY_F1 + 33,
-        NamedKey::F35 => KITTY_KEY_F1 + 34,
+        NamedKey::Escape => KEY_ESCAPE,
+        NamedKey::Enter => KEY_ENTER,
+        NamedKey::Tab => KEY_TAB,
+        NamedKey::Backspace => KEY_BACKSPACE,
+        NamedKey::Insert => KEY_INSERT,
+        NamedKey::Delete => KEY_DELETE,
+        NamedKey::ArrowLeft => KEY_LEFT,
+        NamedKey::ArrowRight => KEY_RIGHT,
+        NamedKey::ArrowUp => KEY_UP,
+        NamedKey::ArrowDown => KEY_DOWN,
+        NamedKey::PageUp => KEY_PAGE_UP,
+        NamedKey::PageDown => KEY_PAGE_DOWN,
+        NamedKey::Home => KEY_HOME,
+        NamedKey::End => KEY_END,
+        NamedKey::F1 => KEY_F1,
+        NamedKey::F2 => KEY_F1 + 1,
+        NamedKey::F3 => KEY_F1 + 2,
+        NamedKey::F4 => KEY_F1 + 3,
+        NamedKey::F5 => KEY_F1 + 4,
+        NamedKey::F6 => KEY_F1 + 5,
+        NamedKey::F7 => KEY_F1 + 6,
+        NamedKey::F8 => KEY_F1 + 7,
+        NamedKey::F9 => KEY_F1 + 8,
+        NamedKey::F10 => KEY_F1 + 9,
+        NamedKey::F11 => KEY_F1 + 10,
+        NamedKey::F12 => KEY_F1 + 11,
+        NamedKey::F13 => KEY_F1 + 12,
+        NamedKey::F14 => KEY_F1 + 13,
+        NamedKey::F15 => KEY_F1 + 14,
+        NamedKey::F16 => KEY_F1 + 15,
+        NamedKey::F17 => KEY_F1 + 16,
+        NamedKey::F18 => KEY_F1 + 17,
+        NamedKey::F19 => KEY_F1 + 18,
+        NamedKey::F20 => KEY_F1 + 19,
+        NamedKey::F21 => KEY_F1 + 20,
+        NamedKey::F22 => KEY_F1 + 21,
+        NamedKey::F23 => KEY_F1 + 22,
+        NamedKey::F24 => KEY_F1 + 23,
+        NamedKey::F25 => KEY_F1 + 24,
+        NamedKey::F26 => KEY_F1 + 25,
+        NamedKey::F27 => KEY_F1 + 26,
+        NamedKey::F28 => KEY_F1 + 27,
+        NamedKey::F29 => KEY_F1 + 28,
+        NamedKey::F30 => KEY_F1 + 29,
+        NamedKey::F31 => KEY_F1 + 30,
+        NamedKey::F32 => KEY_F1 + 31,
+        NamedKey::F33 => KEY_F1 + 32,
+        NamedKey::F34 => KEY_F1 + 33,
+        NamedKey::F35 => KEY_F1 + 34,
         _ => return None,
     })
 }
 
-fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -> KeyInput {
+fn build_key_input(event: &KeyEvent, mods: ModifiersState, keyboard_active: bool) -> KeyInput {
     let shift = mods.shift_key();
     let ctrl = mods.control_key();
     let alt = mods.alt_key();
     let meta = mods.meta_key();
-    let mut kitty_mods = 0u8;
+    let mut key_mods = 0u8;
     if shift {
-        kitty_mods |= KITTY_MOD_SHIFT;
+        key_mods |= KEY_MOD_SHIFT;
     }
     if alt {
-        kitty_mods |= KITTY_MOD_ALT;
+        key_mods |= KEY_MOD_ALT;
     }
     if ctrl {
-        kitty_mods |= KITTY_MOD_CTRL;
+        key_mods |= KEY_MOD_CTRL;
     }
     if meta {
-        kitty_mods |= KITTY_MOD_SUPER;
+        key_mods |= KEY_MOD_SUPER;
     }
 
     let pk = match event.physical_key {
@@ -4213,14 +4214,14 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     let mut shifted = None;
     let mut base_layout = None;
 
-    if kitty_active && keypad {
-        if let Some(kp) = pk.and_then(numpad_kitty_code) {
+    if keyboard_active && keypad {
+        if let Some(kp) = pk.and_then(numpad_key_code) {
             code = Some(kp);
         }
     }
     if code.is_none() {
         // Control characters in key_without_modifiers must not shadow the
-        // named-key recovery above, so Kitty encoding uses the real functional
+        // named-key recovery above, so extended keyboard encoding uses the real functional
         // key code (e.g. 13 for Enter, not 10).
         if let Some(ch) = unmod_char.filter(|ch| !ch.is_control()) {
             let lower = ch.to_lowercase().next().unwrap_or(ch);
@@ -4237,7 +4238,7 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
                     base_layout = Some(base_char as u32);
                 }
             }
-        } else if let Some(named_code) = logical_named.and_then(named_to_kitty) {
+        } else if let Some(named_code) = logical_named.and_then(named_to_key_code) {
             code = Some(named_code);
         } else if let Some(ch) = event_text.as_ref().and_then(|t| t.chars().next()) {
             if !ch.is_control() {
@@ -4247,7 +4248,7 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
     }
     let code = code.unwrap_or(0);
 
-    let text = if kitty_active {
+    let text = if keyboard_active {
         if !ctrl
             && !meta
             && !matches!(
@@ -4316,7 +4317,7 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, kitty_active: bool) -
         shifted,
         base_layout,
         text,
-        mods: kitty_mods,
+        mods: key_mods,
         event_type,
         keypad,
     }

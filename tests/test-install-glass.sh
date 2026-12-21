@@ -4,13 +4,10 @@ export PATH="$ROOT/tests/fakebin:/usr/bin:/bin"
 
 newhome writers
 terms="$("$BIN" __test detect-terminals | tr '\n' ' ')"
-ck "detect all terminals" '[[ " $terms " == *" kitty "* && " $terms " == *" gnome-terminal "* && " $terms " == *" st "* ]]'
+ck "detect all terminals" '[[ " $terms " == *" gnome-terminal "* && " $terms " == *" st "* ]]'
 # save state first (also tests backup works)
 "$BIN" __test save-terminal-state $terms >/dev/null
-ck "state saved" '[ -f "$HOME/.config/darky-backup/terminal-state" ] && grep -q "^TERMINALS=.*kitty" "$HOME/.config/darky-backup/terminal-state"'
-
-"$BIN" __test theme-writer kitty >/dev/null
-ck "kitty glass" 'grep -qx "background_opacity    0.88" "$HOME/.config/kitty/darky.conf" && grep -qx "background_blur       8" "$HOME/.config/kitty/darky.conf"'
+ck "state saved" '[ -f "$HOME/.config/darky-backup/terminal-state" ] && grep -q "^TERMINALS=.*gnome-terminal" "$HOME/.config/darky-backup/terminal-state"'
 
 "$BIN" __test theme-writer alacritty >/dev/null
 ck "alacritty glass blur>=0.13" 'grep -q "^opacity = 0.88$" "$HOME/.config/alacritty/darky.toml" && grep -q "^blur = true$" "$HOME/.config/alacritty/darky.toml"'

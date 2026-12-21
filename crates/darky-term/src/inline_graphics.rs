@@ -1,4 +1,4 @@
-//! Kitty graphics protocol (APC `G`) parser and image store.
+//! Inline graphics protocol (APC `G`) parser and image store.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -57,7 +57,7 @@ struct ChunkState {
 }
 
 #[derive(Default, Debug)]
-pub struct KittyGraphics {
+pub struct InlineGraphics {
     next_placement_id: u32,
     next_image_id: u32,
     next_generation: u64,
@@ -72,7 +72,7 @@ pub struct KittyGraphics {
     pub responses: Vec<Vec<u8>>,
 }
 
-impl KittyGraphics {
+impl InlineGraphics {
     pub fn new() -> Self {
         Self::default()
     }
@@ -262,7 +262,7 @@ impl KittyGraphics {
         let src_y = get("Y").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
         let src_w = get("w").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
         let src_h = get("h").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        // Kitty: `C=1` keeps the cursor where it is; the default (0) moves it
+        // `C=1` keeps the cursor where it is; the default (0) moves it
         // to the cell after the image.
         let cursor_moved = get("C").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) != 1;
         let mut created = None;
