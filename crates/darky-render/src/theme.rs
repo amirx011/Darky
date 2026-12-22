@@ -860,6 +860,53 @@ mod tests {
         assert_eq!(p.themes["teal-light"].background, "#F1FBFA");
     }
 
+    fn relative_luminance(hex: &str) -> f64 {
+        let [r, g, b] = hex_to_rgb(hex).map(|channel| {
+            let value = f64::from(channel) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast_ratio(a: &str, b: &str) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (light, dark) = if la > lb { (la, lb) } else { (lb, la) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    #[test]
+    fn light_themes_have_readable_text_and_palette_contrast() {
+        let p = presets();
+        for id in COLOR_THEMES {
+            let key = format!("{id}-light");
+            let theme = p.themes.get(&key).expect("light theme exists");
+            let bg = &theme.background;
+            for (name, color) in [
+                ("foreground", &theme.foreground),
+                ("accent", &theme.accent),
+                ("cursor", &theme.cursor),
+                ("secondary", &theme.secondary),
+            ] {
+                let ratio = contrast_ratio(color, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{key} {name} {color} on {bg} has contrast {ratio:.2}"
+                );
+            }
+            for (i, color) in theme.palette.iter().enumerate() {
+                let ratio = contrast_ratio(color, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{key} palette[{i}] {color} on {bg} has contrast {ratio:.2}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn conf_file_roundtrips_and_overrides_json() {
         let p = presets();

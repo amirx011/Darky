@@ -9,7 +9,7 @@ mod ui;
 use arboard::Clipboard;
 use darky_core::config as app_config;
 use darky_core::pty::{PtyEvent, PtyManager};
-use darky_render::theme::{is_valid_mode, resolve_theme, COLOR_THEMES};
+use darky_render::theme::{is_valid_mode, resolve_theme, ThemeDef, COLOR_THEMES};
 use darky_render::{configure_surface, hex_to_rgb, presets, Config, PresetFile, Renderer, Scene};
 use darky_term::terminal::{
     KB_REPORT_EVENTS, KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_F1,
@@ -340,6 +340,8 @@ struct App {
     proxy: EventLoopProxy,
     presets: PresetFile,
     config: Config,
+    /// Resolved theme name last synchronised to Starship and fastfetch.
+    synced_theme: Option<String>,
     /// Latest desktop colour-scheme preference; `None` means unknown (dark).
     system_light: Option<bool>,
     appearance: appearance::SystemAppearance,
@@ -660,6 +662,7 @@ impl App {
             proxy,
             presets,
             config,
+            synced_theme: None,
             system_light,
             appearance,
             lang,
@@ -867,6 +870,13 @@ impl App {
         )
         .cloned();
         if let Some(theme) = theme {
+            if self.synced_theme.as_deref() != Some(theme.name.as_str()) {
+                let config_changed = self.sync_theme_integrations(&theme);
+                self.synced_theme = Some(theme.name.clone());
+                if config_changed {
+                    self.schedule_save();
+                }
+            }
             let fg = theme_rgb(&theme.foreground);
             let bg = theme_rgb(&theme.background);
             let cursor = theme_rgb(&theme.cursor);
@@ -885,6 +895,23 @@ impl App {
             self.refresh_window_icons(fg, bg);
         }
         self.request_redraw();
+    }
+
+    fn sync_theme_integrations(&mut self, theme: &ThemeDef) -> bool {
+        let config_base = app_config::config_base();
+        integrations::apply_fastfetch_theme(theme, &config_base);
+        let path = integrations::starship_config_path();
+        match integrations::sync_starship_palette_for_mode(&path, theme.light) {
+            Ok(Some(palette)) => {
+                if self.config.starship_theme != palette {
+                    self.config.starship_theme = palette;
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("darky: could not sync Starship palette: {err}"),
+        }
+        false
     }
 
     fn refresh_window_icons(&mut self, fg: [u8; 3], bg: [u8; 3]) {

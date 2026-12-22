@@ -5,7 +5,8 @@
 //! palette without shelling out to the legacy installer.
 
 use darky_core::config as app_config;
-use darky_render::theme::STARSHIP_THEMES;
+use darky_render::hex_to_rgb;
+use darky_render::theme::{ThemeDef, STARSHIP_THEMES};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -14,6 +15,12 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
+pub const FASTFETCH_MARKER: &str = "// Darky fastfetch config";
+const FASTFETCH_TEMPLATE: &str = include_str!("../../../legacy/config.jsonc");
+const FASTFETCH_STARTUP_TEMPLATE: &str = include_str!("../../../legacy/config-startup.jsonc");
+const FASTFETCH_BAT_TEMPLATE: &str = include_str!("../../../legacy/bat.txt");
+const TEMPLATE_LOGO_ACCENT: &str = "#94B9F8";
+const TEMPLATE_LOGO_DETAIL: &str = "#F3F7FD";
 
 pub const SHELL_IDS: [&str; 3] = ["bash", "zsh", "fish"];
 
@@ -272,6 +279,216 @@ pub fn apply_starship_palette(path: &Path, palette: &str) -> Result<(), String> 
         }
     }
     write_atomic(path, &next)
+}
+
+/// Starship palette for `palette` in the requested brightness, keeping the
+/// chosen colour family (for example `darky-purple` -> `darky-purple-light`).
+pub fn starship_palette_for_mode(palette: &str, light: bool) -> Option<String> {
+    let base = palette.strip_prefix("darky-")?;
+    let base = base.strip_suffix("-light").unwrap_or(base);
+    let target = if light {
+        format!("darky-{base}-light")
+    } else {
+        format!("darky-{base}")
+    };
+    STARSHIP_THEMES.contains(&target.as_str()).then_some(target)
+}
+
+fn top_level_starship_palette(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if line.trim_start().starts_with('[') {
+            break;
+        }
+        if is_palette_assignment(line) {
+            let value = line.split_once('=')?.1.trim();
+            let value = value.trim_matches('"').trim_matches('\'');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Keep an existing Darky-authored `starship.toml` on the palette variant
+/// matching the resolved light/dark mode. Custom prompt files are untouched
+/// and a missing file is not created. Returns the active palette when synced.
+pub fn sync_starship_palette_for_mode(path: &Path, light: bool) -> Result<Option<String>, String> {
+    let existing = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "could not read {}: {err} (file left unchanged)",
+                path.display()
+            ))
+        }
+    };
+    let Some(current) = top_level_starship_palette(&existing) else {
+        return Ok(None);
+    };
+    if !current.starts_with("darky-") || !existing.contains("[palettes.darky-") {
+        return Ok(None);
+    }
+    let Some(target) = starship_palette_for_mode(&current, light) else {
+        return Ok(None);
+    };
+    if target != current {
+        apply_starship_palette(path, &target)?;
+    }
+    Ok(Some(target))
+}
+
+fn mix_hex(a: &str, b: &str, pct: i32) -> (i32, i32, i32) {
+    let [ar, ag, ab] = hex_to_rgb(a);
+    let [br, bg, bb] = hex_to_rgb(b);
+    let mix = |x: i32, y: i32| (x * (100 - pct) + y * pct + 50) / 100;
+    (
+        mix(i32::from(ar), i32::from(br)),
+        mix(i32::from(ag), i32::from(bg)),
+        mix(i32::from(ab), i32::from(bb)),
+    )
+}
+
+fn apply_fastfetch_logo_colors(text: &str, theme: &ThemeDef) -> String {
+    let accent = theme.accent.trim_start_matches('#');
+    let detail = theme.foreground.trim_start_matches('#');
+    text.replace(TEMPLATE_LOGO_ACCENT, &format!("#{accent}"))
+        .replace(TEMPLATE_LOGO_DETAIL, &format!("#{detail}"))
+}
+
+fn replace_json_field(
+    text: &str,
+    key: &str,
+    expected_value: Option<&str>,
+    replacement: &str,
+) -> String {
+    let needle = format!("\"{key}\"");
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(rel) = text[i..].find(&needle) {
+        let start = i + rel;
+        out.push_str(&text[i..start]);
+        let after = start + needle.len();
+        let mut j = after;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b':' {
+            let mut k = j + 1;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r' | b'\n') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'"' {
+                let val_start = k + 1;
+                if let Some(end_rel) = text[val_start..].find('"') {
+                    let val_end = val_start + end_rel;
+                    let value = &text[val_start..val_end];
+                    if expected_value.is_none_or(|expected| expected == value) {
+                        out.push_str(replacement);
+                        i = val_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(&needle);
+        i = after;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
+/// Build the Darky fastfetch config for `theme`, with a true-colour ramp that
+/// stays readable against the theme's background.
+pub fn fastfetch_config_for(theme: &ThemeDef) -> String {
+    let mut text = apply_fastfetch_logo_colors(FASTFETCH_TEMPLATE, theme);
+    let [ar, ag, ab] = hex_to_rgb(&theme.accent).map(i32::from);
+    let (target, ramp_pct, user_pct) = if theme.light {
+        ("#000000", 45, 25)
+    } else {
+        ("#ffffff", 68, 55)
+    };
+    let (sr, sg, sb) = mix_hex(&theme.accent, target, ramp_pct);
+    for (i, code) in (240..=255).rev().enumerate() {
+        let i = i as i32;
+        let r = sr + (ar - sr) * i / 15;
+        let g = sg + (ag - sg) * i / 15;
+        let b = sb + (ab - sb) * i / 15;
+        text = text.replace(&format!("38;5;{code}m"), &format!("38;2;{r};{g};{b}m"));
+    }
+    let (ur, ug, ub) = mix_hex(&theme.accent, target, user_pct);
+    let dim_target = if theme.light {
+        "#000000"
+    } else {
+        theme.background.as_str()
+    };
+    let (dr, dg, db) = mix_hex(&theme.accent, dim_target, 35);
+    let user = format!("{ur};{ug};{ub}");
+    let accent = format!("{ar};{ag};{ab}");
+    let dim = format!("{dr};{dg};{db}");
+
+    text = text.replace("[96m", &format!("[38;2;{user}m"));
+    text = text.replace("[94m", &format!("[38;2;{accent}m"));
+    text = text.replace("38;5;61m", &format!("38;2;{dim}m"));
+    text = replace_json_field(
+        &text,
+        "separator",
+        Some("38;5;61"),
+        &format!("\"separator\": \"38;2;{dim}\""),
+    );
+    replace_json_field(
+        &text,
+        "title",
+        None,
+        &format!("\"title\": \"#{}\"", theme.accent.trim_start_matches('#')),
+    )
+}
+
+pub fn fastfetch_startup_config_for(theme: &ThemeDef) -> String {
+    apply_fastfetch_logo_colors(FASTFETCH_STARTUP_TEMPLATE, theme)
+}
+
+fn is_darky_fastfetch_config(text: &str) -> bool {
+    text.contains(FASTFETCH_MARKER) || text.contains("bat.txt")
+}
+
+/// Recolour Darky-managed fastfetch configs under `config_base` for `theme`.
+/// Custom user configs are left untouched. Returns whether a file changed.
+pub fn apply_fastfetch_theme(theme: &ThemeDef, config_base: &Path) -> bool {
+    let dir = config_base.join("fastfetch");
+    let targets = [
+        (dir.join("config.jsonc"), fastfetch_config_for(theme)),
+        (
+            dir.join("config-startup.jsonc"),
+            fastfetch_startup_config_for(theme),
+        ),
+    ];
+    let mut changed = false;
+    let mut managed = false;
+    for (path, next) in targets {
+        let Ok(existing) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !is_darky_fastfetch_config(&existing) {
+            continue;
+        }
+        managed = true;
+        if existing == next {
+            continue;
+        }
+        if write_atomic(&path, &next).is_ok() {
+            changed = true;
+        }
+    }
+    if managed {
+        let bat = dir.join("bat.txt");
+        if !bat.is_file() && write_atomic(&bat, FASTFETCH_BAT_TEMPLATE).is_ok() {
+            changed = true;
+        }
+    }
+    changed
 }
 
 // ─── Starship shell setup ───────────────────────────────────────────
@@ -1062,6 +1279,110 @@ mod tests {
         );
         assert!(fixed.contains("palette = \"darky-rose\""));
         assert!(!fixed.contains("palette=\"darky-blue\""));
+    }
+
+    #[test]
+    fn starship_mode_sync_switches_variant_and_preserves_custom_files() {
+        assert_eq!(
+            starship_palette_for_mode("darky-purple", true).as_deref(),
+            Some("darky-purple-light")
+        );
+        assert_eq!(
+            starship_palette_for_mode("darky-purple-light", false).as_deref(),
+            Some("darky-purple")
+        );
+        assert_eq!(starship_palette_for_mode("catppuccin", true), None);
+
+        let dir = temp_dir("starship-mode");
+        let path = dir.join("starship.toml");
+        assert_eq!(sync_starship_palette_for_mode(&path, true).unwrap(), None);
+        assert!(!path.exists());
+
+        let original = format!(
+            "{}\n[custom]\nkeep = true\n",
+            starship_config_with_palette(None, "darky-blue")
+        );
+        fs::write(&path, &original).unwrap();
+        assert_eq!(
+            sync_starship_palette_for_mode(&path, true)
+                .unwrap()
+                .as_deref(),
+            Some("darky-blue-light")
+        );
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("palette = \"darky-blue-light\""));
+        assert!(saved.contains("keep = true"));
+        assert_eq!(
+            sync_starship_palette_for_mode(&path, false)
+                .unwrap()
+                .as_deref(),
+            Some("darky-blue")
+        );
+
+        let custom = dir.join("custom.toml");
+        fs::write(&custom, "palette = \"catppuccin\"\n[custom]\n").unwrap();
+        assert_eq!(sync_starship_palette_for_mode(&custom, true).unwrap(), None);
+        assert_eq!(
+            fs::read_to_string(&custom).unwrap(),
+            "palette = \"catppuccin\"\n[custom]\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fastfetch_sync_uses_bat_logo_and_rethemes_light_output() {
+        let presets = darky_render::presets();
+        let light = presets.themes.get("blue-light").unwrap();
+        let config = fastfetch_config_for(light);
+        assert!(config.contains("\"type\": \"file\""));
+        assert!(config.contains("\"source\": \"~/.config/fastfetch/bat.txt\""));
+        assert!(config.contains(&format!("#{}", light.accent.trim_start_matches('#'))));
+        assert!(!config.contains("38;5;"));
+        assert!(!config.contains("[96m"));
+        assert!(!config.contains("[94m"));
+
+        let dir = temp_dir("fastfetch-light");
+        let ffdir = dir.join("fastfetch");
+        fs::create_dir_all(&ffdir).unwrap();
+        fs::write(
+            ffdir.join("config.jsonc"),
+            format!("{FASTFETCH_MARKER}\n{{}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            ffdir.join("config-startup.jsonc"),
+            format!("{FASTFETCH_MARKER}\n{{}}\n"),
+        )
+        .unwrap();
+        assert!(apply_fastfetch_theme(light, &dir));
+        assert_eq!(
+            fs::read_to_string(ffdir.join("bat.txt")).unwrap(),
+            FASTFETCH_BAT_TEMPLATE
+        );
+        assert_eq!(
+            fs::read_to_string(ffdir.join("config.jsonc")).unwrap(),
+            config
+        );
+        assert_eq!(
+            fs::read_to_string(ffdir.join("config-startup.jsonc")).unwrap(),
+            fastfetch_startup_config_for(light)
+        );
+        assert!(!apply_fastfetch_theme(light, &dir));
+
+        let custom_dir = temp_dir("fastfetch-custom");
+        let custom_ff = custom_dir.join("fastfetch");
+        fs::create_dir_all(&custom_ff).unwrap();
+        let custom = "{\"logo\":{\"type\":\"auto\"},\"modules\":[]}\n";
+        fs::write(custom_ff.join("config.jsonc"), custom).unwrap();
+        fs::write(custom_ff.join("config-startup.jsonc"), custom).unwrap();
+        assert!(!apply_fastfetch_theme(light, &custom_dir));
+        assert_eq!(
+            fs::read_to_string(custom_ff.join("config.jsonc")).unwrap(),
+            custom
+        );
+        assert!(!custom_ff.join("bat.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&custom_dir);
     }
 
     #[test]

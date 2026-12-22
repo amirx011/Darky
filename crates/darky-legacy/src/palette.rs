@@ -147,8 +147,8 @@ fn raw(key: &str) -> Option<Palette> {
             "1B2430",
             "2E6BD6",
             [
-                "2A3441", "B3261E", "2E7D32", "8A6A00", "1F6FEB", "7C4DBE", "0B7285", "DCE6F2",
-                "3D4B5C", "D32F2F", "388E3C", "A87F00", "2E7BE8", "8E5BD0", "12869B", "FFFFFF",
+                "2A3441", "B3261E", "2E7D32", "8A6A00", "1E6BE1", "7C4DBE", "0B7285", "5A677A",
+                "637084", "D32F2F", "327F36", "8D6B00", "296ED0", "8857C8", "117B8E", "1B2430",
             ],
             "2E6BD6",
             true,
@@ -161,8 +161,8 @@ fn raw(key: &str) -> Option<Palette> {
             "241A14",
             "C2410C",
             [
-                "2B201A", "B3261E", "2E7D32", "9A6B00", "B45309", "7C4DBE", "0B7285", "EADFD6",
-                "44362D", "D32F2F", "388E3C", "B58A00", "D97706", "8E5BD0", "12869B", "FFFFFF",
+                "2B201A", "B3261E", "2E7D32", "956800", "B45309", "7C4DBE", "0B7285", "5A677A",
+                "637084", "D32F2F", "327F36", "8D6B00", "A95D05", "8957C8", "117B8F", "241A14",
             ],
             "C2410C",
             true,
@@ -175,8 +175,8 @@ fn raw(key: &str) -> Option<Palette> {
             "282A36",
             "6D4AC7",
             [
-                "282A36", "C7254E", "2E8B57", "A6791A", "6D4AC7", "B0338C", "0E7C86", "E4E1EC",
-                "44475A", "E0485F", "3FA96B", "C08F1E", "7C5CE0", "C94BA5", "1E97A3", "FFFFFF",
+                "282A36", "C7254E", "2A7F50", "916A17", "6D4AC7", "B0338C", "0E7C86", "5A677A",
+                "637084", "C64054", "307F51", "8F6B16", "7959DA", "B74496", "197C86", "282A36",
             ],
             "6D4AC7",
             true,
@@ -189,8 +189,8 @@ fn raw(key: &str) -> Option<Palette> {
             "15201A",
             "2E7D32",
             [
-                "243029", "B3261E", "2E7D32", "8A6A00", "2E9E5B", "7C4DBE", "0B7285", "DCEFE0",
-                "3B4C41", "D32F2F", "3FA96B", "A87F00", "4BB673", "8E5BD0", "12869B", "FFFFFF",
+                "243029", "B3261E", "2E7D32", "8A6A00", "26814B", "7C4DBE", "0B7285", "5A677A",
+                "637084", "D32F2F", "308051", "906C00", "357F51", "8A58CA", "117C90", "15201A",
             ],
             "2E7D32",
             true,
@@ -198,29 +198,29 @@ fn raw(key: &str) -> Option<Palette> {
         "teal-light" => (
             "Darky Teal Light",
             "DarkyTealLight",
-            "0D9488",
+            "0B7F75",
             "F1FBFA",
             "102322",
-            "0D9488",
+            "0B7F75",
             [
-                "1D3331", "B3261E", "2E7D32", "8A6A00", "0F766E", "7C4DBE", "0B7285", "D4F0EC",
-                "3D5955", "D32F2F", "388E3C", "A87F00", "0E8F84", "8E5BD0", "12869B", "FFFFFF",
+                "1D3331", "B3261E", "2E7D32", "8A6A00", "0F766E", "7C4DBE", "0B7285", "5A677A",
+                "637084", "D32F2F", "338036", "8F6C00", "0C7F76", "8A58CA", "117C90", "102322",
             ],
-            "0D9488",
+            "0B7F75",
             true,
         ),
         "rose-light" => (
             "Darky Rose Light",
             "DarkyRoseLight",
-            "DB2777",
+            "D02571",
             "FDF3F8",
             "2A1621",
-            "DB2777",
+            "D02571",
             [
-                "3B2A33", "B3261E", "2E7D32", "8A6A00", "BE185D", "7C4DBE", "0B7285", "F5D8E7",
-                "5C4652", "D32F2F", "388E3C", "A87F00", "DB2777", "8E5BD0", "12869B", "FFFFFF",
+                "3B2A33", "B3261E", "2E7D32", "8A6A00", "BE185D", "7C4DBE", "0B7285", "5A677A",
+                "637084", "D22F2F", "327E35", "8D6A00", "D02571", "8756C6", "107A8E", "2A1621",
             ],
-            "DB2777",
+            "D02571",
             true,
         ),
         _ => return None,
@@ -241,7 +241,8 @@ fn raw(key: &str) -> Option<Palette> {
         ));
     }
     let ff_user = hex_mix(accent, user_target, user_pct);
-    let ff_dim = hex_mix(accent, bg, 35);
+    let ff_dim_target = if light { "#000000" } else { bg };
+    let ff_dim = hex_mix(accent, ff_dim_target, 35);
     Some(Palette {
         key,
         name: lname,

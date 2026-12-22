@@ -68,8 +68,9 @@ Options:
   -h, --help       Show this help and exit
 
 Examples:
-  darky-legacy install --theme purple --preset glass
-  darky-theme theme purple
+  darky-legacy install
+  darky-legacy install --theme teal --preset glass
+  darky-theme theme teal
   darky-theme theme light
 "#
     );
@@ -674,4 +675,25 @@ pub fn read_line_from_stdin() -> String {
         s.push(buf[0] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_install_leaves_theme_to_the_picker() {
+        let opts = parse_args(&[]).unwrap();
+        assert!(opts.theme_key.is_none());
+        assert!(!opts.theme_chosen);
+        assert_eq!(palette_for(&opts).key, "blue");
+    }
+
+    #[test]
+    fn explicit_theme_flag_selects_only_that_theme() {
+        let opts = parse_args(&["--theme".into(), "teal".into()]).unwrap();
+        assert!(opts.theme_chosen);
+        assert_eq!(opts.theme_key.as_deref(), Some("teal"));
+        assert_eq!(palette_for(&opts).name, "Darky Teal");
+    }
 }

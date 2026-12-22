@@ -153,12 +153,14 @@ bash tests/run.sh
 remaining supported terminals, plus Starship and Fastfetch setup:
 
 ```bash
-cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --theme purple --preset glass
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install
 ```
 
-`--theme` accepts all six families (`blue`, `orange`, `purple`, `green`,
-`teal`, `rose`) and their `-light` variants; the installer and desktop
-light/dark sync are desktop-neutral (KDE, GNOME, XFCE and generic sessions).
+The installer asks for a colour family (`blue`, `orange`, `purple`, `green`,
+`teal`, `rose` or a `-light` variant) and a surface preset; for scripted
+installs pass `--theme <name>` and `--preset matte|glass|solid` explicitly.
+The installer and desktop light/dark sync are desktop-neutral (KDE, GNOME,
+XFCE and generic sessions).
 See [`legacy/README.md`](legacy/README.md) for install, retheme and uninstall
 details.
 

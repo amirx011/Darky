@@ -18,16 +18,19 @@ cargo build --release --manifest-path crates/darky-legacy/Cargo.toml
 Run it directly through Cargo:
 
 ```bash
-cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --theme purple --preset glass
-cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --retheme --theme purple
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install
+cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --retheme --theme teal
 cargo run --manifest-path crates/darky-legacy/Cargo.toml -- uninstall
 ```
+
+With no flags, `install` prompts for the colour family and surface preset.
+For scripted installs pass `--theme <name>` and `--preset matte|glass|solid`.
 
 Or install the binary on your `PATH`:
 
 ```bash
 cargo install --path crates/darky-legacy
-darky-legacy install --theme purple --preset glass
+darky-legacy install
 darky-legacy uninstall
 ```
 
@@ -41,7 +44,7 @@ on launch, and installs its own Rust binary as **`darky-theme`**:
 
 ```bash
 darky-theme list
-darky-theme theme purple
+darky-theme theme teal
 darky-theme theme teal-light
 darky-theme theme light
 darky-theme auto on

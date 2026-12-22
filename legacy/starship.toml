@@ -88,7 +88,7 @@ bg         = "#F4F7FC"
 danger     = "#B3261E"
 success    = "#2E7D32"
 warning    = "#8A6A00"
-dim        = "#6B7A90"
+dim        = "#5C6B80"
 
 [palettes.darky-orange-light]
 primary    = "#C2410C"
@@ -99,8 +99,8 @@ muted      = "#5A463A"
 bg         = "#FDF6F0"
 danger     = "#B3261E"
 success    = "#2E7D32"
-warning    = "#9A6B00"
-dim        = "#8A6F5C"
+warning    = "#896800"
+dim        = "#7C6250"
 
 [palettes.darky-purple-light]
 primary    = "#6D4AC7"
@@ -110,9 +110,9 @@ text       = "#282A36"
 muted      = "#555A6E"
 bg         = "#F8F7FC"
 danger     = "#C7254E"
-success    = "#2E8B57"
-warning    = "#A6791A"
-dim        = "#7A7890"
+success    = "#2B7C4E"
+warning    = "#8B6614"
+dim        = "#65637A"
 
 [palettes.darky-green-light]
 primary    = "#2E7D32"
@@ -124,7 +124,7 @@ bg         = "#F4FBF5"
 danger     = "#B3261E"
 success    = "#2E7D32"
 warning    = "#8A6A00"
-dim        = "#5F7A66"
+dim        = "#536E5C"
 
 [palettes.darky-teal]
 primary    = "#5FE0D0"
@@ -151,7 +151,7 @@ warning    = "#F5D48A"
 dim        = "#9A7286"
 
 [palettes.darky-teal-light]
-primary    = "#0D9488"
+primary    = "#0B7F75"
 secondary  = "#0F766E"
 highlight  = "#115E59"
 text       = "#102322"
@@ -160,10 +160,10 @@ bg         = "#F1FBFA"
 danger     = "#B3261E"
 success    = "#2E7D32"
 warning    = "#8A6A00"
-dim        = "#5F807C"
+dim        = "#4E6E6A"
 
 [palettes.darky-rose-light]
-primary    = "#DB2777"
+primary    = "#D02571"
 secondary  = "#BE185D"
 highlight  = "#9D174D"
 text       = "#2A1621"
@@ -172,7 +172,7 @@ bg         = "#FDF3F8"
 danger     = "#B3261E"
 success    = "#2E7D32"
 warning    = "#8A6A00"
-dim        = "#9A6B82"
+dim        = "#845A70"
 
 [character]
 success_symbol = "[❯](bold fg:primary)"

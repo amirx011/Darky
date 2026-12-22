@@ -29,7 +29,7 @@ Color=42,52,65
 Color=113,120,130
 
 [Color0Intense]
-Color=61,75,92
+Color=99,112,132
 
 ; --- Red (errors) ---
 [Color1]
@@ -49,7 +49,7 @@ Color=46,125,50
 Color=115,168,121
 
 [Color2Intense]
-Color=56,142,60
+Color=50,127,54
 
 ; --- Yellow (warnings) ---
 [Color3]
@@ -59,27 +59,27 @@ Color=138,106,0
 Color=175,155,88
 
 [Color3Intense]
-Color=168,127,0
+Color=141,107,0
 
 ; --- Blue (accent) ---
 [Color4]
-Color=31,111,235
+Color=30,107,225
 
 [Color4Faint]
-Color=106,159,241
+Color=105,156,234
 
 [Color4Intense]
-Color=46,123,232
+Color=41,110,208
 
 ; --- Magenta (secondary) ---
 [Color5]
 Color=124,77,190
 
 [Color5Faint]
-Color=166,136,212
+Color=166,137,212
 
 [Color5Intense]
-Color=142,91,208
+Color=136,87,200
 
 ; --- Cyan (links, highlights) ---
 [Color6]
@@ -89,17 +89,17 @@ Color=11,114,133
 Color=93,161,175
 
 [Color6Intense]
-Color=18,134,155
+Color=17,123,142
 
 ; --- White (soft tones) ---
 [Color7]
-Color=220,230,242
+Color=90,103,122
 
 [Color7Faint]
-Color=228,236,246
+Color=144,153,168
 
 [Color7Intense]
-Color=255,255,255
+Color=27,36,48
 
 [Cursor]
 Color=46,107,214
