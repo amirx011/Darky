@@ -338,7 +338,7 @@ assert "fastfetch_arch" in extras and "fastfetch_deb_url" in extras
 assert "fastfetch-linux-{arch}.deb" in extras
 assert "fastfetch-linux-amd64.deb" not in extras
 
-for name in ["main.png", "settings.png", "light-fa.png"]:
+for name in ["main.png"]:
     data = (root / "docs/screenshots" / name).read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", name
     width, height = struct.unpack(">II", data[16:24])

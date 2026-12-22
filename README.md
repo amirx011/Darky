@@ -33,10 +33,6 @@ other terminals or open-source projects. Read
 [`docs/DARKY-SKILL.md`](docs/DARKY-SKILL.md) for the engineering contract and
 [`DESIGN.md`](DESIGN.md) for renderer decisions.
 
-| Settings | Light mode · Persian RTL |
-| --- | --- |
-| ![Settings panel](docs/screenshots/settings.png) | ![Light theme with Persian text](docs/screenshots/light-fa.png) |
-
 ## Features
 
 - **Native rendering:** offscreen sRGB GPU target, pixel-snapped text, IME
