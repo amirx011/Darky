@@ -1,26 +1,29 @@
-# Darky 0.4.2 — readable light themes and the bat banner
+# Darky 0.4.3 — legacy-only startup banner and interactive install
 
-Darky 0.4.2 is a native Linux terminal emulator written in Rust with a custom
-`wgpu`/`glyphon` renderer and a full VT emulator. This release fixes light
-theme readability and restores Darky's own startup banner art.
+Darky 0.4.3 is a native Linux terminal emulator written in Rust with a custom
+`wgpu`/`glyphon` renderer and a full VT emulator. This release moves the
+Fastfetch startup banner out of the app into the legacy installer and makes
+the installer's colour picker always available interactively.
 
 ## Highlights
 
-- Darkened the ANSI palettes of all six light colour families so every
-  foreground colour reaches at least 4.5:1 contrast on the light background,
-  including `palette[7]`, `palette[8]` and the cursor/accent tones.
-- Matched the light Konsole colour schemes to the new palettes so exported
-  themes, the emulator and the legacy installer stay in sync.
-- Made the Starship prompt palettes follow the resolved theme and light/dark
-  mode, so light sessions get readable prompt colours instead of dark ones.
-- Restored Darky's bat logo in the startup banner: managed Fastfetch configs
-  now render `~/.config/fastfetch/bat.txt` instead of the OS/distribution
-  logo, and a missing logo file is recreated by the app, the legacy retheme
-  flow and the installer.
-- Re-synchronised managed Fastfetch and Starship files whenever the theme or
-  mode changes, while leaving custom user configuration untouched.
-- Added regression tests for light palette contrast, Starship mode sync,
-  Fastfetch bat/light output and the shell-level banner path.
+- Removed the built-in startup banner from the Darky app: no `showBanner` /
+  `show_banner` option, no Settings toggle and no automatic `fastfetch`
+  injection into new tabs. Existing keys are ignored and dropped from the
+  rendered config.
+- Kept the startup banner in `darky-legacy` as an explicit opt-in: the
+  installer asks before wiring the shell-rc line (or accepts
+  `--startup-banner` / `--no-startup-banner`), and `darky-theme banner
+  on|off|status` toggles it later. It still renders Darky's bat logo from
+  `~/.config/fastfetch/bat.txt`.
+- Interactive installs now always prompt for the colour family and surface
+  preset even when `--theme` / `--preset` are passed; the flag values become
+  the defaults, so Enter keeps them and typing another choice switches theme.
+  Non-interactive installs keep using the flags directly.
+- Left `config-startup.jsonc` untouched during app theme sync while the
+  legacy retheme and uninstall flows keep managing it.
+- Added regression tests for the interactive picker, banner opt-in flags and
+  `darky-theme banner` toggling.
 
 ## Release assets
 
