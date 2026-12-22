@@ -114,8 +114,6 @@ pub struct Config {
     pub close_on_exit: bool,
     /// User-overridable shortcuts, keyed by action name.
     pub keybindings: std::collections::BTreeMap<String, String>,
-    /// Show the fastfetch system banner in each new tab (opt-in, off by default).
-    pub show_banner: bool,
     pub confirm_paste: bool,
     /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
     pub allow_osc52: bool,
@@ -265,7 +263,6 @@ impl Config {
             starship_theme: d.starship_theme.clone(),
             close_on_exit: true,
             keybindings: default_keybindings(),
-            show_banner: false,
             confirm_paste: true,
             allow_osc52: false,
         }
@@ -359,9 +356,6 @@ impl Config {
         if let Some(v) = obj.get("closeOnExit").and_then(|v| v.as_bool()) {
             cfg.close_on_exit = v;
         }
-        if let Some(v) = obj.get("showBanner").and_then(|v| v.as_bool()) {
-            cfg.show_banner = v;
-        }
         if let Some(v) = obj.get("confirmPaste").and_then(|v| v.as_bool()) {
             cfg.confirm_paste = v;
         }
@@ -408,7 +402,6 @@ impl Config {
             "shell": self.shell,
             "starshipTheme": self.starship_theme,
             "closeOnExit": self.close_on_exit,
-            "showBanner": self.show_banner,
             "confirmPaste": self.confirm_paste,
             "allowOsc52": self.allow_osc52,
             "keybindings": serde_json::Value::Object(
@@ -513,11 +506,6 @@ impl Config {
                         self.close_on_exit = v;
                     }
                 }
-                "show_banner" | "showbanner" => {
-                    if let Some(v) = parse_conf_bool(value) {
-                        self.show_banner = v;
-                    }
-                }
                 "confirm_paste" | "confirmpaste" => {
                     if let Some(v) = parse_conf_bool(value) {
                         self.confirm_paste = v;
@@ -596,8 +584,6 @@ impl Config {
         out.push_str("# starship_theme: darky-blue ... darky-rose-light\n");
         out.push_str(&format!("starship_theme {}\n", self.starship_theme));
         out.push_str(&format!("close_on_exit {}\n", yes_no(self.close_on_exit)));
-        out.push_str("# show_banner: print the fastfetch system banner in each new tab\n");
-        out.push_str(&format!("show_banner {}\n", yes_no(self.show_banner)));
         out.push_str(&format!("confirm_paste {}\n", yes_no(self.confirm_paste)));
         out.push_str(&format!("allow_osc52 {}\n", yes_no(self.allow_osc52)));
         out.push_str("\n# ── Keybindings ──────────────────────────────────────────\n");
@@ -760,7 +746,6 @@ mod tests {
         let p = presets();
         let mut cfg = Config::defaults(&p);
         cfg.keybindings.insert("copy".into(), "Ctrl+Alt+C".into());
-        cfg.show_banner = true;
         cfg.confirm_paste = false;
         cfg.allow_osc52 = true;
         cfg.starship_theme = "darky-purple".into();
@@ -770,15 +755,23 @@ mod tests {
         assert_eq!(parsed.keybindings["new_tab"], "Ctrl+Shift+T");
         assert_eq!(parsed.keybindings["focus_left"], "Ctrl+Alt+Left");
         assert_eq!(parsed.keybindings["focus_down"], "Ctrl+Alt+Down");
-        assert!(parsed.show_banner);
         assert!(!parsed.confirm_paste);
         assert!(parsed.allow_osc52);
         assert!(!Config::defaults(&p).allow_osc52);
-        assert!(!Config::defaults(&p).show_banner);
         let unknown = Config::from_json(r#"{"theme":"blue","futureKey":{"nested":true}}"#, &p);
         let merged =
             unknown.to_json_merged(Some(r#"{"theme":"blue","futureKey":{"nested":true}}"#));
         assert!(merged.contains("futureKey"), "{merged}");
+        // The startup banner moved to darky-legacy; old keys are ignored and dropped.
+        let legacy_banner = Config::from_json(r#"{"theme":"blue","showBanner":true}"#, &p);
+        assert!(!legacy_banner.to_json().contains("showBanner"));
+        let legacy_conf = {
+            let mut c = Config::defaults(&p);
+            c.apply_conf("show_banner yes\ntheme rose\n", &p);
+            c
+        };
+        assert_eq!(legacy_conf.theme, "rose");
+        assert!(!legacy_conf.to_json().contains("showBanner"));
         assert_eq!(parsed.keybindings.len(), cfg.keybindings.len());
         // Unknown actions and empty shortcuts are ignored.
         let raw = r#"{"keybindings":{"copy":"","bogus":"Ctrl+X"}}"#;
@@ -914,13 +907,12 @@ mod tests {
         cfg.theme = "rose".into();
         cfg.mode = "dark".into();
         cfg.opacity = 0.76;
-        cfg.show_banner = true;
         cfg.font_family = "JetBrains Mono".into();
         cfg.shell = "/bin/fish".into();
         cfg.keybindings.insert("copy".into(), "Ctrl+Alt+C".into());
         let text = cfg.to_conf();
         assert!(text.contains("theme rose"), "{text}");
-        assert!(text.contains("show_banner yes"), "{text}");
+        assert!(!text.contains("show_banner"), "{text}");
         assert!(text.contains("keybinding copy Ctrl+Alt+C"), "{text}");
         assert!(text.contains("# Darky configuration"), "{text}");
 
@@ -929,7 +921,6 @@ mod tests {
         assert_eq!(parsed.theme, "rose");
         assert_eq!(parsed.mode, "dark");
         assert!((parsed.opacity - 0.76).abs() < 1e-6);
-        assert!(parsed.show_banner);
         assert_eq!(parsed.font_family, "JetBrains Mono");
         assert_eq!(parsed.shell, "/bin/fish");
         assert_eq!(parsed.keybindings["copy"], "Ctrl+Alt+C");

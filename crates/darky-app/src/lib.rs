@@ -488,17 +488,6 @@ fn config_stamp() -> (FileStamp, FileStamp) {
     )
 }
 
-fn banner_config_exists() -> bool {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| {
-            std::path::PathBuf::from(home)
-                .join(".config/fastfetch/config-startup.jsonc")
-                .is_file()
-        })
-        .unwrap_or(false)
-}
-
 fn effective_mono(config: &Config) -> String {
     let name = config.font_family.trim();
     if name.is_empty() {
@@ -1023,14 +1012,6 @@ impl App {
                 None
             }
         };
-        if let Some(id) = pty_id {
-            if self.config.show_banner && banner_config_exists() {
-                let _ = self.pty.write_bytes(
-                    id,
-                    b"fastfetch --config ~/.config/fastfetch/config-startup.jsonc\r",
-                );
-            }
-        }
         // A spawn failure is shown as an in-terminal error and keeps the tab
         // open; only a real shell exit event marks the tab exited (close-on-exit).
         let exited = false;
@@ -2504,11 +2485,6 @@ impl App {
             }
             HitAction::SplitRight => self.split_pane(SplitAxis::Columns),
             HitAction::SplitDown => self.split_pane(SplitAxis::Rows),
-            HitAction::ShowBannerToggle => {
-                self.config.show_banner = !self.config.show_banner;
-                self.schedule_save();
-                self.request_redraw();
-            }
             HitAction::CloseTab(index) => {
                 self.close_group_at(index);
                 if self.tabs.is_empty() {

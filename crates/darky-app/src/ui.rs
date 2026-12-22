@@ -121,7 +121,6 @@ pub enum HitAction {
     SelectTab(usize),
     SettingsToggle,
     SettingsClose,
-    ShowBannerToggle,
     WinMin,
     WinMax,
     WinClose,
@@ -3417,84 +3416,6 @@ impl<'a> FrameBuilder<'a> {
         anchors.starship = Some(starship_btn);
         cy += select_h + 8.0 * s;
         self.card_hint(tx, cy, card.w, rtl, msg.starship_hint, small_size, clip);
-        *y += card_h + gap;
-
-        // ── Startup banner ───────────────────────────
-        let label_size = 11.5 * s;
-        let title_line = 22.0 * s;
-        let card_h = pad_y * 2.0 + title_line + 4.0 * s + hint_h;
-        let outer = Rect::new(inner_x, *y, inner_w, card_h);
-        let outer_hover = self.hovered(&outer);
-        self.bordered(
-            outer.x,
-            outer.y,
-            outer.w,
-            outer.h,
-            12.0 * s,
-            if outer_hover {
-                self.colors.control_bg_hover
-            } else {
-                self.colors.control_bg
-            },
-            1.0 * s,
-            if outer_hover {
-                col(self.colors.accent, 0.28)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let card = outer.inset(12.0 * s, 12.0 * s);
-        let tx = if rtl { card.x + card.w } else { card.x };
-        self.card_heading(tx, card.y, rtl, msg.show_banner, label_size, clip);
-        let sw_w = 36.0 * s;
-        let sw_gap = 10.0 * s;
-        self.card_hint(
-            tx,
-            card.y + title_line + 4.0 * s,
-            (card.w - sw_w - sw_gap).max(20.0),
-            rtl,
-            msg.show_banner_hint,
-            small_size,
-            clip,
-        );
-        let banner_on = self.config.show_banner;
-        let sw_h = 20.0 * s;
-        let sw_x = if rtl { card.x } else { card.x + card.w - sw_w };
-        let sw_y = card.y + (title_line + 4.0 * s + hint_h - sw_h) * 0.5;
-        let sw_bg = if banner_on {
-            col(self.colors.accent, 0.85)
-        } else {
-            self.colors.control_bg
-        };
-        self.bordered(
-            sw_x,
-            sw_y,
-            sw_w,
-            sw_h,
-            10.0 * s,
-            sw_bg,
-            1.0 * s,
-            if banner_on {
-                col(self.colors.accent, 0.9)
-            } else {
-                self.colors.control_border
-            },
-        );
-        let knob = 14.0 * s;
-        let knob_x = if banner_on {
-            sw_x + sw_w - knob - 3.0 * s
-        } else {
-            sw_x + 3.0 * s
-        };
-        self.rounded(
-            knob_x,
-            sw_y + 3.0 * s,
-            knob,
-            knob,
-            knob * 0.5,
-            col([255, 255, 255], 0.95),
-        );
-        self.register(outer, HitAction::ShowBannerToggle, Some(clip));
         *y += card_h + gap;
     }
 

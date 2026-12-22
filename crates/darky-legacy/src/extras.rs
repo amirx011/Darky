@@ -29,6 +29,8 @@ Usage:
   darky-theme theme dark        switch the current theme to its dark variant
   darky-theme theme auto        match the desktop's light/dark mode right now
   darky-theme auto on|off       follow the desktop's light/dark mode automatically
+  darky-theme banner on|off     enable/disable the Fastfetch startup banner line
+  darky-theme banner status     show whether the startup banner is enabled
   darky-theme update            re-apply the active theme (e.g. after editing files)
   darky-theme help              this text
 ";
@@ -276,8 +278,9 @@ fn deb_is_expected_fastfetch(deb: &Path, machine: &str) -> bool {
     entries > 0
 }
 
-/// Step 4: install fastfetch if needed, copy the shipped configs, recolour
-/// them for `pal` and wire the startup line into the chosen shell.
+/// Step 4: install fastfetch if needed, copy the shipped configs and recolour
+/// them for `pal`. The startup banner line is wired in by `install_full`
+/// only when the user opted in.
 pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bool {
     println!();
     println!("{}━━━ Step 4: Fastfetch ━━━{}", app::BOLD, app::RESET);
@@ -1463,6 +1466,57 @@ fn auto_switch(want: &str) -> i32 {
     }
 }
 
+/// Toggle the opt-in Fastfetch startup banner in the active shell rc.
+fn banner_switch(want: &str) -> i32 {
+    let shell = crate::shell::current_shell_name();
+    let shell = if shell.is_empty() {
+        "bash".to_string()
+    } else {
+        shell
+    };
+    let rc = shell_rc_for(&shell);
+    match want {
+        "on" => {
+            let cfg = app::home().join(".config/fastfetch/config-startup.jsonc");
+            if !cfg.is_file() {
+                eprintln!(
+                    "darky-theme: {} is missing — run the legacy installer first.",
+                    cfg.display()
+                );
+                return 1;
+            }
+            if crate::writers::set_fastfetch_startup(&rc, true) {
+                println!("Startup banner enabled in {}.", rc.display());
+                0
+            } else {
+                eprintln!("darky-theme: could not update {}.", rc.display());
+                1
+            }
+        }
+        "off" => {
+            if crate::writers::set_fastfetch_startup(&rc, false) {
+                println!("Startup banner disabled in {}.", rc.display());
+                0
+            } else {
+                eprintln!("darky-theme: could not update {}.", rc.display());
+                1
+            }
+        }
+        "status" => {
+            if crate::writers::fastfetch_startup_enabled(&rc) {
+                println!("startup banner: on");
+            } else {
+                println!("startup banner: off");
+            }
+            0
+        }
+        _ => {
+            eprintln!("Usage: darky-theme banner on|off|status");
+            2
+        }
+    }
+}
+
 /// Entry point for the installed `darky-theme` command (arguments after
 /// argv[0]).
 pub fn theme_cli(args: &[String]) -> i32 {
@@ -1480,6 +1534,7 @@ pub fn theme_cli(args: &[String]) -> i32 {
             apply_theme_cli(name)
         }
         "auto" => auto_switch(args.get(1).map(String::as_str).unwrap_or("status")),
+        "banner" => banner_switch(args.get(1).map(String::as_str).unwrap_or("status")),
         "update" => apply_theme_cli(&active_theme()),
         "help" | "-h" | "--help" => {
             print_usage();

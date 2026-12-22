@@ -21,6 +21,8 @@ pub struct InstallOptions {
     pub preset: String,
     pub opacity: String,
     pub preset_chosen: bool,
+    pub banner_enabled: bool,
+    pub banner_chosen: bool,
     pub help: bool,
 }
 
@@ -33,6 +35,8 @@ impl Default for InstallOptions {
             preset: "matte".into(),
             opacity: "0.88".into(),
             preset_chosen: false,
+            banner_enabled: false,
+            banner_chosen: false,
             help: false,
         }
     }
@@ -63,15 +67,25 @@ Options:
                    ~/.config/darky/config.json.
   --terminal-preset <name>
                    Alias of --preset.
+  --startup-banner, --banner
+                   Add the Fastfetch startup banner
+                   (config-startup.jsonc) to the new shell's rc file.
+  --no-startup-banner, --no-banner
+                   Do not add the Fastfetch startup banner (default when
+                   non-interactive). Interactive installs ask first.
   --retheme        Re-apply the theme only, without installing or asking
                    anything. This is what the `darky-theme` command runs.
   -h, --help       Show this help and exit
 
+Interactive installs always prompt for the colour family, surface preset and
+whether to enable the Fastfetch startup banner, using any passed flags as the
+default answers. Non-interactive installs skip the prompts and use the flags.
+
 Examples:
   darky-legacy install
-  darky-legacy install --theme teal --preset glass
+  darky-legacy install --theme teal --preset glass --startup-banner
   darky-theme theme teal
-  darky-theme theme light
+  darky-theme banner on
 "#
     );
 }
@@ -114,6 +128,14 @@ pub fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
         let arg = args[i].as_str();
         match arg {
             "--retheme" => opts.retheme = true,
+            "--startup-banner" | "--banner" => {
+                opts.banner_enabled = true;
+                opts.banner_chosen = true;
+            }
+            "--no-startup-banner" | "--no-banner" => {
+                opts.banner_enabled = false;
+                opts.banner_chosen = true;
+            }
             "-h" | "--help" => opts.help = true,
             "--theme" => {
                 i += 1;
@@ -150,37 +172,40 @@ pub fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
     Ok(opts)
 }
 
-/// Ask which colour to install; non-interactive keeps Blue.
+/// Ask which colour to install; non-interactive keeps the flag/default.
+/// Interactive installs always show the picker, with any `--theme` value
+/// offered as the default so the user can still choose another family.
 pub fn choose_theme(opts: &mut InstallOptions) -> bool {
     let mut pal = palette_for(opts);
-    if opts.theme_chosen {
-        app::info(&format!("Theme: {}", pal.name));
-        return true;
-    }
     if !io::stdin().is_terminal() {
-        app::info(&format!(
-            "Non-interactive run — using {} (pass --theme to change).",
-            pal.name
-        ));
+        if opts.theme_chosen {
+            app::info(&format!("Theme: {}", pal.name));
+        } else {
+            app::info(&format!(
+                "Non-interactive run — using {} (pass --theme to change).",
+                pal.name
+            ));
+        }
         return true;
     }
+    let default_key = pal.key.to_string();
     println!();
     println!("{}━━━ Terminal colour theme ━━━{}", app::BOLD, app::RESET);
     println!();
-    println!("  1) Darky Blue    pastel blue  (default)");
+    println!("  1) Darky Blue    pastel blue");
     println!("  2) Darky Orange  Papirus deep orange");
     println!("  3) Darky Purple  Dracula purple");
     println!("  4) Darky Green   pastel green");
     println!("  5) Darky Teal    deep teal");
     println!("  6) Darky Rose    soft rose");
     println!();
-    println!("  Light variants: add -light (e.g. --theme blue-light, teal-light, rose-light),");
-    println!("  or run 'darky-theme theme light' later.");
+    println!("  Light variants: add -light (e.g. blue-light, teal-light, rose-light).");
     println!();
     loop {
         print!(
-            "{}Pick a theme [1-6 / name, Enter = blue]:{} ",
+            "{}Pick a theme [1-6 / name, Enter = {}]:{} ",
             app::BOLD,
+            default_key,
             app::RESET
         );
         let _ = io::stdout().flush();
@@ -188,7 +213,8 @@ pub fn choose_theme(opts: &mut InstallOptions) -> bool {
         let _ = io::stdin().read_line(&mut ans);
         let ans = ans.trim().to_ascii_lowercase();
         let key = match ans.as_str() {
-            "" | "1" | "blue" | "b" => "blue".to_string(),
+            "" => default_key.clone(),
+            "1" | "blue" | "b" => "blue".to_string(),
             "2" | "orange" | "o" => "orange".to_string(),
             "3" | "purple" | "p" => "purple".to_string(),
             "4" | "green" | "g" => "green".to_string(),
@@ -211,36 +237,38 @@ pub fn choose_theme(opts: &mut InstallOptions) -> bool {
     true
 }
 
-/// Ask which Darky look to apply; non-interactive uses matte.
+/// Ask which Darky look to apply; non-interactive uses the flag/default.
+/// Interactive installs always ask, defaulting to any `--preset` value.
 pub fn choose_terminal_preset(opts: &mut InstallOptions) -> bool {
-    if opts.preset_chosen {
-        opts.opacity = theme::terminal_preset_opacity(&opts.preset).to_string();
-        app::info(&format!(
-            "Darky look: {} ({}%).",
-            theme::terminal_preset_name(&opts.preset),
-            theme::terminal_preset_percent(&opts.preset)
-        ));
-        return true;
-    }
     if !io::stdin().is_terminal() {
         opts.opacity = theme::terminal_preset_opacity(&opts.preset).to_string();
-        app::info(&format!(
-            "Non-interactive run — Darky look: {}.",
-            theme::terminal_preset_name(&opts.preset)
-        ));
+        if opts.preset_chosen {
+            app::info(&format!(
+                "Darky look: {} ({}%).",
+                theme::terminal_preset_name(&opts.preset),
+                theme::terminal_preset_percent(&opts.preset)
+            ));
+        } else {
+            app::info(&format!(
+                "Non-interactive run — Darky look: {}.",
+                theme::terminal_preset_name(&opts.preset)
+            ));
+        }
         return true;
     }
+    let default_preset = opts.preset.clone();
     println!();
     println!("{}━━━ Darky look ━━━{}", app::BOLD, app::RESET);
     println!();
-    println!("  1) Matte glass  88% opaque — subtle transparency (default)");
+    println!("  1) Matte glass  88% opaque — subtle transparency");
     println!("  2) Glass        80% opaque — more see-through");
     println!("  3) Solid        100% opaque — no transparency");
     println!();
     loop {
         print!(
-            "{}Pick a look [1-3 / matte / glass / solid, Enter = matte]:{} ",
+            "{}Pick a look [1-3 / matte / glass / solid, Enter = {}]:{} ",
             app::BOLD,
+            default_preset,
             app::RESET
         );
         let _ = io::stdout().flush();
@@ -248,7 +276,8 @@ pub fn choose_terminal_preset(opts: &mut InstallOptions) -> bool {
         let _ = io::stdin().read_line(&mut ans);
         let ans = ans.trim().to_ascii_lowercase();
         opts.preset = match ans.as_str() {
-            "" | "1" | "matte" | "m" => "matte".into(),
+            "" => default_preset.clone(),
+            "1" | "matte" | "m" => "matte".into(),
             "2" | "glass" | "clear" | "g" => "glass".into(),
             "3" | "solid" | "opaque" | "s" => "solid".into(),
             _ => {
@@ -264,6 +293,35 @@ pub fn choose_terminal_preset(opts: &mut InstallOptions) -> bool {
         "Darky look: {}",
         theme::terminal_preset_name(&opts.preset)
     ));
+    true
+}
+
+/// Ask whether to enable the opt-in Fastfetch startup banner.
+/// Non-interactive installs keep it off unless a flag asked for it.
+pub fn choose_banner(opts: &mut InstallOptions) -> bool {
+    if opts.banner_chosen {
+        if opts.banner_enabled {
+            app::info("Fastfetch startup banner: enabled.");
+        } else {
+            app::info("Fastfetch startup banner: disabled.");
+        }
+        return true;
+    }
+    if !io::stdin().is_terminal() {
+        opts.banner_enabled = false;
+        app::info(
+            "Non-interactive run — Fastfetch startup banner disabled (pass --startup-banner to enable).",
+        );
+        return true;
+    }
+    println!();
+    opts.banner_enabled = app::ask("  Enable the Fastfetch startup banner in new shells?");
+    opts.banner_chosen = true;
+    if opts.banner_enabled {
+        app::success("Fastfetch startup banner enabled.");
+    } else {
+        app::info("Fastfetch startup banner disabled.");
+    }
     true
 }
 
@@ -572,6 +630,7 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
 
     choose_theme(&mut opts);
     choose_terminal_preset(&mut opts);
+    choose_banner(&mut opts);
     let pal = palette_for(&opts);
     let script_dir = app::assets_dir();
 
@@ -630,6 +689,37 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
         shell::apply_shell_default(&mut shell_state)
     });
     run_step("shell rc", || shell::apply_shell_rc(&mut shell_state));
+    run_step("startup banner", || {
+        let rc = shell_state
+            .shell_rc
+            .clone()
+            .or_else(|| shell::shell_rc_path(&shell_state.chosen_shell))
+            .unwrap_or_else(|| app::home().join(".bashrc"));
+        if opts.banner_enabled {
+            let cfg = app::home().join(".config/fastfetch/config-startup.jsonc");
+            if !cfg.is_file() {
+                app::warn("Fastfetch startup config is missing — skipping the startup banner.");
+                return true;
+            }
+            if writers::set_fastfetch_startup(&rc, true) {
+                app::success(&format!(
+                    "Fastfetch startup banner added to {}.",
+                    rc.display()
+                ));
+            } else {
+                app::warn(&format!(
+                    "Could not add the Fastfetch startup banner to {}.",
+                    rc.display()
+                ));
+            }
+        } else if writers::strip_fastfetch_startup(&rc) {
+            app::success(&format!(
+                "Removed old Fastfetch startup banner from {}.",
+                rc.display()
+            ));
+        }
+        true
+    });
 
     println!();
     println!(
@@ -695,5 +785,18 @@ mod tests {
         assert!(opts.theme_chosen);
         assert_eq!(opts.theme_key.as_deref(), Some("teal"));
         assert_eq!(palette_for(&opts).name, "Darky Teal");
+    }
+
+    #[test]
+    fn startup_banner_is_opt_in() {
+        let opts = parse_args(&[]).unwrap();
+        assert!(!opts.banner_enabled);
+        assert!(!opts.banner_chosen);
+
+        let on = parse_args(&["--startup-banner".into()]).unwrap();
+        assert!(on.banner_enabled && on.banner_chosen);
+
+        let off = parse_args(&["--no-banner".into()]).unwrap();
+        assert!(!off.banner_enabled && off.banner_chosen);
     }
 }

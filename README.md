@@ -106,7 +106,7 @@ keybinding copy Ctrl+Shift+C
 Options cover appearance (`theme`, `mode`, `preset`, `opacity`), typography and
 surface (`font_family`, `font_size`, `line_height`, `padding`), cursor
 (`cursor_style`, `cursor_blink`), shell and behaviour (`shell`,
-`starship_theme`, `close_on_exit`, `show_banner`, `confirm_paste`,
+`starship_theme`, `close_on_exit`, `confirm_paste`,
 `allow_osc52`) and per-action `keybinding <action> <shortcut>` overrides.
 
 ### Default shortcuts
@@ -157,8 +157,10 @@ cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install
 ```
 
 The installer asks for a colour family (`blue`, `orange`, `purple`, `green`,
-`teal`, `rose` or a `-light` variant) and a surface preset; for scripted
-installs pass `--theme <name>` and `--preset matte|glass|solid` explicitly.
+`teal`, `rose` or a `-light` variant), a surface preset and whether to enable
+the opt-in Fastfetch startup banner; for scripted installs pass `--theme
+<name>`, `--preset matte|glass|solid` and `--startup-banner` explicitly. The
+terminal app itself has no built-in startup banner.
 The installer and desktop light/dark sync are desktop-neutral (KDE, GNOME,
 XFCE and generic sessions).
 See [`legacy/README.md`](legacy/README.md) for install, retheme and uninstall

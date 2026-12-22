@@ -17,7 +17,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
 pub const FASTFETCH_MARKER: &str = "// Darky fastfetch config";
 const FASTFETCH_TEMPLATE: &str = include_str!("../../../legacy/config.jsonc");
-const FASTFETCH_STARTUP_TEMPLATE: &str = include_str!("../../../legacy/config-startup.jsonc");
 const FASTFETCH_BAT_TEMPLATE: &str = include_str!("../../../legacy/bat.txt");
 const TEMPLATE_LOGO_ACCENT: &str = "#94B9F8";
 const TEMPLATE_LOGO_DETAIL: &str = "#F3F7FD";
@@ -446,47 +445,31 @@ pub fn fastfetch_config_for(theme: &ThemeDef) -> String {
     )
 }
 
-pub fn fastfetch_startup_config_for(theme: &ThemeDef) -> String {
-    apply_fastfetch_logo_colors(FASTFETCH_STARTUP_TEMPLATE, theme)
-}
-
 fn is_darky_fastfetch_config(text: &str) -> bool {
     text.contains(FASTFETCH_MARKER) || text.contains("bat.txt")
 }
 
-/// Recolour Darky-managed fastfetch configs under `config_base` for `theme`.
-/// Custom user configs are left untouched. Returns whether a file changed.
+/// Recolour the Darky-managed fastfetch config under `config_base` for
+/// `theme`. Custom user configs are left untouched. The optional startup
+/// banner config belongs to `darky-legacy` and is not managed here. Returns
+/// whether a file changed.
 pub fn apply_fastfetch_theme(theme: &ThemeDef, config_base: &Path) -> bool {
     let dir = config_base.join("fastfetch");
-    let targets = [
-        (dir.join("config.jsonc"), fastfetch_config_for(theme)),
-        (
-            dir.join("config-startup.jsonc"),
-            fastfetch_startup_config_for(theme),
-        ),
-    ];
-    let mut changed = false;
-    let mut managed = false;
-    for (path, next) in targets {
-        let Ok(existing) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if !is_darky_fastfetch_config(&existing) {
-            continue;
-        }
-        managed = true;
-        if existing == next {
-            continue;
-        }
-        if write_atomic(&path, &next).is_ok() {
-            changed = true;
-        }
+    let path = dir.join("config.jsonc");
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return false;
+    };
+    if !is_darky_fastfetch_config(&existing) {
+        return false;
     }
-    if managed {
-        let bat = dir.join("bat.txt");
-        if !bat.is_file() && write_atomic(&bat, FASTFETCH_BAT_TEMPLATE).is_ok() {
-            changed = true;
-        }
+    let next = fastfetch_config_for(theme);
+    let mut changed = false;
+    if existing != next && write_atomic(&path, &next).is_ok() {
+        changed = true;
+    }
+    let bat = dir.join("bat.txt");
+    if !bat.is_file() && write_atomic(&bat, FASTFETCH_BAT_TEMPLATE).is_ok() {
+        changed = true;
     }
     changed
 }
@@ -1349,11 +1332,8 @@ mod tests {
             format!("{FASTFETCH_MARKER}\n{{}}\n"),
         )
         .unwrap();
-        fs::write(
-            ffdir.join("config-startup.jsonc"),
-            format!("{FASTFETCH_MARKER}\n{{}}\n"),
-        )
-        .unwrap();
+        let startup = format!("{FASTFETCH_MARKER}\n{{\"logo\":{{\"type\":\"file\"}}}}\n");
+        fs::write(ffdir.join("config-startup.jsonc"), &startup).unwrap();
         assert!(apply_fastfetch_theme(light, &dir));
         assert_eq!(
             fs::read_to_string(ffdir.join("bat.txt")).unwrap(),
@@ -1363,9 +1343,10 @@ mod tests {
             fs::read_to_string(ffdir.join("config.jsonc")).unwrap(),
             config
         );
+        // The startup banner is owned by darky-legacy; the app must not rewrite it.
         assert_eq!(
             fs::read_to_string(ffdir.join("config-startup.jsonc")).unwrap(),
-            fastfetch_startup_config_for(light)
+            startup
         );
         assert!(!apply_fastfetch_theme(light, &dir));
 
@@ -1378,6 +1359,10 @@ mod tests {
         assert!(!apply_fastfetch_theme(light, &custom_dir));
         assert_eq!(
             fs::read_to_string(custom_ff.join("config.jsonc")).unwrap(),
+            custom
+        );
+        assert_eq!(
+            fs::read_to_string(custom_ff.join("config-startup.jsonc")).unwrap(),
             custom
         );
         assert!(!custom_ff.join("bat.txt").exists());

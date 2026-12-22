@@ -2047,8 +2047,8 @@ pub fn setup_fish(config_path_override: Option<&Path>) -> bool {
     // Fish needs starship init in config.fish (not .bashrc/.zshrc).
     add_fish_starship_init(&cfg);
 
-    // The fastfetch banner is opt-in from Darky's settings now, so drop any old
-    // auto-run fastfetch line left behind by previous installs.
+    // The Fastfetch startup banner is opt-in from the legacy installer, so
+    // drop any stale auto-run line unless the caller adds it back explicitly.
     if strip_fastfetch_startup(&cfg) {
         app::success("Fish: removed old fastfetch startup line.");
     }
@@ -2056,14 +2056,17 @@ pub fn setup_fish(config_path_override: Option<&Path>) -> bool {
     true
 }
 
-/// A legacy auto-run Fastfetch line (the banner is opt-in now).
+/// Shell-rc line for the opt-in Fastfetch startup banner managed here.
+pub const FASTFETCH_STARTUP_LINE: &str =
+    "fastfetch --config ~/.config/fastfetch/config-startup.jsonc  # Darky";
+
+/// Any Fastfetch startup-banner line Darky (or an older install) may have added.
 fn is_fastfetch_startup_line(line: &str) -> bool {
     line.contains("config-startup.jsonc")
         && (line.contains("fastfetch") || line.contains("# Darky"))
 }
 
-/// Remove legacy auto-run fastfetch lines from a shell rc. The banner is now
-/// opt-in through Darky's `show_banner` setting.
+/// Remove any Fastfetch startup-banner line from a shell rc.
 pub fn strip_fastfetch_startup(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -2077,6 +2080,30 @@ pub fn strip_fastfetch_startup(path: &Path) -> bool {
         .filter(|line| !is_fastfetch_startup_line(line))
         .collect();
     app::write_lines(path, &kept)
+}
+
+/// Whether a shell rc has an active Fastfetch startup-banner line.
+pub fn fastfetch_startup_enabled(path: &Path) -> bool {
+    app::lines_of(path).iter().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#')
+            && trimmed.contains("fastfetch")
+            && trimmed.contains("config-startup.jsonc")
+    })
+}
+
+/// Enable or disable the opt-in Fastfetch startup banner in a shell rc.
+/// Returns true when the rc matches the requested state.
+pub fn set_fastfetch_startup(path: &Path, enabled: bool) -> bool {
+    if !enabled {
+        strip_fastfetch_startup(path);
+        return true;
+    }
+    if fastfetch_startup_enabled(path) {
+        return true;
+    }
+    strip_fastfetch_startup(path);
+    app::append_line(path, FASTFETCH_STARTUP_LINE)
 }
 
 // ─── Orchestration ───────────────────────────────────────────────

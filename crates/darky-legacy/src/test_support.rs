@@ -151,6 +151,29 @@ pub fn dispatch(args: &[String]) -> i32 {
                 1
             }
         }
+        "set-banner" => {
+            let Some(path) = rest.first().map(Path::new) else {
+                return 2;
+            };
+            let on = rest.get(1).map(String::as_str) != Some("off");
+            if writers::set_fastfetch_startup(path, on) {
+                0
+            } else {
+                1
+            }
+        }
+        "banner-status" => {
+            let Some(path) = rest.first().map(Path::new) else {
+                return 2;
+            };
+            if writers::fastfetch_startup_enabled(path) {
+                println!("on");
+                0
+            } else {
+                println!("off");
+                1
+            }
+        }
         "remove-migrated-config" => {
             if shell::remove_migrated_config() {
                 0
@@ -312,6 +335,18 @@ pub fn dispatch(args: &[String]) -> i32 {
             let mut opts = InstallOptions::default();
             install::choose_terminal_preset(&mut opts);
             println!("PRESET={} OPACITY={}", opts.preset, opts.opacity);
+            0
+        }
+        "choose-theme" => {
+            let mut opts = match install::parse_args(rest) {
+                Ok(opts) => opts,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            install::choose_theme(&mut opts);
+            println!("THEME={}", install::palette_for(&opts).key);
             0
         }
         "apply-config" => {

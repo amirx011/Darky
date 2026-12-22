@@ -162,15 +162,16 @@ resulting change is persisted with the debounced config writer.
   `DragDropped` (or a late `DataTransferReceived` after an already-recorded
   drop), and `DragLeft`/`DragEntered` clear stale pending data. `winit` is
   pinned to `=0.31.0-beta.5` for this DnD API.
-- **Startup banner is opt-in** (`showBanner` / `show_banner`, default
-  `false`, also toggled in Settings): when enabled, a new tab runs
-  `fastfetch --config ~/.config/fastfetch/config-startup.jsonc` in its PTY
-  and displays Darky's bat logo (`~/.config/fastfetch/bat.txt`), not the
-  OS/distribution logo; the legacy installer removes old shell-rc auto-run
-  lines instead of adding them. Darky-managed fastfetch configs and
-  Starship's `palette` line are resynchronised when the resolved theme or
-  light/dark mode changes (light palettes use darker, readable ANSI and
-  prompt colours); custom fastfetch/Starship files are left untouched.
+- **No built-in startup banner:** the app itself never injects Fastfetch
+  into a new tab and has no `showBanner` / `show_banner` option. The startup
+  banner lives only in `darky-legacy` as an opt-in shell-rc line
+  (`fastfetch --config ~/.config/fastfetch/config-startup.jsonc`) enabled
+  during the legacy install; it renders Darky's bat logo
+  (`~/.config/fastfetch/bat.txt`), not the OS/distribution logo. Darky-managed
+  `config.jsonc` and Starship's `palette` line are resynchronised when the
+  resolved theme or light/dark mode changes (light palettes use darker,
+  readable ANSI and prompt colours); custom files and the legacy startup
+  config are left untouched by the app.
 - **Human-editable config:** `~/.config/darky/darky.conf` is a commented
   flat `option value` mirror of `config.json` created on first launch. It is parsed
   with `Config::apply_conf` on top of the JSON values and rewritten with

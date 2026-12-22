@@ -23,8 +23,13 @@ cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --retheme --
 cargo run --manifest-path crates/darky-legacy/Cargo.toml -- uninstall
 ```
 
-With no flags, `install` prompts for the colour family and surface preset.
-For scripted installs pass `--theme <name>` and `--preset matte|glass|solid`.
+Interactive installs always prompt for the colour family, the surface preset
+and whether to enable the opt-in Fastfetch startup banner
+(`fastfetch --config ~/.config/fastfetch/config-startup.jsonc` in the shell
+rc, using Darky's bat logo). Any `--theme`, `--preset` or `--startup-banner`
+flag pre-fills the prompt default; for scripted (non-interactive) installs
+the flags are used directly. The startup banner can also be toggled later with
+`darky-theme banner on|off|status`.
 
 Or install the binary on your `PATH`:
 
@@ -48,6 +53,7 @@ darky-theme theme teal
 darky-theme theme teal-light
 darky-theme theme light
 darky-theme auto on
+darky-theme banner on
 ```
 
 Six colour families are supported (`blue`, `orange`, `purple`, `green`,

@@ -46,4 +46,17 @@ printf '{"logo":{"type":"auto"},"modules":[],"display":{"color":{"title":"#11223
 XDG_CURRENT_DESKTOP=KDE "$BIN" --retheme --theme orange >/dev/null 2>&1
 ck "custom startup config stays custom while recolouring" 'grep -q "\"modules\":\\[\\]" "$HOME/.config/fastfetch/config-startup.jsonc" && ! grep -q "^// Darky fastfetch config" "$HOME/.config/fastfetch/config-startup.jsonc" && grep -qi "#E95420\\|#e95420" "$HOME/.config/fastfetch/config-startup.jsonc"'
 
+# The startup banner is opt-in through the legacy installer / darky-theme CLI:
+# the rc line is added only when requested and removed again when turned off.
+newhome fastfetch-banner-toggle
+rc="$HOME/.bashrc"
+printf 'echo keep\n' > "$rc"
+"$BIN" __test set-banner "$rc" on >/dev/null 2>&1
+"$BIN" __test set-banner "$rc" on >/dev/null 2>&1
+ck "banner line added once on opt-in" '[[ $(grep -cF "fastfetch --config ~/.config/fastfetch/config-startup.jsonc" "$rc") -eq 1 ]] && grep -qx "echo keep" "$rc"'
+ck "banner status reports on" '[[ "$("$BIN" __test banner-status "$rc" 2>/dev/null)" == "on" ]]'
+"$BIN" __test set-banner "$rc" off >/dev/null 2>&1
+ck "banner line removed when disabled" '! grep -q "config-startup.jsonc" "$rc" && grep -qx "echo keep" "$rc"'
+ck "banner status reports off" '[[ "$("$BIN" __test banner-status "$rc" 2>/dev/null)" == "off" ]]'
+
 finish
