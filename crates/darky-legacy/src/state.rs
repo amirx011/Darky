@@ -1,6 +1,7 @@
 //! Terminal state backup and restore, ported from `darky-state.sh`.
 
 use crate::app;
+use crate::config as cfg;
 use crate::theme;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -210,12 +211,12 @@ pub fn save_terminal_state(terminals: &[String]) -> bool {
         }
         if let Some(name) = f.file_name() {
             let dest = dir.join(format!("{}.darky-orig", name.to_string_lossy()));
-            let _ = fs::copy(&f, dest);
+            let _ = app::copy_file(&f, &dest);
         }
     }
     let term_config = home.join(".config/terminator/config");
     if term_config.is_file() {
-        let _ = fs::copy(&term_config, dir.join("terminator-config.darky-orig"));
+        let _ = app::copy_file(&term_config, &dir.join("terminator-config.darky-orig"));
     }
     save_theme_snapshot();
     app::success(&format!(
@@ -260,7 +261,7 @@ pub fn save_theme_snapshot() -> bool {
                     )),
                 ] {
                     if cs.is_file() {
-                        let _ = fs::copy(&cs, themes.join(cs.file_name().unwrap()));
+                        let _ = app::copy_file(&cs, &themes.join(cs.file_name().unwrap()));
                         break;
                     }
                 }
@@ -411,24 +412,7 @@ fn remove_darky_theme_integration(home: &Path) -> bool {
     let alac_cfg = home.join(".config/alacritty/alacritty.toml");
     if alac_cfg.is_file() {
         let lines = app::lines_of(&alac_cfg);
-        let mut kept = Vec::with_capacity(lines.len());
-        let mut changed = false;
-        for line in lines {
-            if crate::uninstall::is_darky_toml_import_line(&line) {
-                changed = true;
-                continue;
-            }
-            let transformed = crate::uninstall::strip_darky_toml_entries(&line);
-            let line_changed = transformed != line;
-            if line_changed && crate::uninstall::is_empty_import_line(&transformed) {
-                changed = true;
-                continue;
-            }
-            if line_changed {
-                changed = true;
-            }
-            kept.push(transformed);
-        }
+        let (kept, changed) = cfg::clean_alacritty_import_lines(&lines);
         if changed {
             let meaningful = kept.iter().any(|line| {
                 let trimmed = line.trim();
@@ -450,7 +434,7 @@ fn remove_darky_theme_integration(home: &Path) -> bool {
 
     // Foot: drop only the Darky include line.
     let foot_cfg = home.join(".config/foot/foot.ini");
-    if remove_lines_where(&foot_cfg, |line| line.contains("darky.ini")) {
+    if remove_lines_where(&foot_cfg, cfg::foot_darky_include_line) {
         did = true;
     }
     let foot_theme = home.join(".config/foot/darky.ini");
@@ -460,10 +444,12 @@ fn remove_darky_theme_integration(home: &Path) -> bool {
 
     // WezTerm: drop the hook line and generated theme files.
     let wez_cfg = home.join(".config/wezterm/wezterm.lua");
-    if remove_lines_where(&wez_cfg, |line| {
-        line.contains("darky-hook.lua") || line.contains("require('darky')")
-    }) {
-        did = true;
+    if wez_cfg.is_file() {
+        let lines = app::lines_of(&wez_cfg);
+        let (kept, changed) = cfg::clean_wezterm_lines(&lines);
+        if changed && app::write_lines(&wez_cfg, &kept) {
+            did = true;
+        }
     }
     for file in [
         home.join(".config/wezterm/darky.lua"),
@@ -476,9 +462,7 @@ fn remove_darky_theme_integration(home: &Path) -> bool {
     if wez_cfg.is_file() {
         let meaningful = app::lines_of(&wez_cfg).iter().any(|line| {
             let trimmed = line.trim();
-            !trimmed.is_empty()
-                && !trimmed.starts_with("--")
-                && !crate::uninstall::is_wezterm_stub(trimmed)
+            !trimmed.is_empty() && !trimmed.starts_with("--") && !cfg::is_wezterm_stub_line(trimmed)
         });
         if !meaningful && fs::remove_file(&wez_cfg).is_ok() {
             did = true;
@@ -486,11 +470,11 @@ fn remove_darky_theme_integration(home: &Path) -> bool {
     }
 
     // Ghostty: drop only the Darky include lines.
-    for cfg in [
+    for ghostty_cfg in [
         home.join(".config/ghostty/config"),
         home.join(".config/ghostty/config.ghostty"),
     ] {
-        if remove_lines_where(&cfg, |line| line.contains("darky.conf")) {
+        if remove_lines_where(&ghostty_cfg, cfg::ghostty_darky_include_line) {
             did = true;
         }
     }
@@ -551,7 +535,7 @@ pub fn restore_theme_only() -> bool {
     if remove_darky_theme_integration(&home) {
         did = true;
     }
-    if restore_extras() {
+    if restore_colour_extras() {
         did = true;
     }
     if did {
@@ -572,15 +556,24 @@ fn xfconf_set(channel: &str, prop: &str, val: &str) -> bool {
     app::run_quiet("xfconf-query", &["-c", channel, "-p", prop, "-s", val])
 }
 
-fn gsettings_prefix(flavor: &str) -> Vec<String> {
-    if flavor == "flatpak" && app::cmd_exists("flatpak") {
-        vec![
-            "run".into(),
-            "--command=gsettings".into(),
-            "com.raggesilver.BlackBox".into(),
-        ]
+fn blackbox_restore_command(flavor: &str) -> Option<(&'static str, Vec<String>)> {
+    if flavor == "flatpak" {
+        if app::cmd_exists("flatpak") {
+            Some((
+                "flatpak",
+                vec![
+                    "run".into(),
+                    "--command=gsettings".into(),
+                    "com.raggesilver.BlackBox".into(),
+                ],
+            ))
+        } else {
+            None
+        }
+    } else if app::cmd_exists("gsettings") {
+        Some(("gsettings", Vec::new()))
     } else {
-        Vec::new()
+        None
     }
 }
 
@@ -596,32 +589,43 @@ fn run_cmd(program: &str, args: &[String], quiet: bool) -> bool {
 }
 
 pub fn restore_extras() -> bool {
+    restore_extras_inner(true)
+}
+
+/// Colour-only restore still puts back profile/settings colours, but must not
+/// touch Terminator's saved snapshot or delete a Darky-created config file.
+fn restore_colour_extras() -> bool {
+    restore_extras_inner(false)
+}
+
+fn restore_extras_inner(restore_terminator: bool) -> bool {
     let mut did = false;
     let home = app::home();
     // BlackBox
     let flavor = extra_get("BLACKBOX_FLAVOR").unwrap_or_default();
-    if !flavor.is_empty() && app::cmd_exists("gsettings") {
-        let prefix = gsettings_prefix(&flavor);
-        let mut call = |key: &str, extra_key: &str| {
-            if let Some(prev) = extra_get(extra_key) {
-                if prev.is_empty() {
-                    return;
+    if !flavor.is_empty() {
+        if let Some((program, prefix)) = blackbox_restore_command(&flavor) {
+            let mut call = |key: &str, extra_key: &str| {
+                if let Some(prev) = extra_get(extra_key) {
+                    if prev.is_empty() {
+                        return;
+                    }
+                    let mut args = prefix.clone();
+                    args.extend([
+                        "set".into(),
+                        "com.raggesilver.BlackBox".into(),
+                        key.into(),
+                        prev,
+                    ]);
+                    if run_cmd(program, &args, true) {
+                        did = true;
+                    }
                 }
-                let mut args = prefix.clone();
-                args.extend([
-                    "set".into(),
-                    "com.raggesilver.BlackBox".into(),
-                    key.into(),
-                    prev,
-                ]);
-                if run_cmd("gsettings", &args, true) {
-                    did = true;
-                }
-            }
-        };
-        call("theme-dark", "BLACKBOX_PREV_DARK");
-        call("theme-light", "BLACKBOX_PREV_LIGHT");
-        call("opacity", "BLACKBOX_PREV_OPACITY");
+            };
+            call("theme-dark", "BLACKBOX_PREV_DARK");
+            call("theme-light", "BLACKBOX_PREV_LIGHT");
+            call("opacity", "BLACKBOX_PREV_OPACITY");
+        }
     }
     // Tilix
     let uuid = extra_get("TILIX_PROFILE").unwrap_or_default();
@@ -662,16 +666,18 @@ pub fn restore_extras() -> bool {
         }
     }
     // Terminator snapshot wins over created marker
-    let term_orig = state_dir().join("terminator-config.darky-orig");
-    if term_orig.is_file() {
-        let _ = fs::create_dir_all(home.join(".config/terminator"));
-        if app::copy_file(&term_orig, &home.join(".config/terminator/config")) {
+    if restore_terminator {
+        let term_orig = state_dir().join("terminator-config.darky-orig");
+        if term_orig.is_file() {
+            let _ = fs::create_dir_all(home.join(".config/terminator"));
+            if app::copy_file(&term_orig, &home.join(".config/terminator/config")) {
+                did = true;
+            }
+        } else if extra_get("TERMINATOR_CREATED").as_deref() == Some("yes")
+            && fs::remove_file(home.join(".config/terminator/config")).is_ok()
+        {
             did = true;
         }
-    } else if extra_get("TERMINATOR_CREATED").as_deref() == Some("yes")
-        && fs::remove_file(home.join(".config/terminator/config")).is_ok()
-    {
-        did = true;
     }
     // XFCE4
     if app::cmd_exists("xfconf-query")
@@ -830,16 +836,25 @@ pub fn restore_terminal_state() -> bool {
         app::success("ml4w terminal launcher restored.");
     }
     let term = state_get("CURRENT_TERMINAL");
+    relaunch_terminal(&term);
+    true
+}
+
+/// Reopen the terminal recorded before Darky was installed. Handles BlackBox
+/// through both its native binary and its Flatpak app id.
+pub fn relaunch_terminal(term: &str) -> bool {
     if term.is_empty() {
         app::info("No previous terminal recorded — nothing to relaunch.");
         return true;
     }
-    let cmd = if term == "blackbox" {
-        "blackbox-terminal".to_string()
+    let native_blackbox = term == "blackbox" && app::cmd_exists("blackbox-terminal");
+    let flatpak_blackbox = term == "blackbox" && app::cmd_exists("flatpak");
+    let command_exists = if term == "blackbox" {
+        native_blackbox || flatpak_blackbox
     } else {
-        term.clone()
+        app::cmd_exists(term)
     };
-    if !app::cmd_exists(&cmd) && !(term == "blackbox" && app::cmd_exists("flatpak")) {
+    if !command_exists {
         app::warn(&format!(
             "'{term}' is no longer installed. Open your terminal manually."
         ));
@@ -865,12 +880,12 @@ pub fn restore_terminal_state() -> bool {
         "urxvt",
         "st",
     ];
-    if !known.contains(&term.as_str()) {
+    if !known.contains(&term) {
         app::warn(&format!("Don't know how to relaunch '{term}'."));
         return true;
     }
     let mut command = if term == "blackbox" {
-        if app::cmd_exists("blackbox-terminal") {
+        if native_blackbox {
             Command::new("blackbox-terminal")
         } else {
             let mut c = Command::new("flatpak");
@@ -878,15 +893,21 @@ pub fn restore_terminal_state() -> bool {
             c
         }
     } else {
-        Command::new(&term)
+        Command::new(term)
     };
-    let _ = command
+    if command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    app::success(&format!("Previous terminal reopened: {term}"));
-    true
+        .spawn()
+        .is_ok()
+    {
+        app::success(&format!("Previous terminal reopened: {term}"));
+        true
+    } else {
+        app::warn(&format!("Could not reopen '{term}'. Open it manually."));
+        false
+    }
 }
 
 /// Convenience for tests/helpers.

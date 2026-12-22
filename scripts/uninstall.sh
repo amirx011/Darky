@@ -19,8 +19,10 @@ ICON_DIR="$HOME/.local/share/icons/hicolor"
 removed=0
 for target in "$DEST" "$DESKTOP" \
     "$ICON_DIR/128x128/apps/darky.png" "$ICON_DIR/512x512/apps/darky.png"; do
-    if [ -e "$target" ]; then
-        rm -f "$target"
+    # Unlink only the expected file or symlink itself; never follow a link
+    # into user data or recurse into directories.
+    if [ -L "$target" ] || [ -f "$target" ]; then
+        rm -f -- "$target"
         removed=1
     fi
 done

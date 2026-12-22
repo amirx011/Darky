@@ -1,5 +1,6 @@
 pub mod app;
 pub mod assets;
+pub mod config;
 pub mod distro;
 pub mod extras;
 pub mod font;

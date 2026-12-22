@@ -48,6 +48,8 @@ pub struct Placement {
     pub src_h: u32,
     pub z_index: i32,
     pub cursor_moved: bool,
+    /// Whether the placement belongs to the alternate screen.
+    pub alt_screen: bool,
 }
 
 #[derive(Default, Debug)]
@@ -129,6 +131,7 @@ impl InlineGraphics {
         cursor: (usize, usize),
         abs_row: u64,
         cell_px: (u32, u32),
+        alt_screen: bool,
     ) -> Option<(u32, u32, bool)> {
         if payload.first() != Some(&b'G') {
             return None;
@@ -344,6 +347,7 @@ impl InlineGraphics {
                         z_index,
                         cursor_moved,
                         cell_px,
+                        alt_screen,
                     );
                     created = Some((size, cursor_moved));
                 }
@@ -377,23 +381,45 @@ impl InlineGraphics {
                     z_index,
                     cursor_moved,
                     cell_px,
+                    alt_screen,
                 );
                 created = Some((size, cursor_moved));
                 self.reply(Some(id), quiet, true, "OK");
             }
             "d" => {
+                // Any delete command aborts an unfinished chunked upload.
+                self.chunk = None;
+                self.chunk_aborted = false;
                 let what = get("d").unwrap_or("a");
                 match what {
-                    "a" | "A" => self.clear(),
+                    "a" | "A" => {
+                        // Delete placements visible on the current screen only;
+                        // the other screen's placements stay isolated.
+                        self.placements.retain(|p| p.alt_screen != alt_screen);
+                        if what == "A" {
+                            let referenced: std::collections::HashSet<u32> =
+                                self.placements.iter().map(|p| p.image_id).collect();
+                            self.images.retain(|id, _| referenced.contains(id));
+                            self.total_bytes =
+                                self.images.values().map(|img| img.pixels.len()).sum();
+                        }
+                    }
                     "i" => {
-                        self.placements.retain(|p| p.image_id != image_id);
+                        self.placements
+                            .retain(|p| p.alt_screen != alt_screen || p.image_id != image_id);
                     }
                     "I" => {
-                        self.remove_image(image_id);
-                        self.placements.retain(|p| p.image_id != image_id);
+                        self.placements
+                            .retain(|p| p.alt_screen != alt_screen || p.image_id != image_id);
+                        if !self.placements.iter().any(|p| p.image_id == image_id) {
+                            self.remove_image(image_id);
+                        }
                     }
                     "p" | "P" => {
                         self.placements.retain(|p| {
+                            if p.alt_screen != alt_screen {
+                                return true;
+                            }
                             if placement_id != 0 && image_id != 0 {
                                 !(p.placement_id == placement_id && p.image_id == image_id)
                             } else if placement_id != 0 {
@@ -414,8 +440,11 @@ impl InlineGraphics {
                     "c" | "C" => {
                         // Same cell in absolute-line coordinates, so scrolling
                         // between placement and deletion does not matter.
-                        self.placements
-                            .retain(|p| !(p.abs_row == abs_row && p.cell_x == cursor.0));
+                        self.placements.retain(|p| {
+                            !(p.alt_screen == alt_screen
+                                && p.abs_row == abs_row
+                                && p.cell_x == cursor.0)
+                        });
                     }
                     _ => {}
                 }
@@ -452,6 +481,7 @@ impl InlineGraphics {
         z_index: i32,
         cursor_moved: bool,
         cell_px: (u32, u32),
+        alt_screen: bool,
     ) -> (u32, u32) {
         let pid = if placement_id != 0 {
             placement_id
@@ -482,11 +512,24 @@ impl InlineGraphics {
             src_h.min(h.saturating_sub(src_y))
         };
         if placement_id != 0 {
-            self.placements
-                .retain(|p| !(p.image_id == image_id && p.placement_id == pid));
+            self.placements.retain(|p| {
+                !(p.alt_screen == alt_screen && p.image_id == image_id && p.placement_id == pid)
+            });
         }
-        if self.placements.len() >= MAX_PLACEMENTS {
-            self.placements.remove(0);
+        if self
+            .placements
+            .iter()
+            .filter(|p| p.alt_screen == alt_screen)
+            .count()
+            >= MAX_PLACEMENTS
+        {
+            if let Some(pos) = self
+                .placements
+                .iter()
+                .position(|p| p.alt_screen == alt_screen)
+            {
+                self.placements.remove(pos);
+            }
         }
         self.placements.push(Placement {
             image_id,
@@ -504,6 +547,7 @@ impl InlineGraphics {
             src_h,
             z_index,
             cursor_moved,
+            alt_screen,
         });
         (effective_cols, effective_rows)
     }

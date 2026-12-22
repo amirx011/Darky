@@ -11,7 +11,6 @@ use crate::assets;
 use crate::palette::Palette;
 use crate::theme;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,29 +70,38 @@ fn ensure_parent(path: &Path) -> bool {
     }
 }
 
-/// Append a block after making sure the file ends with a newline (shell `>>`).
+/// Append a block atomically after making sure the file ends with a newline.
 fn append_block(path: &Path, block: &str) -> bool {
     if !ensure_parent(path) {
         return false;
     }
-    app::ensure_trailing_newline(path);
-    let mut file = match fs::OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
+    let mut out = app::read_lossy(path);
+    let newline = if out.contains("\r\n") { "\r\n" } else { "\n" };
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(newline);
+    }
     let mut text = block.to_string();
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    file.write_all(text.as_bytes()).is_ok()
+    if newline == "\r\n" {
+        text = text.replace('\n', "\r\n");
+    }
+    out.push_str(&text);
+    write_text(path, &out)
 }
 
 /// Insert one line at the top of a file, preserving everything else.
 fn prepend_line(path: &Path, line: &str) -> bool {
     let content = app::read_lossy(path);
-    let mut out = String::with_capacity(line.len() + content.len() + 1);
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::with_capacity(line.len() + content.len() + newline.len());
     out.push_str(line);
-    out.push('\n');
+    out.push_str(newline);
     out.push_str(&content);
     write_text(path, &out)
 }
@@ -361,11 +369,8 @@ pub fn theme_konsole(pal: &Palette, _opacity: &str) {
                 continue;
             };
             let dest = dir.join(name);
-            let tmp = app::tmp_suffix(&dest, ".darky-tmp");
-            if app::copy_file(&src, &tmp) && fs::rename(&tmp, &dest).is_ok() {
+            if app::copy_file(&src, &dest) {
                 installed = true;
-            } else {
-                let _ = fs::remove_file(&tmp);
             }
         }
         if installed {
@@ -380,13 +385,7 @@ pub fn theme_konsole(pal: &Palette, _opacity: &str) {
         let mut installed = true;
         for (name, body) in assets::THEMES {
             let dest = dir.join(name);
-            let tmp = app::tmp_suffix(&dest, ".darky-tmp");
-            if write_text(&tmp, body) && fs::rename(&tmp, &dest).is_ok() {
-                installed = true;
-            } else {
-                let _ = fs::remove_file(&tmp);
-                installed = false;
-            }
+            installed = write_text(&dest, body);
         }
         if installed {
             app::success(&format!("Konsole: {} colour scheme installed.", pal.name));
@@ -432,48 +431,35 @@ pub fn theme_konsole(pal: &Palette, _opacity: &str) {
 }
 
 // ─── Alacritty ───────────────────────────────────────────────────
+use crate::config as cfg;
+
 fn is_import_start(line: &str, require_array: bool) -> bool {
-    let trimmed = line.trim_start();
-    let Some(rest) = trimmed.strip_prefix("import") else {
+    let Some(assignment) = cfg::toml_assignment(line) else {
         return false;
     };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('=') else {
+    if !cfg::toml_key_is(assignment.key, "import") {
         return false;
-    };
-    if require_array {
-        rest.trim_start().starts_with('[')
-    } else {
-        true
     }
+    !require_array || assignment.value.trim_start().starts_with('[')
 }
 
-fn is_table_header(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let Some(rest) = trimmed.strip_prefix('[') else {
-        return false;
-    };
-    let Some(end) = rest.find(']') else {
-        return false;
-    };
-    let name = rest[..end].trim();
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '-')
+fn table_is(line: &str, expected: &str) -> bool {
+    cfg::toml_table_name(line)
+        .map(|name| name.trim().trim_matches(['"', '\'']) == expected)
+        .unwrap_or(false)
 }
 
-fn table_name(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix('[')?;
-    let end = rest.find(']')?;
-    Some(rest[..end].trim().to_string())
+fn is_table_line(line: &str) -> bool {
+    cfg::toml_strip_comment(line)
+        .0
+        .trim_start()
+        .starts_with('[')
 }
 
 /// True when a deprecated top-level `import = ...` key is present.
 fn alacritty_has_top_level_import(path: &Path) -> bool {
     for line in split_lines(&app::read_lossy(path)) {
-        if line.trim_start().starts_with('[') {
+        if is_table_line(&line) {
             return false;
         }
         if is_import_start(&line, false) {
@@ -483,202 +469,172 @@ fn alacritty_has_top_level_import(path: &Path) -> bool {
     false
 }
 
+fn alacritty_imports_darky(path: &Path) -> bool {
+    let lines = split_lines(&app::read_lossy(path));
+    cfg::clean_alacritty_import_lines(&lines).1
+}
+
 /// Append `darky.toml` to the last element of an existing import array.
 fn alacritty_add_import(path: &Path, import_path: &str) -> bool {
-    let lines = split_lines(&app::read_lossy(path));
-    let mut out: Vec<String> = Vec::new();
-    let mut done = false;
-    let mut in_array = false;
-
-    for line in lines {
-        if !done && !in_array && is_import_start(&line, true) {
-            if let Some(pos) = line.find(']') {
-                let head = &line[..pos];
-                let tail = &line[pos + 1..];
-                let trimmed_head = head.trim_end();
-                let separator = if trimmed_head.ends_with('[') || trimmed_head.ends_with(',') {
-                    ""
-                } else {
-                    ", "
-                };
-                out.push(format!("{head}{separator}\"{import_path}\"]{tail}"));
-                done = true;
-            } else {
-                in_array = true;
-                out.push(line);
+    let mut lines = split_lines(&app::read_lossy(path));
+    let mut target = None;
+    for (index, line) in lines.iter().enumerate() {
+        if is_table_line(line) {
+            break;
+        }
+        if is_import_start(line, true) {
+            let end = cfg::toml_statement_end(&lines, index);
+            if cfg::toml_find_array_close(&lines, index, end).is_some() {
+                target = Some((index, end));
+                break;
             }
-            continue;
         }
-        if in_array && !done && line.trim_start().starts_with(']') {
-            out.push(format!("\"{import_path}\","));
-            out.push(line);
-            in_array = false;
-            done = true;
-            continue;
-        }
-        out.push(line);
     }
-
-    if !done {
+    let Some((start, end)) = target else {
+        return false;
+    };
+    let values = cfg::toml_statement_strings(&lines, start, end);
+    if values.iter().any(|value| value == import_path) {
+        return true;
+    }
+    if !cfg::toml_append_array_item(&mut lines, start, end, import_path) {
         return false;
     }
-    write_text(path, &join_lines(&out))
+    app::write_lines(path, &lines)
 }
 
-/// Last line of a TOML array starting at `start` (bracket balance).
-fn toml_statement_end(lines: &[String], start: usize) -> usize {
-    let total = lines.len();
-    let mut balance = 0i32;
-    let mut opened = false;
-    for (offset, line) in lines.iter().enumerate().skip(start) {
-        let mut stripped = String::with_capacity(line.len());
-        let mut in_quote = false;
-        for ch in line.chars() {
-            if ch == '"' {
-                in_quote = !in_quote;
-                continue;
-            }
-            if !in_quote {
-                stripped.push(ch);
-            }
-        }
-        for ch in stripped.chars() {
-            if ch == '[' {
-                balance += 1;
-                opened = true;
-            } else if ch == ']' {
-                balance -= 1;
-            }
-        }
-        if opened && balance <= 0 {
-            return offset;
+fn remove_statement_preserve_comments(lines: &mut Vec<String>, start: usize, end: usize) {
+    let mut replacement = Vec::new();
+    for line in &lines[start..=end] {
+        let (_, comment) = cfg::toml_strip_comment(line);
+        if !comment.is_empty() {
+            let indent: String = line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            replacement.push(format!("{indent}{comment}"));
         }
     }
-    total.saturating_sub(1)
+    lines.splice(start..=end, replacement);
 }
 
-fn collect_quoted(line: &str, seen: &mut Vec<String>, items: &mut Vec<String>) {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'"' {
-            index += 1;
+fn find_import_statement(lines: &[String], want_general: bool) -> Option<(usize, usize, bool)> {
+    let mut table: Option<String> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if is_table_line(line) {
+            table = Some(cfg::toml_table_name(line).unwrap_or_else(|| "\0".to_string()));
             continue;
         }
-        let start = index + 1;
-        let Some(rel_end) = line[start..].find('"') else {
-            break;
+        let Some(assignment) = cfg::toml_assignment(line) else {
+            continue;
         };
-        let end = start + rel_end;
-        let value = &line[start..end];
-        if !seen.iter().any(|item| item == value) {
-            seen.push(value.to_string());
-            items.push(value.to_string());
+        let key = assignment.key;
+        let matches = if want_general {
+            let in_general = table
+                .as_deref()
+                .map(|name| name.trim().trim_matches(['"', '\'']) == "general")
+                .unwrap_or(false);
+            (in_general && cfg::toml_key_is(key, "import"))
+                || (table.is_none() && cfg::toml_key_is(key, "general.import"))
+        } else {
+            table.is_none() && cfg::toml_key_is(key, "import")
+        };
+        if !matches {
+            continue;
         }
-        index = end + 1;
+        let end = cfg::toml_statement_end(lines, index);
+        let dotted = table.is_none() && cfg::toml_key_is(key, "general.import");
+        return Some((index, end, dotted));
     }
+    None
 }
 
 /// Move every import into one `[general].import` array that also contains
-/// `darky.toml`, preserving the rest of the file.
+/// `darky.toml`, preserving unrelated settings and comments.
 fn alacritty_ensure_general_import(path: &Path, import_path: &str) -> bool {
-    let lines = split_lines(&app::read_lossy(path));
-    let total = lines.len();
+    let mut lines = split_lines(&app::read_lossy(path));
+    let top = find_import_statement(&lines, false);
+    let general = find_import_statement(&lines, true);
 
-    let mut sections: Vec<String> = vec![String::new(); total];
-    let mut section = String::new();
-    let mut gen_hdr: Option<usize> = None;
-    for (index, line) in lines.iter().enumerate() {
-        if is_table_header(line) {
-            if table_name(line).as_deref() == Some("general") && gen_hdr.is_none() {
-                gen_hdr = Some(index);
-            }
-            section = line.clone();
+    let mut wanted: Vec<String> = Vec::new();
+    let add_unique = |value: &str, wanted: &mut Vec<String>| {
+        if !wanted.iter().any(|item| item == value) {
+            wanted.push(value.to_string());
         }
-        sections[index] = section.clone();
-    }
+    };
 
-    let mut top: Option<(usize, usize)> = None;
-    for (index, line) in lines.iter().enumerate() {
-        if sections[index].is_empty() && is_import_start(line, false) {
-            top = Some((index, toml_statement_end(&lines, index)));
-            break;
+    if let Some((start, end, _)) = general {
+        if cfg::toml_find_array_close(&lines, start, end).is_none() {
+            return false;
+        }
+        for value in cfg::toml_statement_strings(&lines, start, end) {
+            add_unique(&value, &mut wanted);
         }
     }
-
-    let mut general: Option<(usize, usize)> = None;
-    for (index, line) in lines.iter().enumerate() {
-        if let Some(header) = gen_hdr {
-            if index > header && sections[index] == "[general]" && is_import_start(line, false) {
-                general = Some((index, toml_statement_end(&lines, index)));
-                break;
-            }
+    if let Some((start, end, _)) = top {
+        if cfg::toml_find_array_close(&lines, start, end).is_none() {
+            return false;
         }
-        if let Some(rest) = line.strip_prefix("general.import") {
-            if rest.trim_start().starts_with('=') {
-                general = Some((index, toml_statement_end(&lines, index)));
-                break;
-            }
+        for value in cfg::toml_statement_strings(&lines, start, end) {
+            add_unique(&value, &mut wanted);
         }
     }
-
-    if let (Some((gi_start, gi_end)), Some((top_start, top_end))) = (general, top) {
-        if gi_start >= top_start && gi_start <= top_end {
-            general = None;
-            let _ = gi_end;
-        }
+    let had_darky = wanted.iter().any(|value| value == import_path);
+    if !had_darky {
+        wanted.push(import_path.to_string());
     }
 
-    let mut seen: Vec<String> = Vec::new();
-    let mut items: Vec<String> = Vec::new();
-    if let Some((start, end)) = general {
-        for line in &lines[start..=end] {
-            collect_quoted(line, &mut seen, &mut items);
-        }
-    }
-    if let Some((start, end)) = top {
-        for line in &lines[start..=end] {
-            collect_quoted(line, &mut seen, &mut items);
-        }
-    }
-    if !seen.iter().any(|item| item == import_path) {
-        seen.push(import_path.to_string());
-        items.push(import_path.to_string());
+    let mut changed = false;
+    if let Some((start, end, _)) = top {
+        remove_statement_preserve_comments(&mut lines, start, end);
+        changed = true;
     }
 
-    let array = items
-        .iter()
-        .map(|item| format!("\"{item}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let assignment = format!("import = [{array}]");
-
-    let mut out: Vec<String> = Vec::new();
-    let mut inserted = false;
-    for (index, line) in lines.iter().enumerate() {
-        if let Some((start, end)) = top {
-            if index >= start && index <= end {
+    let general = find_import_statement(&lines, true);
+    if let Some((start, _, _)) = general {
+        let mut present: Vec<String> = {
+            let end = cfg::toml_statement_end(&lines, start);
+            cfg::toml_statement_strings(&lines, start, end)
+        };
+        for value in &wanted {
+            if present.iter().any(|item| item == value) {
                 continue;
             }
-        }
-        if let Some((start, end)) = general {
-            if index >= start && index <= end {
-                continue;
+            let end = cfg::toml_statement_end(&lines, start);
+            if !cfg::toml_append_array_item(&mut lines, start, end, value) {
+                return false;
             }
+            present.push(value.clone());
+            changed = true;
         }
-        out.push(line.clone());
-        if gen_hdr == Some(index) {
-            out.push(assignment.clone());
-            inserted = true;
+    } else {
+        let assignment = format!(
+            "import = [{}]",
+            wanted
+                .iter()
+                .map(|value| cfg::toml_quote(value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if let Some(header) = lines.iter().position(|line| table_is(line, "general")) {
+            if !wanted.is_empty() || changed {
+                lines.insert(header + 1, assignment);
+                changed = true;
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().map(|line| line.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+            lines.push("[general]".to_string());
+            lines.push(assignment);
+            changed = true;
         }
-    }
-    if !inserted {
-        out.push(String::new());
-        out.push("[general]".to_string());
-        out.push(assignment);
     }
 
-    write_text(path, &join_lines(&out))
+    if !changed {
+        return true;
+    }
+    app::write_lines(path, &lines)
 }
 
 pub fn theme_alacritty(pal: &Palette, opacity: &str) {
@@ -757,8 +713,7 @@ pub fn theme_alacritty(pal: &Palette, opacity: &str) {
 
     // Alacritty 0.14+: import belongs to the [general] table.
     if general {
-        if !alacritty_has_top_level_import(&main_cfg) && app::file_contains(&main_cfg, "darky.toml")
-        {
+        if !alacritty_has_top_level_import(&main_cfg) && alacritty_imports_darky(&main_cfg) {
             app::success("Alacritty: theme already imported via [general].import.");
             return;
         }
@@ -777,14 +732,12 @@ pub fn theme_alacritty(pal: &Palette, opacity: &str) {
     }
 
     // Older Alacritty: import is a top-level key.
-    if app::file_contains(&main_cfg, "darky.toml") {
+    if alacritty_imports_darky(&main_cfg) {
         app::success("Alacritty: theme updated (already imported).");
         return;
     }
 
-    let has_import = split_lines(&app::read_lossy(&main_cfg))
-        .iter()
-        .any(|line| is_import_start(line, false));
+    let has_import = alacritty_has_top_level_import(&main_cfg);
     if has_import {
         if alacritty_add_import(&main_cfg, import_path) {
             app::success("Alacritty: theme imported into alacritty.toml.");
@@ -799,11 +752,10 @@ pub fn theme_alacritty(pal: &Palette, opacity: &str) {
         }
     } else {
         // No import yet: it has to be a top-level key, so put it first.
-        let content = app::read_lossy(&main_cfg);
-        if write_text(
-            &main_cfg,
-            &format!("import = [\"{import_path}\"]\n\n{content}"),
-        ) {
+        let mut lines = split_lines(&app::read_lossy(&main_cfg));
+        lines.insert(0, format!("import = [{}]", cfg::toml_quote(import_path)));
+        lines.insert(1, String::new());
+        if app::write_lines(&main_cfg, &lines) {
             app::success("Alacritty: theme imported into alacritty.toml.");
         } else {
             app::warn(&format!(
@@ -885,15 +837,16 @@ pub fn theme_wezterm(pal: &Palette, opacity: &str) {
         return;
     }
 
-    if app::file_contains(&cfg, "darky") {
-        if app::file_contains(&cfg, "darky-hook.lua") {
+    let cfg_lines = app::lines_of(&cfg);
+    if cfg::wezterm_wires_darky(&cfg_lines) {
+        if cfg_lines.iter().any(|line| cfg::is_wezterm_hook_line(line)) {
             write_wezterm_hook(&dir);
         }
         app::success("WezTerm: theme updated (already wired).");
         return;
     }
 
-    if !app::file_contains(&cfg, "config_builder") {
+    if !cfg::wezterm_has_config_builder(&cfg_lines) {
         app::warn("WezTerm: wezterm.lua does not use wezterm.config_builder().");
         app::warn("Nothing was modified. Add these lines to apply the theme manually:");
         app::warn("  local darky = require('darky')");
@@ -967,7 +920,10 @@ pub fn theme_ghostty(pal: &Palette, opacity: &str) {
         return;
     };
 
-    if app::file_contains(&cfg, "darky.conf") {
+    if app::lines_of(&cfg)
+        .iter()
+        .any(|line| cfg::ghostty_darky_include_line(line))
+    {
         app::success("Ghostty: theme updated (already included).");
         return;
     }
@@ -1027,7 +983,10 @@ pub fn theme_foot(pal: &Palette, opacity: &str) {
         return;
     }
 
-    if app::file_contains(&main, "darky.ini") {
+    if app::lines_of(&main)
+        .iter()
+        .any(|line| cfg::foot_darky_include_line(line))
+    {
         app::success("Foot: theme updated (already included).");
         return;
     }
@@ -1575,95 +1534,336 @@ pub fn theme_xfce_terminal(pal: &Palette, opacity: &str) {
 }
 
 // ─── Terminator ──────────────────────────────────────────────────
-const TERMINATOR_PY: &str = r##"import configparser, os, sys
-
-path = os.environ["DARKY_TERM_CFG"]
-cp = configparser.RawConfigParser(strict=False, allow_no_value=True)
-cp.optionxform = str
-if os.path.exists(path):
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        cp.read_file(fh)
-
-if not cp.has_section("profiles"):
-    cp.add_section("profiles")
-section = "[default]"
-if not cp.has_section(section):
-    cp.add_section(section)
-
-values = {
-    "background_color": "#" + os.environ["DARKY_TERM_BG"],
-    "foreground_color": "#" + os.environ["DARKY_TERM_FG"],
-    "cursor_color": "#" + os.environ["DARKY_TERM_CURSOR"],
-    "palette": os.environ["DARKY_TERM_PALETTE"],
-    "use_theme_colors": "False",
-    "bold_is_bright": "True",
-    "background_type": "transparent",
-    "background_darkness": os.environ["DARKY_TERM_GLASS"],
-    "background_blur": "True",
+struct RawLine {
+    text: String,
+    ending: String,
 }
-for key, value in values.items():
-    cp.set(section, key, value)
 
-backup = path + ".darky-backup"
-if os.path.exists(path) and not os.path.exists(backup):
-    try:
-        with open(path, "rb") as src, open(backup, "wb") as dst:
-            dst.write(src.read())
-    except OSError:
-        pass
+fn split_raw_lines(text: &str) -> Vec<RawLine> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        if ch != '\n' {
+            continue;
+        }
+        let (body, ending) = if index > start && text.as_bytes()[index - 1] == b'\r' {
+            (&text[start..index - 1], "\r\n")
+        } else {
+            (&text[start..index], "\n")
+        };
+        lines.push(RawLine {
+            text: body.to_string(),
+            ending: ending.to_string(),
+        });
+        start = index + 1;
+    }
+    if start < text.len() {
+        lines.push(RawLine {
+            text: text[start..].to_string(),
+            ending: String::new(),
+        });
+    }
+    lines
+}
 
-tmp = path + ".%d.darky-tmp" % os.getpid()
-try:
-    with open(tmp, "w", encoding="utf-8") as fh:
-        cp.write(fh, space_around_delimiters=True)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-except OSError:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise SystemExit(1)
-"##;
+fn join_raw_lines(lines: &[RawLine]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line.text);
+        out.push_str(&line.ending);
+    }
+    out
+}
+
+fn detect_newline(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Match an INI `key <sep> value` line and return the byte offset where the
+/// value starts. Leading indentation and separator spacing stay untouched.
+fn ini_value_start(line: &str, key: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    let indent = line.len() - trimmed.len();
+    let token_len = trimmed
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || *ch == '=' || *ch == ':')
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    let token = &trimmed[..token_len];
+    if !token.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let mut index = indent + token_len;
+    let bytes = line.as_bytes();
+    let mut saw_sep = false;
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+        saw_sep = true;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'=' | b':') {
+        index += 1;
+        saw_sep = true;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+            index += 1;
+        }
+    }
+    if saw_sep {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Split the value region of an INI line from a trailing inline comment while
+/// ignoring `#` / `;` inside quoted values.
+fn split_ini_suffix(line: &str, value_start: usize) -> (&str, &str) {
+    let rest = &line[value_start..];
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut comment_at: Option<usize> = None;
+    let mut previous_space = true;
+    for (index, ch) in rest.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            previous_space = false;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            previous_space = false;
+            continue;
+        }
+        if (ch == '#' || ch == ';') && index > 0 && previous_space {
+            comment_at = Some(index);
+            break;
+        }
+        previous_space = ch.is_whitespace();
+    }
+    let end = comment_at.unwrap_or(rest.len());
+    let value_end = rest[..end].trim_end().len();
+    (&rest[..value_end], &rest[value_end..])
+}
+
+fn quote_like(original: &str, value: &str) -> String {
+    let first = original.chars().next();
+    let last = original.chars().last();
+    if original.len() >= 2 && first == last && matches!(first, Some('"') | Some('\'')) {
+        let quote = first.unwrap();
+        if !value.contains(quote) {
+            return format!("{quote}{value}{quote}");
+        }
+    }
+    value.to_string()
+}
+
+fn set_ini_key(line: &mut String, key: &str, value: &str) -> bool {
+    let Some(start) = ini_value_start(line, key) else {
+        return false;
+    };
+    let (old_value, suffix) = {
+        let (v, s) = split_ini_suffix(line, start);
+        (v.to_string(), s.to_string())
+    };
+    let value = quote_like(&old_value, value);
+    let prefix = line[..start].to_string();
+    *line = format!("{prefix}{value}{suffix}");
+    true
+}
+
+fn is_top_section(line: &str, name: &str) -> bool {
+    let trimmed = line.trim_start().trim_end();
+    if trimmed.starts_with("[[") {
+        return false;
+    }
+    trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map(|inner| inner.trim().eq_ignore_ascii_case(name))
+        .unwrap_or(false)
+}
+
+fn subsection_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let inner = trimmed.strip_prefix("[[")?.strip_suffix("]]")?;
+    if inner.starts_with('[') || inner.ends_with(']') {
+        return None;
+    }
+    Some(inner.trim())
+}
+
+fn terminator_values(pal: &Palette, opacity: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("background_color", format!("#{}", pal.bg)),
+        ("foreground_color", format!("#{}", pal.fg)),
+        ("cursor_color", format!("#{}", pal.cursor)),
+        ("palette", palette_delimited(pal, ":")),
+        ("use_theme_colors", "False".to_string()),
+        ("bold_is_bright", "True".to_string()),
+        ("background_type", "transparent".to_string()),
+        ("background_darkness", opacity_value(opacity)),
+        ("background_blur", "True".to_string()),
+    ]
+}
+
+fn terminator_new_config(values: &[(&str, String)]) -> String {
+    let mut out = String::from("[profiles]\n[[default]]\n");
+    for (key, value) in values {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    out
+}
+
+fn terminator_config_end(lines: &[RawLine], start: usize) -> usize {
+    for (index, line) in lines.iter().enumerate().skip(start + 1) {
+        let trimmed = line.text.trim_start();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            return index;
+        }
+    }
+    lines.len()
+}
+
+fn edit_terminator_config(text: &str, values: &[(&'static str, String)]) -> String {
+    let newline = detect_newline(text);
+    let mut lines = split_raw_lines(text);
+
+    let profiles_index = match lines
+        .iter()
+        .position(|line| is_top_section(&line.text, "profiles"))
+    {
+        Some(index) => index,
+        None => {
+            if let Some(last) = lines.last_mut() {
+                if last.ending.is_empty() {
+                    last.ending = newline.to_string();
+                }
+            }
+            lines.push(RawLine {
+                text: "[profiles]".to_string(),
+                ending: newline.to_string(),
+            });
+            lines.len() - 1
+        }
+    };
+
+    let profiles_end = terminator_config_end(&lines, profiles_index);
+    let default_index = (profiles_index + 1..profiles_end)
+        .find(|&index| subsection_name(&lines[index].text) == Some("default"));
+
+    let default_index = match default_index {
+        Some(index) => index,
+        None => {
+            let insert_at = profiles_index + 1;
+            lines.insert(
+                insert_at,
+                RawLine {
+                    text: "[[default]]".to_string(),
+                    ending: newline.to_string(),
+                },
+            );
+            for (offset, (key, value)) in values.iter().enumerate() {
+                lines.insert(
+                    insert_at + 1 + offset,
+                    RawLine {
+                        text: format!("{key} = {value}"),
+                        ending: newline.to_string(),
+                    },
+                );
+            }
+            return join_raw_lines(&lines);
+        }
+    };
+
+    // Find the end of the [[default]] subsection.
+    let section_end = lines
+        .iter()
+        .enumerate()
+        .skip(default_index + 1)
+        .find(|(_, line)| line.text.trim_start().starts_with('['))
+        .map(|(index, _)| index)
+        .unwrap_or(lines.len());
+
+    let mut found: Vec<&'static str> = Vec::new();
+    let mut key_indent: Option<String> = None;
+    for line in lines.iter_mut().take(section_end).skip(default_index + 1) {
+        let trimmed = line.text.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let indent_len = line.text.len() - trimmed.len();
+        let token = trimmed
+            .split(|ch: char| ch.is_whitespace() || ch == '=' || ch == ':')
+            .next()
+            .unwrap_or("");
+        if key_indent.is_none() && !token.is_empty() {
+            key_indent = Some(line.text[..indent_len].to_string());
+        }
+        for (key, value) in values {
+            if set_ini_key(&mut line.text, key, value) && !found.contains(key) {
+                found.push(key);
+            }
+        }
+    }
+
+    let indent = key_indent.unwrap_or_default();
+    let mut insert_at = section_end;
+    if insert_at > 0 && insert_at == lines.len() && lines[insert_at - 1].ending.is_empty() {
+        lines[insert_at - 1].ending = newline.to_string();
+    }
+    for (key, value) in values {
+        if found.contains(key) {
+            continue;
+        }
+        lines.insert(
+            insert_at,
+            RawLine {
+                text: format!("{indent}{key} = {value}"),
+                ending: newline.to_string(),
+            },
+        );
+        insert_at += 1;
+    }
+    join_raw_lines(&lines)
+}
 
 pub fn theme_terminator(pal: &Palette, opacity: &str) {
     let cfg = app::home().join(".config/terminator/config");
-    if !app::cmd_exists("python3") {
-        app::warn("Terminator: python3 not found. Skipping.");
-        return;
-    }
+    let values = terminator_values(pal, opacity);
+    let existed = cfg.is_file();
+    let (content, changed) = if existed {
+        let original = app::read_lossy(&cfg);
+        let edited = edit_terminator_config(&original, &values);
+        if extra_get("TERMINATOR_CREATED") != "yes" {
+            app::backup_once(&cfg);
+        }
+        let changed = edited != original;
+        (edited, changed)
+    } else {
+        (terminator_new_config(&values), true)
+    };
 
-    // If Darky creates the file from scratch there is no snapshot to restore.
-    if !cfg.is_file() {
+    let wrote = if changed {
+        write_text(&cfg, &content)
+    } else {
+        true
+    };
+    if wrote && !existed {
         extra_save("TERMINATOR_CREATED", "yes");
     }
-    let _ = ensure_parent(&cfg);
-    let palette = palette_delimited(pal, ":");
-    let opacity = opacity_value(opacity);
-
-    let Ok(mut child) = Command::new("python3")
-        .arg("-")
-        .env("DARKY_TERM_CFG", &cfg)
-        .env("DARKY_TERM_BG", pal.bg)
-        .env("DARKY_TERM_FG", pal.fg)
-        .env("DARKY_TERM_CURSOR", pal.cursor)
-        .env("DARKY_TERM_PALETTE", &palette)
-        .env("DARKY_TERM_GLASS", opacity)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        app::warn("Terminator: could not run python3.");
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(TERMINATOR_PY.as_bytes());
-    }
-    let ok = child.wait().map(|status| status.success()).unwrap_or(false);
-
-    let updated = ok
+    let updated = wrote
         && app::lines_of(&cfg)
             .iter()
             .any(|line| line.trim_start().starts_with("background_color"));

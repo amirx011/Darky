@@ -18,16 +18,30 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 new = sys.argv[2]
+today = datetime.date.today().isoformat()
+
+files = {}
+
+
+def read(rel):
+    if rel not in files:
+        files[rel] = (root / rel).read_text(encoding="utf-8")
+    return files[rel]
+
+
+def write(rel, text):
+    files[rel] = text
+
 
 def sub(rel, pattern, replacement, count=0, flags=re.M):
-    path = root / rel
-    text = path.read_text(encoding="utf-8")
+    text = read(rel)
     updated, n = re.subn(pattern, replacement, text, count=count, flags=flags)
     if n == 0:
         raise SystemExit(f"bump-version: pattern not found in {rel}: {pattern}")
-    path.write_text(updated, encoding="utf-8")
+    write(rel, updated)
 
-(root / "VERSION").write_text(new + "\n", encoding="utf-8")
+
+write("VERSION", new + "\n")
 
 for rel in [
     "crates/darky-app/Cargo.toml",
@@ -72,12 +86,25 @@ sub(
     rf'\g<1>"{new}"',
     count=1,
 )
-sub(
-    "packaging/common/dev.darky.Darky.metainfo.xml",
-    r'<release version="[^"]+" date="[^"]+"',
-    f'<release version="{new}" date="{datetime.date.today().isoformat()}"',
-    count=1,
-)
+
+meta_rel = "packaging/common/dev.darky.Darky.metainfo.xml"
+meta = read(meta_rel)
+if not re.search(r'<release\b[^>]*\bversion="' + re.escape(new) + r'"', meta):
+    match = re.search(r'(?m)^([ \t]*)<release\b', meta)
+    if not match:
+        raise SystemExit(f"bump-version: no <release> entry in {meta_rel}")
+    indent = match.group(1)
+    block = (
+        f'{indent}<release version="{new}" date="{today}">\n'
+        f"{indent}  <description>\n"
+        f"{indent}    <p>Darky {new}.</p>\n"
+        f"{indent}  </description>\n"
+        f"{indent}</release>\n"
+    )
+    write(meta_rel, meta[: match.start()] + block + meta[match.start() :])
+
+sub("docs/DARKY-SKILL.md", r'^(\s*version:\s*).*$', rf'\g<1>{new}', count=1)
+sub("docs/DARKY-SKILL.md", r'^(\s*updated:\s*).*$', rf'\g<1>{today}', count=1)
 
 gentoo_dir = root / "packaging/gentoo"
 ebuilds = sorted(gentoo_dir.glob("darky-*.ebuild"))
@@ -87,9 +114,16 @@ if len(ebuilds) != 1:
     )
 old_ebuild = ebuilds[0]
 new_ebuild = gentoo_dir / f"darky-{new}.ebuild"
+if old_ebuild != new_ebuild and new_ebuild.exists():
+    raise SystemExit(f"bump-version: {new_ebuild} already exists")
+
+# Everything validated and staged in memory; only now touch the tree.
+for rel, text in files.items():
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
 if old_ebuild != new_ebuild:
-    if new_ebuild.exists():
-        raise SystemExit(f"bump-version: {new_ebuild} already exists")
     old_ebuild.rename(new_ebuild)
 
 print(f"Updated Darky version metadata to {new}")

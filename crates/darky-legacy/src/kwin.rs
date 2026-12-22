@@ -152,13 +152,7 @@ fn strip_glass_rules(file: &Path) {
         out.push(line);
     }
 
-    let mut content = out.join("\n");
-    if !content.is_empty() {
-        content.push('\n');
-    }
-    if !app::write_atomic(file, &content) {
-        let _ = fs::remove_file(app::tmp_suffix(file, ".darky-tmp"));
-    }
+    app::write_lines(file, &out);
 }
 
 fn reconfigure_kwin() {

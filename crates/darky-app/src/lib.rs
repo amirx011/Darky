@@ -25,9 +25,9 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
-    compute_layout, FrameBuilder, FrameOverlays, HitAction, HitBox, Insets, Layout, MeasureCache,
-    PaletteOverlay, PaneView, Rect, ScrollbarUi, SearchMatch, SearchOverlay, SettingsTab,
-    SliderKind, SplitHandleUi, UiState, FONT_FAMILIES,
+    compute_layout, FrameBuilder, FrameOverlays, GridGeom, HitAction, HitBox, Insets, Layout,
+    MeasureCache, PaletteOverlay, PaneView, Rect, ScrollbarUi, SearchMatch, SearchOverlay,
+    SettingsTab, SliderKind, SplitHandleUi, UiState, FONT_FAMILIES,
 };
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor as WindowCursor, CursorIcon};
@@ -357,6 +357,7 @@ struct App {
     next_tab_id: usize,
     window: Option<Arc<dyn Window>>,
     window_id: Option<WindowId>,
+    window_focused: bool,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
     logos: Vec<Image>,
@@ -675,6 +676,7 @@ impl App {
             next_tab_id: 0,
             window: None,
             window_id: None,
+            window_focused: true,
             gpu: None,
             renderer: None,
             logos,
@@ -932,6 +934,7 @@ impl App {
         group: usize,
         select: bool,
     ) -> Option<usize> {
+        let previous_active = (select && !self.tabs.is_empty()).then_some(self.active);
         self.next_tab_id += 1;
         let tab_id = self.next_tab_id;
         let initial_cwd = PtyManager::initial_cwd(cwd);
@@ -1024,6 +1027,11 @@ impl App {
         if select {
             self.group_focus.insert(group, tab_id);
         }
+        if select {
+            self.clear_pointer_interaction();
+            self.refresh_active_grid();
+            self.report_focus_transition(previous_active, Some(index));
+        }
         self.apply_config();
         Some(index)
     }
@@ -1032,6 +1040,7 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        let was_active = index == self.active;
         let tab = self.tabs.remove(index);
         let tab_id = tab.id;
         let group = tab.group;
@@ -1057,6 +1066,8 @@ impl App {
         }
         if self.tabs.is_empty() {
             self.active = 0;
+            self.clear_pointer_interaction();
+            self.refresh_active_grid();
             self.flush_save();
             return;
         }
@@ -1078,13 +1089,123 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active) {
             self.group_focus.insert(tab.group, tab.id);
         }
+        self.clear_pointer_interaction();
+        self.refresh_active_grid();
+        if was_active {
+            self.report_focus_transition(None, Some(self.active));
+        }
+    }
+
+    fn clear_pointer_interaction(&mut self) {
         self.selection_drag = false;
         self.selection_drag_keep = false;
+        self.mouse_button_down = None;
+        self.scroll_drag = None;
         self.split_drag = None;
-        if self.search_open {
-            self.recompute_search();
+        self.ui.drag_slider = None;
+        self.last_mouse_cell = None;
+    }
+
+    /// Tell a mouse-aware program that a held button was released before a
+    /// focus change or pointer leave clears our local tracking state.
+    fn release_held_pointer_button(&mut self, position: Option<PhysicalPosition<f64>>) {
+        let Some(button_code) = self.mouse_button_down.take() else {
+            return;
+        };
+        let mouse_active = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.mouse_mode != MouseMode::Off);
+        if !mouse_active {
+            return;
         }
-        self.request_redraw();
+        let cell = position
+            .and_then(|p| self.mouse_report_cell_clamped(p.x as f32, p.y as f32))
+            .or(self.last_mouse_cell);
+        if let Some((col, row)) = cell {
+            self.send_mouse_report(button_code, MouseReport::Release, col, row);
+        }
+    }
+
+    fn refresh_active_grid(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            self.ui.grid = None;
+            self.ui.term_rect = None;
+            return;
+        };
+        let Some(&(_, rect)) = self.last_panes.iter().find(|(id, _)| *id == tab.id) else {
+            self.ui.grid = None;
+            self.ui.term_rect = None;
+            return;
+        };
+        let cell_w = self.last_cell_px.0.max(1) as f32;
+        let cell_h = self.last_cell_px.1.max(1) as f32;
+        let pad = self.last_pad;
+        let mut clip = rect;
+        if self.ui.settings_open {
+            if let Some(panel) = self.ui.panel_rect {
+                if panel.intersects(&rect) {
+                    let cut = if i18n::is_rtl(self.lang) {
+                        Rect::new(panel.right(), panel.y, clip.right() - panel.right(), clip.h)
+                    } else {
+                        Rect::new(clip.x, panel.y, panel.x - clip.x, clip.h)
+                    };
+                    if let Some(inter) = clip.intersect(&cut) {
+                        clip = inter;
+                    }
+                }
+            }
+        }
+        self.ui.grid = Some(GridGeom {
+            origin_x: rect.x + pad,
+            origin_y: rect.y + pad,
+            cell_w,
+            cell_h,
+            cols: tab.terminal.cols,
+            rows: tab.terminal.rows,
+            clip,
+        });
+        self.ui.term_rect = Some(rect);
+    }
+
+    fn send_to_tab_id(&mut self, tab_id: usize, data: &[u8]) {
+        let Some(pty_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.pty)
+        else {
+            return;
+        };
+        let pty = Arc::clone(&self.pty);
+        if let Err(err) = pty.write_bytes(pty_id, data) {
+            eprintln!("darky: write failed: {err}");
+        }
+    }
+
+    /// Notify only the old/new active terminals that enable mode 1004 when
+    /// keyboard focus moves between tabs, groups or split panes.
+    fn report_focus_transition(&mut self, old_index: Option<usize>, new_index: Option<usize>) {
+        if !self.window_focused {
+            return;
+        }
+        let old = old_index.and_then(|i| {
+            let tab = self.tabs.get(i)?;
+            tab.terminal.focus_reporting.then_some(tab.id)
+        });
+        let new = new_index.and_then(|i| {
+            let tab = self.tabs.get(i)?;
+            tab.terminal.focus_reporting.then_some(tab.id)
+        });
+        if old == new {
+            return;
+        }
+        if let Some(id) = old {
+            self.send_to_tab_id(id, b"\x1b[O");
+        }
+        if let Some(id) = new {
+            self.send_to_tab_id(id, b"\x1b[I");
+        }
     }
 
     fn select_tab(&mut self, index: usize) {
@@ -1093,10 +1214,11 @@ impl App {
             let id = self.tabs[index].id;
             self.group_focus.insert(group, id);
             if self.active != index {
+                let previous = self.active;
                 self.active = index;
-                self.selection_drag = false;
-                self.selection_drag_keep = false;
-                self.mouse_button_down = None;
+                self.clear_pointer_interaction();
+                self.refresh_active_grid();
+                self.report_focus_transition(Some(previous), Some(index));
                 self.last_input = Instant::now();
                 if self.search_open {
                     self.recompute_search();
@@ -1994,8 +2116,12 @@ impl App {
                 self.split_trees.insert(group, replacement);
             }
         }
+        let previous = self.active;
         self.active = new_index;
         self.group_focus.insert(group, new_id);
+        self.clear_pointer_interaction();
+        self.refresh_active_grid();
+        self.report_focus_transition(Some(previous), Some(new_index));
         self.request_redraw();
     }
 
@@ -2967,9 +3093,7 @@ impl App {
                         return;
                     }
                 }
-                if self.focus_pane_at(x, y) {
-                    return;
-                }
+                let _ = self.focus_pane_at(x, y);
                 if self.pointer_in_terminal(x, y) {
                     self.last_input = now;
                     if button == Some(MouseButton::Left) && self.modifiers.control_key() {
@@ -3878,6 +4002,7 @@ impl ApplicationHandler for App {
             WindowEvent::SurfaceResized(_) => self.request_redraw(),
             WindowEvent::ScaleFactorChanged { .. } => self.request_redraw(),
             WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
                 if focused {
                     if self.poll_cwds() {
                         self.request_redraw();
@@ -3889,12 +4014,16 @@ impl ApplicationHandler for App {
                     if report {
                         self.send_active(b"\x1b[I");
                     }
-                } else if self
-                    .tabs
-                    .get(self.active)
-                    .is_some_and(|tab| tab.terminal.focus_reporting)
-                {
-                    self.send_active(b"\x1b[O");
+                } else {
+                    self.release_held_pointer_button(None);
+                    self.clear_pointer_interaction();
+                    if self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|tab| tab.terminal.focus_reporting)
+                    {
+                        self.send_active(b"\x1b[O");
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -3928,12 +4057,12 @@ impl ApplicationHandler for App {
                     self.handle_pointer_moved(position.x as f32, position.y as f32);
                 }
             }
-            WindowEvent::PointerLeft { .. } => {
+            WindowEvent::PointerLeft { position, .. } => {
+                self.release_held_pointer_button(position);
+                self.clear_pointer_interaction();
                 if self.ui.hover.take().is_some() {
                     self.request_redraw();
                 }
-                self.selection_drag = false;
-                self.selection_drag_keep = false;
             }
             WindowEvent::PointerButton {
                 state,

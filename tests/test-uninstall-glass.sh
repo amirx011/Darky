@@ -123,4 +123,205 @@ ck "wezterm keeps user lua, drops Darky require" 'grep -q "config.font_size = 14
 ck "ghostty keeps user edits, drops Darky include" 'grep -qx "font-size = 14" "$HOME/.config/ghostty/config" && ! grep -q "darky" "$HOME/.config/ghostty/config" && [ ! -f "$HOME/.config/ghostty/darky.conf" ]'
 ck "xresources keeps user lines, drops Darky block" 'grep -qx "\*userResource: keep" "$HOME/.Xresources" && grep -qx "\*afterResource: keep2" "$HOME/.Xresources" && ! grep -q "Darky\|URxvt\|XTerm\|\*background" "$HOME/.Xresources"'
 
+# ── Fastfetch ownership: only Darky-owned files are removed/restored ──
+newhome un-fastfetch
+mkdir -p "$HOME/.config/fastfetch" "$HOME/.config/darky-backup" "$LEGACY"
+printf '{"modules":["bat.txt"]}\n' > "$HOME/.config/fastfetch/config.jsonc"
+printf 'USER CONFIG BEFORE DARKY\n' > "$HOME/.config/fastfetch/config.jsonc.darky-backup"
+printf '{"user":"keep"}\n' > "$HOME/.config/fastfetch/config-startup.jsonc"
+printf 'STALE BACKUP MUST STAY\n' > "$HOME/.config/fastfetch/config-startup.jsonc.darky-backup"
+cp "$LEGACY/bat.txt" "$HOME/.config/fastfetch/bat.txt"
+printf 'USER BAT BEFORE DARKY\n' > "$HOME/.config/fastfetch/bat.txt.darky-backup"
+cat > "$HOME/.bashrc" <<'EOF'
+# keep this line
+fastfetch --config ~/.config/fastfetch/config-startup.jsonc # Darky
+# Darky fastfetch --config ~/.config/fastfetch/config-startup.jsonc
+echo config-startup.jsonc
+alias ff='fastfetch'
+EOF
+out="$("$BIN" __test remove-fastfetch-configs 2>&1)"; rc=$?
+ck "fastfetch cleanup succeeds" '[[ $rc -eq 0 && "$out" == *"fastfetch configs removed"* ]]'
+ck "fastfetch owned config restored from backup" 'grep -qx "USER CONFIG BEFORE DARKY" "$HOME/.config/fastfetch/config.jsonc" && [ ! -e "$HOME/.config/fastfetch/config.jsonc.darky-backup" ]'
+ck "fastfetch owned bat restored from backup" 'grep -qx "USER BAT BEFORE DARKY" "$HOME/.config/fastfetch/bat.txt" && [ ! -e "$HOME/.config/fastfetch/bat.txt.darky-backup" ]'
+ck "fastfetch user-owned file and stale backup kept" 'grep -qx "{\"user\":\"keep\"}" "$HOME/.config/fastfetch/config-startup.jsonc" && grep -qx "STALE BACKUP MUST STAY" "$HOME/.config/fastfetch/config-startup.jsonc.darky-backup"'
+ck "fastfetch shell startup lines removed selectively" 'grep -qx "# keep this line" "$HOME/.bashrc" && grep -qx "echo config-startup.jsonc" "$HOME/.bashrc" && grep -qx "alias ff=.fastfetch." "$HOME/.bashrc" && ! grep -q "fastfetch --config" "$HOME/.bashrc"'
+
+newhome un-fastfetch-user
+mkdir -p "$HOME/.config/fastfetch"
+printf '{"user":"only"}\n' > "$HOME/.config/fastfetch/config.jsonc"
+printf 'STALE\n' > "$HOME/.config/fastfetch/config.jsonc.darky-backup"
+printf 'my custom bat\n' > "$HOME/.config/fastfetch/bat.txt"
+before_cfg="$(stat -c %i "$HOME/.config/fastfetch/config.jsonc")"
+before_bat="$(stat -c %i "$HOME/.config/fastfetch/bat.txt")"
+out="$("$BIN" __test remove-fastfetch-configs 2>&1)"; rc=$?
+ck "fastfetch leaves user-owned set untouched" '[[ $rc -eq 0 && "$out" == *"No Darky fastfetch config files found"* ]] && [[ "$(stat -c %i "$HOME/.config/fastfetch/config.jsonc")" == "$before_cfg" ]] && [[ "$(stat -c %i "$HOME/.config/fastfetch/bat.txt")" == "$before_bat" ]] && grep -qx "STALE" "$HOME/.config/fastfetch/config.jsonc.darky-backup"'
+
+# ── migrated shell blocks: backup restore, range delete, agent cleanup ──
+newhome un-migrate
+printf '# ── Migrated from /home/old/.bashrc by Darky ──\nalias old='\''true'\''\n' > "$HOME/.bashrc"
+printf 'RESTORED BASHRC\n# keep\nexport PATH="$HOME/.local/bin:$PATH" # Darky\n' > "$HOME/.bashrc.darky-backup"
+cat > "$HOME/.zshrc" <<'EOF'
+# before migration
+# ── Migrated from /home/old/.bashrc by Darky ──
+alias migrated='true'
+export MIGRATED=1
+
+# after migration
+# Darky — ssh/gpg agent
+if [ -z "$SSH_AUTH_SOCK" ]; then
+    if command -v ssh-agent >/dev/null; then
+        eval "$(ssh-agent -s)"
+    fi
+fi
+eval "$(starship init zsh)" # Darky
+EOF
+mkdir -p "$HOME/.config/fish"
+cat > "$HOME/.config/fish/config.fish" <<'EOF'
+# fish before
+# ── Migrated from /home/old/.bashrc by Darky ──
+alias fishmigrated 'echo hi'
+EOF
+out="$("$BIN" __test remove-migrated-config 2>&1)"; rc=$?
+ck "remove-migrated-config succeeds" '[[ $rc -eq 0 ]]'
+ck "migrated bash restored from backup and stripped" '[[ "$out" == *"Restored"* ]] && grep -qx "RESTORED BASHRC" "$HOME/.bashrc" && grep -qx "# keep" "$HOME/.bashrc" && ! grep -q "# Darky" "$HOME/.bashrc" && [ ! -e "$HOME/.bashrc.darky-backup" ]'
+ck "migrated zsh block and nested agent block removed" 'grep -qx "# before migration" "$HOME/.zshrc" && grep -qx "# after migration" "$HOME/.zshrc" && ! grep -q "Migrated\|migrated\|MIGRATED\|SSH_AUTH_SOCK\|ssh-agent\|starship init" "$HOME/.zshrc"'
+ck "unclosed migrated fish block removed" 'grep -qx "# fish before" "$HOME/.config/fish/config.fish" && ! grep -q "Migrated\|fishmigrated" "$HOME/.config/fish/config.fish"'
+
+newhome un-migrate-none
+printf '# clean\n' > "$HOME/.bashrc"
+out="$("$BIN" __test remove-migrated-config 2>&1)"; rc=$?
+ck "no migrated config is reported cleanly" '[[ $rc -eq 0 && "$out" == *"No migrated shell settings found."* ]]'
+
+# ── colour-only restore preserves Terminator and reopens BlackBox ──
+newhome un-colour-terminator
+mkdir -p "$HOME/.config/darky-backup/terminal-themes" "$HOME/.config/terminator"
+printf 'SAVED_AT=old\n' > "$HOME/.config/darky-backup/terminal-themes/themes"
+printf 'SAVED_AT=old\nCURRENT_TERMINAL=blackbox\n' > "$HOME/.config/darky-backup/terminal-state"
+cat > "$HOME/.config/darky-backup/terminal-extras" <<'EOF'
+BLACKBOX_FLAVOR=native
+BLACKBOX_PREV_DARK='orig-dark'
+BLACKBOX_PREV_OPACITY=uint32 100
+TERMINATOR_CREATED=yes
+EOF
+printf 'ORIG TERMINATOR\n' > "$HOME/.config/darky-backup/terminator-config.darky-orig"
+printf 'OUR TERMINATOR\n' > "$HOME/.config/terminator/config"
+out="$(DARKY_TEST_ASSUME_YES=1 DISPLAY=:99 "$BIN" __test restore-terminal-setup 2>&1)"; rc=$?
+ck "colour-only restore succeeds and keeps Terminator snapshot" '[[ $rc -eq 0 && "$out" == *"Colour themes restored"* ]] && grep -qx "OUR TERMINATOR" "$HOME/.config/terminator/config" && grep -qx "ORIG TERMINATOR" "$HOME/.config/darky-backup/terminator-config.darky-orig"'
+ck "colour-only restore puts BlackBox colours back" 'grep -q "gsettings set com.raggesilver.BlackBox theme-dark .orig-dark." "$DARKY_TEST_LOG" && grep -q "gsettings set com.raggesilver.BlackBox opacity uint32 100" "$DARKY_TEST_LOG"'
+for _ in $(seq 1 100); do
+    grep -q "^blackbox-terminal" "$DARKY_TEST_LOG" && break
+    sleep 0.02
+done
+ck "colour-only restore reopens previous terminal" '[[ "$out" == *"Previous terminal reopened: blackbox"* ]] && grep -q "^blackbox-terminal" "$DARKY_TEST_LOG"'
+"$BIN" __test restore-extras >/dev/null 2>&1
+ck "full restore still applies Terminator snapshot afterwards" 'grep -qx "ORIG TERMINATOR" "$HOME/.config/terminator/config"'
+
+# ── relaunch BlackBox prefers native binary, falls back to Flatpak ──
+newhome un-relaunch-native
+DISPLAY=:99 PATH="$ROOT/tests/fakebin:/usr/bin:/bin" "$BIN" __test relaunch-terminal blackbox >/dev/null 2>&1
+for _ in $(seq 1 100); do
+    grep -q "^blackbox-terminal" "$DARKY_TEST_LOG" && break
+    sleep 0.02
+done
+ck "native BlackBox preferred when installed" 'grep -q "^blackbox-terminal" "$DARKY_TEST_LOG" && ! grep -q "^flatpak" "$DARKY_TEST_LOG"'
+
+newhome un-relaunch-flatpak
+mkdir -p "$TEST_TMP/flatpak-only"
+cp "$ROOT/tests/fakebin/flatpak" "$TEST_TMP/flatpak-only/flatpak"
+chmod +x "$TEST_TMP/flatpak-only/flatpak"
+out="$(DISPLAY=:99 PATH="$TEST_TMP/flatpak-only" "$BIN" __test relaunch-terminal blackbox 2>&1)"
+for _ in $(seq 1 100); do
+    grep -q "^flatpak run com.raggesilver.BlackBox$" "$DARKY_TEST_LOG" && break
+    sleep 0.02
+done
+ck "Flatpak BlackBox used when native binary is absent" '[[ "$out" == *"Previous terminal reopened: blackbox"* ]] && grep -q "^flatpak run com.raggesilver.BlackBox$" "$DARKY_TEST_LOG" && ! grep -q "^blackbox-terminal" "$DARKY_TEST_LOG"'
+
+# ── exact theme integration cleanup and no-op preservation ──
+newhome un-toml-exact
+mkdir -p "$HOME/.config/darky-backup/terminal-themes" "$HOME/.config/alacritty" "$HOME/.config/foot" "$HOME/.config/ghostty" "$HOME/.config/wezterm"
+printf 'SAVED_AT=old\n' > "$HOME/.config/darky-backup/terminal-themes/themes"
+printf '[colors]\n' > "$HOME/.config/alacritty/darky.toml"
+printf '# comment says "~/.config/alacritty/darky.toml"\r\n[general]\r\nimport = [\r\n  "~/my-theme.toml", # keep "~/.config/alacritty/darky.toml"\r\n  '\''~/.config/alacritty/darky.toml'\'',\r\n  "~/.config/alacritty/notdarky.toml",\r\n  "~/a]b.toml",\r\n  "~/escaped\\\"quote.toml", # keep\r\n]\r\n[window]\r\nopacity = 0.9\r\ncustom = "~/.config/alacritty/darky.toml"\r\n' > "$HOME/.config/alacritty/alacritty.toml"
+printf '[colors]\n' > "$HOME/.config/foot/darky.ini"
+printf '; include=~/.config/foot/darky.ini\n# include=~/.config/foot/darky.ini\ninclude=~/.config/foot/darky.ini\ninclude=~/.config/foot/notdarky.ini\nfont_size=15\n' > "$HOME/.config/foot/foot.ini"
+printf 'background = #000000\n' > "$HOME/.config/ghostty/darky.conf"
+printf '# config-file = ?darky.conf\nconfig-file = ?darky.conf\nconfig-file = ?notdarky.conf\nfont-size = 14\n' > "$HOME/.config/ghostty/config"
+printf "local darky = require('darky')\nlocal other = require('notdarky')\n-- require('darky')\nlocal note = \"require('darky')\"\nlocal cfg = wezterm.config_builder()\nreturn cfg\n" > "$HOME/.config/wezterm/wezterm.lua"
+printf 'return {}\n' > "$HOME/.config/wezterm/darky.lua"
+printf '%s\n' '-- hook' > "$HOME/.config/wezterm/darky-hook.lua"
+"$BIN" __test restore-theme-only >/dev/null 2>&1
+ck "alacritty cleanup removes only exact import preserving CRLF/comments/escapes" 'python3 - "$HOME/.config/alacritty/alacritty.toml" <<'"'"'PY'"'"'
+import sys
+raw = open(sys.argv[1], "rb").read()
+expected = (
+    "# comment says \"~/.config/alacritty/darky.toml\"\r\n"
+    "[general]\r\n"
+    "import = [\r\n"
+    "  \"~/my-theme.toml\", # keep \"~/.config/alacritty/darky.toml\"\r\n"
+    "  \"~/.config/alacritty/notdarky.toml\",\r\n"
+    "  \"~/a]b.toml\",\r\n"
+    "  \"~/escaped\\\"quote.toml\", # keep\r\n"
+    "]\r\n"
+    "[window]\r\n"
+    "opacity = 0.9\r\n"
+    "custom = \"~/.config/alacritty/darky.toml\"\r\n"
+).encode()
+if raw != expected:
+    print(repr(raw))
+    sys.exit(1)
+PY'
+ck "foot cleanup removes only exact include" '! grep -qx "include=~/.config/foot/darky.ini" "$HOME/.config/foot/foot.ini" && grep -qx "; include=~/.config/foot/darky.ini" "$HOME/.config/foot/foot.ini" && grep -qx "# include=~/.config/foot/darky.ini" "$HOME/.config/foot/foot.ini" && grep -qx "include=~/.config/foot/notdarky.ini" "$HOME/.config/foot/foot.ini" && grep -qx "font_size=15" "$HOME/.config/foot/foot.ini" && [ ! -e "$HOME/.config/foot/darky.ini" ]'
+ck "ghostty cleanup removes only exact include" '! grep -qx "config-file = ?darky.conf" "$HOME/.config/ghostty/config" && grep -qx "# config-file = ?darky.conf" "$HOME/.config/ghostty/config" && grep -qx "config-file = ?notdarky.conf" "$HOME/.config/ghostty/config" && grep -qx "font-size = 14" "$HOME/.config/ghostty/config" && [ ! -e "$HOME/.config/ghostty/darky.conf" ]'
+ck "wezterm cleanup keeps comments, strings, longer names and config_builder" 'python3 - "$HOME/.config/wezterm/wezterm.lua" <<'"'"'PY'"'"'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+for needle in [
+    "-- require('\''darky'\'')",
+    "local note = \"require('\''darky'\'')\"",
+    "require('\''notdarky'\'')",
+    "wezterm.config_builder()",
+]:
+    if needle not in text:
+        print("missing", needle, repr(text))
+        sys.exit(1)
+if "local darky" in text:
+    print("removed line survived")
+    sys.exit(1)
+PY'
+
+newhome un-toml-noop
+mkdir -p "$HOME/.config/darky-backup/terminal-themes" "$HOME/.config/alacritty" "$HOME/.config/foot" "$HOME/.config/ghostty" "$HOME/.config/wezterm"
+printf 'SAVED_AT=old\n' > "$HOME/.config/darky-backup/terminal-themes/themes"
+for f in .config/alacritty/alacritty.toml .config/foot/foot.ini .config/ghostty/config .config/wezterm/wezterm.lua .Xresources; do
+    case "$f" in
+        .config/alacritty/alacritty.toml)
+            printf '# "~/.config/alacritty/darky.toml"\r\nimport = ["~/.config/alacritty/notdarky.toml"] # darky.toml\r\ncustom = "~/.config/alacritty/darky.toml"\r\n' > "$HOME/$f" ;;
+        .config/foot/foot.ini)
+            printf '; include=~/.config/foot/darky.ini\ninclude=~/.config/foot/notdarky.ini\nfont_size=15\n' > "$HOME/$f" ;;
+        .config/ghostty/config)
+            printf '# config-file = ?darky.conf\nconfig-file = ?notdarky.conf\nfont-size = 14\n' > "$HOME/$f" ;;
+        .config/wezterm/wezterm.lua)
+            cat > "$HOME/$f" <<'LUA'
+-- local darky = require('darky')
+-- wezterm.config_builder()
+local note = "require('darky')"
+local desc = "wezterm.config_builder()"
+local other = require('notdarky')
+local cfg = wezterm.config_builder()
+return cfg
+LUA
+            ;;
+        .Xresources)
+            printf '! Darky theme is mentioned here only\n*userResource: keep\n' > "$HOME/$f" ;;
+    esac
+done
+printf '[colors]\n' > "$HOME/.config/alacritty/darky.toml"
+printf '[colors]\n' > "$HOME/.config/foot/darky.ini"
+printf 'background = #000000\n' > "$HOME/.config/ghostty/darky.conf"
+printf 'return {}\n' > "$HOME/.config/wezterm/darky.lua"
+printf '%s\n' '-- hook' > "$HOME/.config/wezterm/darky-hook.lua"
+inodes="$(stat -c %i "$HOME/.config/alacritty/alacritty.toml" "$HOME/.config/foot/foot.ini" "$HOME/.config/ghostty/config" "$HOME/.config/wezterm/wezterm.lua" "$HOME/.Xresources")"
+"$BIN" __test restore-theme-only >/dev/null 2>&1
+ck "unmatched theme configs are not rewritten" '[[ "$(stat -c %i "$HOME/.config/alacritty/alacritty.toml" "$HOME/.config/foot/foot.ini" "$HOME/.config/ghostty/config" "$HOME/.config/wezterm/wezterm.lua" "$HOME/.Xresources")" == "$inodes" ]] && grep -q "notdarky" "$HOME/.config/alacritty/alacritty.toml" "$HOME/.config/foot/foot.ini" "$HOME/.config/ghostty/config" "$HOME/.config/wezterm/wezterm.lua" && [ ! -e "$HOME/.config/alacritty/darky.toml" ] && [ ! -e "$HOME/.config/foot/darky.ini" ] && [ ! -e "$HOME/.config/ghostty/darky.conf" ] && [ ! -e "$HOME/.config/wezterm/darky.lua" ] && [ ! -e "$HOME/.config/wezterm/darky-hook.lua" ]'
+
 finish

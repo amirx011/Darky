@@ -178,7 +178,7 @@ fn copy_ttf_tree(src: &Path, dest: &Path, depth: usize) -> bool {
                 .unwrap_or(false)
         {
             if let Some(name) = path.file_name() {
-                if is_ttf_font(&path) && fs::copy(&path, dest.join(name)).is_ok() {
+                if is_ttf_font(&path) && app::copy_file(&path, &dest.join(name)) {
                     copied = true;
                 }
             }

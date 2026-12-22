@@ -378,52 +378,175 @@ pub fn darky_conf_path() -> PathBuf {
     darky_terminal_config_path().with_file_name("darky.conf")
 }
 
+/// Split a `darky.conf` line into its key and the byte offset where the
+/// value starts, preserving the original indentation, key spelling and
+/// separator (` `, ` = `, `=`, ...). Comment-only and blank lines return
+/// `None`. Inline `#` comments are left to the caller.
+fn conf_key_and_value_start(line: &str) -> Option<(&str, usize)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let indent = line.len() - trimmed.len();
+    let bytes = line.as_bytes();
+    let mut key_end = indent;
+    while key_end < bytes.len() && !matches!(bytes[key_end], b' ' | b'\t') && bytes[key_end] != b'='
+    {
+        key_end += 1;
+    }
+    let key = &line[indent..key_end];
+    if key.is_empty() {
+        return None;
+    }
+    let mut cursor = key_end;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'=' {
+        cursor += 1;
+        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+    }
+    Some((key, cursor))
+}
+
+/// Replace the value of a matched line in place, keeping indentation, key
+/// spelling, separator whitespace and any inline comment.
+fn conf_line_with_value(line: &str, keys: &[&str], value: &str) -> Option<(String, bool)> {
+    let (key, value_start) = conf_key_and_value_start(line)?;
+    if !keys.iter().any(|k| key.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    let prefix = &line[..value_start];
+    let rest = &line[value_start..];
+    let (value_code, comment) = crate::config::strip_hash_comment(rest);
+    let trimmed_start = value_code.trim_start();
+    let leading = &value_code[..value_code.len() - trimmed_start.len()];
+    let old_value = trimmed_start.trim_end();
+    let trailing = &trimmed_start[old_value.len()..];
+    if old_value == value {
+        return Some((line.to_string(), false));
+    }
+    let separator = if value.is_empty() || prefix.ends_with([' ', '\t', '=']) {
+        ""
+    } else {
+        " "
+    };
+    // When the old line had no value (e.g. `theme # note`), keep a gap
+    // before the inline comment.
+    let comment_gap = if !comment.is_empty() && trailing.is_empty() {
+        " "
+    } else {
+        ""
+    };
+    Some((
+        format!("{prefix}{separator}{leading}{value}{trailing}{comment_gap}{comment}"),
+        true,
+    ))
+}
+
+fn conf_set(
+    lines: &mut Vec<String>,
+    keys: &[&str],
+    canonical_key: &str,
+    value: &str,
+) -> (bool, bool) {
+    let mut found = false;
+    let mut changed = false;
+    for line in lines.iter_mut() {
+        if let Some((updated, line_changed)) = conf_line_with_value(line, keys, value) {
+            found = true;
+            if line_changed {
+                *line = updated;
+                changed = true;
+            }
+        }
+    }
+    if !found {
+        lines.push(format!("{canonical_key} {value}"));
+        changed = true;
+    }
+    (changed, !found)
+}
+
+fn format_conf_opacity(opacity: f64) -> String {
+    let mut text = format!("{opacity:.2}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+/// Pure core of [`sync_darky_conf`]: returns the updated file contents only
+/// when something changed, so callers can skip writing (and keep the file's
+/// mtime) for a no-op sync.
+fn sync_darky_conf_text(
+    text: &str,
+    theme: &str,
+    preset: Option<&str>,
+    opacity: Option<f64>,
+    font_family: &str,
+) -> Option<String> {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect();
+    let trailing_newline =
+        lines.last().map(|line| line.is_empty()).unwrap_or(false) && !text.is_empty();
+    if lines.last().map(|line| line.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    if text.is_empty() {
+        lines.clear();
+    }
+    let original_len = lines.len();
+    let mut changed = false;
+    let (c, _) = conf_set(&mut lines, &["theme", "color_theme"], "theme", theme);
+    changed |= c;
+    if let Some(preset) = preset {
+        let (c, _) = conf_set(&mut lines, &["preset"], "preset", preset);
+        changed |= c;
+    }
+    if let Some(opacity) = opacity {
+        let value = format_conf_opacity(opacity);
+        let (c, _) = conf_set(&mut lines, &["opacity"], "opacity", &value);
+        changed |= c;
+    }
+    let (c, _) = conf_set(
+        &mut lines,
+        &["font_family", "fontfamily"],
+        "font_family",
+        font_family,
+    );
+    changed |= c;
+    if !changed {
+        return None;
+    }
+    let appended = lines.len() > original_len;
+    let mut out = lines.join(newline);
+    if trailing_newline || appended {
+        out.push_str(newline);
+    }
+    Some(out)
+}
+
 /// Update the appearance keys the legacy CLI changes inside an existing
-/// `darky.conf`, preserving comments, ordering and unrelated keys.
+/// `darky.conf`, preserving comments, indentation, key spelling, separator
+/// whitespace, inline comments, CRLF line endings, ordering and unrelated
+/// keys. A sync that changes nothing does not rewrite the file.
 fn sync_darky_conf(theme: &str, preset: Option<&str>, opacity: Option<f64>, font_family: &str) {
     let path = darky_conf_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut set_key = |keys: &[&str], key: &str, value: String| {
-        let mut replaced = false;
-        for line in lines.iter_mut() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
-                continue;
-            }
-            let current = trimmed.split_whitespace().next().unwrap_or("");
-            if keys.iter().any(|k| current.eq_ignore_ascii_case(k)) {
-                *line = format!("{key} {value}");
-                replaced = true;
-            }
-        }
-        if !replaced {
-            lines.push(format!("{key} {value}"));
-        }
-    };
-    set_key(&["theme", "color_theme"], "theme", theme.to_string());
-    if let Some(preset) = preset {
-        set_key(&["preset"], "preset", preset.to_string());
+    if let Some(updated) = sync_darky_conf_text(&text, theme, preset, opacity, font_family) {
+        let _ = app::write_atomic(&path, &updated);
     }
-    if let Some(opacity) = opacity {
-        let mut s = format!("{opacity:.2}");
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-        set_key(&["opacity"], "opacity", s);
-    }
-    set_key(
-        &["font_family", "fontfamily"],
-        "font_family",
-        font_family.to_string(),
-    );
-    let content = format!("{}\n", lines.join("\n"));
-    let _ = app::write_atomic(&path, &content);
 }
 
 pub fn resolve_terminal_preset(s: &str) -> Option<&'static str> {
@@ -572,4 +695,58 @@ pub fn run_ok(program: &str, args: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_conf_preserves_formatting_crlf_and_inline_comments() {
+        let original = "# keep me\r\n  color_theme   =  blue   # palette\r\npreset=matte\r\nopacity\t0.80\r\nfontfamily   'Fira Code'  # font\r\nunrelated = keep\r\n";
+        let updated = sync_darky_conf_text(
+            original,
+            "purple",
+            Some("glass"),
+            Some(0.8),
+            "JetBrains Mono",
+        )
+        .expect("should update");
+        let expected = "# keep me\r\n  color_theme   =  purple   # palette\r\npreset=glass\r\nopacity\t0.8\r\nfontfamily   JetBrains Mono  # font\r\nunrelated = keep\r\n";
+        assert_eq!(updated, expected);
+    }
+
+    #[test]
+    fn sync_conf_is_noop_when_values_already_match() {
+        let original = "theme blue\nfont_family mono\n";
+        assert!(sync_darky_conf_text(original, "blue", None, None, "mono").is_none());
+    }
+
+    #[test]
+    fn sync_conf_appends_missing_keys_and_keeps_unrelated_lines() {
+        let updated = sync_darky_conf_text(
+            "# comment\nfont_family mono",
+            "green",
+            Some("solid"),
+            Some(1.0),
+            "mono",
+        )
+        .expect("should change");
+        assert_eq!(
+            updated,
+            "# comment\nfont_family mono\ntheme green\npreset solid\nopacity 1\n"
+        );
+        let compact = sync_darky_conf_text("", "green", None, None, "mono").unwrap();
+        assert_eq!(compact, "theme green\nfont_family mono\n");
+    }
+
+    #[test]
+    fn sync_conf_updates_all_matching_active_lines_only() {
+        let original = "# theme blue\nTheme = blue # c\ntheme blue\n";
+        let updated = sync_darky_conf_text(original, "red", None, None, "mono").unwrap();
+        assert_eq!(
+            updated,
+            "# theme blue\nTheme = red # c\ntheme red\nfont_family mono\n"
+        );
+    }
 }

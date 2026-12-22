@@ -1,0 +1,7 @@
+#!/bin/bash
+# Minimal Flatpak replacement for the headless tests.
+echo "flatpak $*" >> "${DARKY_TEST_LOG:-/dev/null}"
+if [ "${1:-}" = "list" ]; then
+    printf '%s\n' "${FAKE_FLATPAK_LIST:-com.raggesilver.BlackBox	org.raggesilver.BlackBox	x86_64	stable	system}"
+fi
+exit 0

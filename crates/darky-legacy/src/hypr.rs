@@ -3,8 +3,8 @@
 //! from `hyprland.conf`.
 
 use crate::app;
+use crate::config as cfg;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 /// Matches Konsole's `.colorscheme` `Opacity=0.88`.
@@ -124,15 +124,30 @@ pub fn apply_hyprland_config(terminals: &[String], font_family: &str) -> bool {
     let wrote = app::write_lines(&conf, &lines);
 
     if main.is_file() {
-        if app::file_contains(&main, "darky.conf") {
+        if app::lines_of(&main)
+            .iter()
+            .any(|line| cfg::hypr_darky_source_line(line))
+        {
             app::success("Hyprland: darky.conf updated (already sourced).");
         } else {
-            let source_line = "\nsource = ~/.config/hypr/darky.conf\n";
-            let _ = fs::OpenOptions::new()
-                .append(true)
-                .open(&main)
-                .and_then(|mut file| file.write_all(source_line.as_bytes()));
-            app::success("Hyprland: darky.conf created and sourced from hyprland.conf.");
+            let mut updated = app::read_lossy(&main);
+            let newline = if updated.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            if !updated.is_empty() {
+                if !updated.ends_with('\n') {
+                    updated.push_str(newline);
+                }
+                updated.push_str(newline);
+            }
+            updated.push_str(&format!("source = ~/.config/hypr/darky.conf{newline}"));
+            if app::write_atomic(&main, &updated) {
+                app::success("Hyprland: darky.conf created and sourced from hyprland.conf.");
+            } else {
+                app::warn(&format!("Hyprland: could not update {}.", main.display()));
+            }
         }
     } else {
         app::warn(&format!(
@@ -151,7 +166,15 @@ pub fn remove_hyprland_config() {
     let conf = dir.join("darky.conf");
     let main = dir.join("hyprland.conf");
 
-    if !conf.is_file() {
+    let main_lines = if main.is_file() {
+        app::lines_of(&main)
+    } else {
+        Vec::new()
+    };
+    let has_source = main_lines
+        .iter()
+        .any(|line| cfg::hypr_darky_source_line(line));
+    if !conf.is_file() && !has_source {
         return;
     }
 
@@ -162,13 +185,26 @@ pub fn remove_hyprland_config() {
         return;
     }
 
-    let _ = fs::remove_file(&conf);
-    if main.is_file() {
-        let kept: Vec<String> = app::lines_of(&main)
-            .into_iter()
-            .filter(|line| !line.contains("darky.conf"))
-            .collect();
-        let _ = app::write_lines(&main, &kept);
+    let mut removed_any = false;
+    if conf.is_file() {
+        if fs::remove_file(&conf).is_ok() {
+            removed_any = true;
+        } else {
+            app::warn(&format!("Could not remove {}.", conf.display()));
+        }
     }
-    app::success("Hyprland: darky.conf removed.");
+    if has_source {
+        let kept: Vec<String> = main_lines
+            .into_iter()
+            .filter(|line| !cfg::hypr_darky_source_line(line))
+            .collect();
+        if app::write_lines(&main, &kept) {
+            removed_any = true;
+        } else {
+            app::warn(&format!("Could not update {}.", main.display()));
+        }
+    }
+    if removed_any {
+        app::success("Hyprland: darky.conf removed.");
+    }
 }

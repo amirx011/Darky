@@ -4,6 +4,7 @@
 //! failure warns and the run continues, exactly like the shell's `run_step`.
 
 use crate::app;
+use crate::config as cfg;
 use crate::distro;
 use crate::hypr;
 use crate::kwin;
@@ -11,7 +12,6 @@ use crate::shell;
 use crate::state;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -97,17 +97,17 @@ fn remove_darky_files(dir: &Path, suffix: &str) -> bool {
     any
 }
 
-/// `sed -i '/needle/d' path` — no-op when the file does not exist.
-pub(crate) fn remove_matching(path: &Path, needle: &str) -> bool {
-    remove_matching_where(path, |line| line.contains(needle))
-}
-
+/// Remove lines matching `pred`, preserving the rest of the file. Returns
+/// false without rewriting (or touching mtime) when nothing matched.
 pub(crate) fn remove_matching_where(path: &Path, pred: impl Fn(&str) -> bool) -> bool {
     if !path.is_file() {
         return false;
     }
     let lines = app::lines_of(path);
-    let kept: Vec<String> = lines.into_iter().filter(|line| !pred(line)).collect();
+    let kept: Vec<String> = lines.iter().filter(|line| !pred(line)).cloned().collect();
+    if kept.len() == lines.len() {
+        return false;
+    }
     app::write_lines(path, &kept)
 }
 
@@ -119,8 +119,13 @@ pub(crate) fn remove_darky_xresources_block(path: &Path) -> bool {
         return false;
     }
     let lines = app::lines_of(path);
-    let kept = strip_xresources_darky_block(lines, app::file_contains(path, XRES_END));
-    app::write_lines(path, &kept);
+    let kept = strip_xresources_darky_block(lines.clone(), app::file_contains(path, XRES_END));
+    if kept == lines {
+        return false;
+    }
+    if !app::write_lines(path, &kept) {
+        return false;
+    }
     if app::cmd_exists("xrdb") {
         app::run_quiet("xrdb", &["-merge", &path.to_string_lossy()]);
     }
@@ -197,19 +202,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
-}
-
-fn display_env_set() -> bool {
-    app::env_nonempty("DISPLAY").is_some() || app::env_nonempty("WAYLAND_DISPLAY").is_some()
-}
-
-fn spawn_detached(program: &str) -> bool {
-    Command::new(program)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
 }
 
 // ─── Step 1: KDE Rounded Corners ──────────────
@@ -381,27 +373,20 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
         let _ = fs::remove_file(&alacritty_theme);
         let acfg = home.join(".config/alacritty/alacritty.toml");
         if acfg.is_file() {
-            let mut kept: Vec<String> = Vec::new();
-            for line in app::lines_of(&acfg) {
-                if is_darky_toml_import_line(&line) {
-                    continue;
+            let lines = app::lines_of(&acfg);
+            let (kept, changed) = cfg::clean_alacritty_import_lines(&lines);
+            if changed {
+                // If nothing but an empty [general] table is left, the file
+                // only existed because of Darky — remove it.
+                let meaningful = kept.iter().any(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.is_empty() && trimmed != "[general]"
+                });
+                if meaningful {
+                    app::write_lines(&acfg, &kept);
+                } else {
+                    let _ = fs::remove_file(&acfg);
                 }
-                let transformed = strip_darky_toml_entries(&line);
-                if is_empty_import_line(&transformed) {
-                    continue;
-                }
-                kept.push(transformed);
-            }
-            // If nothing but an empty [general] table is left, the file only
-            // existed because of Darky — remove it.
-            let meaningful = kept.iter().any(|line| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && trimmed != "[general]"
-            });
-            if meaningful {
-                app::write_lines(&acfg, &kept);
-            } else {
-                let _ = fs::remove_file(&acfg);
             }
         }
         app::success("Alacritty: theme removed.");
@@ -412,14 +397,21 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
         let _ = fs::remove_file(&wezterm_theme);
         let _ = fs::remove_file(&wezterm_hook);
         let wcfg = home.join(".config/wezterm/wezterm.lua");
-        remove_matching(&wcfg, "darky-hook.lua");
-        remove_matching(&wcfg, "require('darky')");
+        if wcfg.is_file() {
+            let lines = app::lines_of(&wcfg);
+            let (kept, changed) = cfg::clean_wezterm_lines(&lines);
+            if changed {
+                app::write_lines(&wcfg, &kept);
+            }
+        }
         // The installer creates this stub when no wezterm.lua existed; once
         // the darky require is gone it is dead weight, so remove it if empty.
         if wcfg.is_file() {
             let meaningful = app::lines_of(&wcfg).iter().any(|line| {
                 let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with("--") && !is_wezterm_stub(trimmed)
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("--")
+                    && !cfg::is_wezterm_stub_line(trimmed)
             });
             if !meaningful {
                 let _ = fs::remove_file(&wcfg);
@@ -431,15 +423,22 @@ pub fn remove_terminal_theme_inner(force_confirm: bool) -> bool {
     // Foot.
     if foot_theme.is_file() {
         let _ = fs::remove_file(&foot_theme);
-        remove_matching(&home.join(".config/foot/foot.ini"), "darky.ini");
+        remove_matching_where(
+            &home.join(".config/foot/foot.ini"),
+            cfg::foot_darky_include_line,
+        );
         app::success("Foot: theme removed.");
     }
 
     // Ghostty.
     if ghostty_theme.is_file() {
         let _ = fs::remove_file(&ghostty_theme);
-        remove_matching(&home.join(".config/ghostty/config"), "darky.conf");
-        remove_matching(&home.join(".config/ghostty/config.ghostty"), "darky.conf");
+        for cfg_path in [
+            home.join(".config/ghostty/config"),
+            home.join(".config/ghostty/config.ghostty"),
+        ] {
+            remove_matching_where(&cfg_path, cfg::ghostty_darky_include_line);
+        }
         app::success("Ghostty: theme removed.");
     }
 
@@ -666,8 +665,11 @@ pub fn remove_starship_inner(force_confirm: bool) -> bool {
     let starship_toml = home.join(".config/starship.toml");
     let starship_backup = home.join(".config/starship.toml.darky-backup");
     if starship_backup.is_file() {
-        if fs::rename(&starship_backup, &starship_toml).is_ok() {
+        if app::copy_file(&starship_backup, &starship_toml) {
+            let _ = fs::remove_file(&starship_backup);
             app::success("Previous starship.toml restored.");
+        } else {
+            app::warn("Could not restore previous starship.toml from backup.");
         }
     } else if file_has(&starship_toml, "Darky Configuration") {
         let _ = fs::remove_file(&starship_toml);
@@ -801,23 +803,35 @@ pub fn remove_darky_configs_inner(force_confirm: bool) -> bool {
     }
 
     // Remove only the Darky-owned files (see ownership check above).
+    let mut removed: Vec<&str> = Vec::new();
     for name in ["config.jsonc", "config-startup.jsonc"] {
         let file = ffdir.join(name);
-        if file.is_file() && app::file_contains(&file, "bat.txt") {
-            let _ = fs::remove_file(&file);
+        if file.is_file() && app::file_contains(&file, "bat.txt") && fs::remove_file(&file).is_ok()
+        {
+            removed.push(name);
         }
     }
-    if ff_bat.is_file() && repo_bat.is_file() && same_file(&ff_bat, &repo_bat) {
-        let _ = fs::remove_file(&ff_bat);
+    if ff_bat.is_file()
+        && repo_bat.is_file()
+        && same_file(&ff_bat, &repo_bat)
+        && fs::remove_file(&ff_bat).is_ok()
+    {
+        removed.push("bat.txt");
     }
     app::success("Darky fastfetch configs removed.");
 
-    // Give back whatever belonged to another dotfile setup (e.g. ml4w). The
-    // installer snapshots each file it overwrites, so restore all three.
-    for name in ["config.jsonc", "config-startup.jsonc", "bat.txt"] {
-        let backup = ffdir.join(format!("{name}.darky-backup"));
-        if backup.is_file() && fs::rename(&backup, ffdir.join(name)).is_ok() {
-            app::success(&format!("Previous {name} restored (ml4w or other setup)."));
+    // Give back whatever belonged to another dotfile setup (e.g. ml4w), but
+    // only for files this cleanup actually removed. A user-edited config that
+    // was kept must never be overwritten by a stale backup.
+    for name in removed {
+        let backup = app::backup_path(&ffdir.join(name));
+        if backup.is_file() {
+            if app::copy_file(&backup, &ffdir.join(name)) {
+                let _ = fs::remove_file(&backup);
+                app::success(&format!("Previous {name} restored (ml4w or other setup)."));
+            } else {
+                app::warn(&format!("Could not restore previous {name} from backup."));
+            }
         }
     }
 
@@ -876,7 +890,8 @@ pub fn remove_darky_terminal(force_confirm: bool) -> bool {
 
     let _ = fs::remove_file(&cfg);
     if backup.is_file() {
-        if fs::rename(&backup, &cfg).is_ok() {
+        if app::copy_file(&backup, &cfg) {
+            let _ = fs::remove_file(&backup);
             app::success("Previous Darky config restored.");
         } else {
             app::warn(&format!(
@@ -963,11 +978,8 @@ pub fn restore_terminal_setup() -> bool {
             KEEP_STATE.store(true, Ordering::Relaxed);
             // Colours are back; still reopen the emulator below.
             let term = state::state_get("CURRENT_TERMINAL");
-            if !term.is_empty() && app::cmd_exists(&term) && display_env_set() {
-                app::info(&format!("Reopening your previous terminal ({term})..."));
-                if spawn_detached(&term) {
-                    app::success(&format!("Previous terminal reopened: {term}"));
-                }
+            if !term.is_empty() {
+                state::relaunch_terminal(&term);
             }
             return true;
         }
@@ -1163,85 +1175,6 @@ pub fn uninstall_main(args: &[String]) -> i32 {
 }
 
 // ─── Small parsers for the sed/awk expressions ─
-
-/// `^[[:space:]]*"[^"]*darky\.toml"[[:space:]]*,?[[:space:]]*$`
-pub(crate) fn is_darky_toml_import_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    let Some(rest) = trimmed.strip_prefix('"') else {
-        return false;
-    };
-    let Some(end) = rest.find('"') else {
-        return false;
-    };
-    if !rest[..end].ends_with("darky.toml") {
-        return false;
-    }
-    let tail = rest[end + 1..].trim();
-    tail.is_empty() || tail == ","
-}
-
-pub(crate) fn find_darky_quoted(s: &str) -> Option<(usize, usize)> {
-    let mut idx = 0;
-    while let Some(pos) = s[idx..].find('"') {
-        let start = idx + pos;
-        let after = start + 1;
-        let end = after + s[after..].find('"')?;
-        if s[after..end].ends_with("darky.toml") {
-            return Some((start, end));
-        }
-        idx = end + 1;
-    }
-    None
-}
-
-/// The three `sed -E 's/"...darky\.toml"...//g'` rules, applied in order.
-pub(crate) fn strip_darky_toml_entries(line: &str) -> String {
-    let mut s = line.to_string();
-    while let Some((start, end)) = find_darky_quoted(&s) {
-        let before = &s[..start];
-        let trimmed_len = before.trim_end_matches([' ', '\t']).len();
-        let comma_before = trimmed_len > 0 && before.as_bytes()[trimmed_len - 1] == b',';
-        let rest = &s[end + 1..];
-        let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-        let after_ws = &rest[ws..];
-        if let Some(after_comma) = after_ws.strip_prefix(',') {
-            let ws2 = after_comma.len() - after_comma.trim_start_matches([' ', '\t']).len();
-            let new_end = end + 1 + ws + 1 + ws2;
-            s.replace_range(start..new_end, "");
-        } else if comma_before {
-            s.replace_range(trimmed_len - 1..end + 1, "");
-        } else {
-            s.replace_range(start..end + 1, "");
-        }
-    }
-    s
-}
-
-/// `^[[:space:]]*import[[:space:]]*=[[:space:]]*\[[[:space:]]*\][[:space:]]*$`
-pub(crate) fn is_empty_import_line(line: &str) -> bool {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    compact == "import=[]"
-}
-
-/// `^local wezterm[[:space:]]*=[[:space:]]*require\(.wezterm.\)[[:space:]]*$`
-pub(crate) fn is_wezterm_stub(line: &str) -> bool {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    let Some(rest) = compact.strip_prefix("localwezterm=") else {
-        return false;
-    };
-    let Some(inner) = rest
-        .strip_prefix("require(")
-        .and_then(|s| s.strip_suffix(')'))
-    else {
-        return false;
-    };
-    if inner.len() != "wezterm".len() + 2 {
-        return false;
-    }
-    let bytes = inner.as_bytes();
-    let quote = bytes[0];
-    (quote == b'"' || quote == b'\'' || quote == b'.') && &inner[1..inner.len() - 1] == "wezterm"
-}
 
 /// `^URxvt[*]font:[[:space:]]*xft:JetBrains Mono`
 pub(crate) fn is_urxvt_font_line(line: &str) -> bool {

@@ -380,7 +380,7 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
             ("bat.txt", EMBED_BAT),
         ] {
             let content = legacy_asset(f, fallback);
-            if fs::write(dir.join(f), content).is_err() {
+            if !app::write_atomic(&dir.join(f), &content) {
                 app::warn(&format!("Could not copy {f}."));
             }
         }
@@ -971,19 +971,7 @@ pub fn install_starship_from_github() -> bool {
             .unwrap_or(false)
     {
         let dest = app::home().join(".local/bin/starship");
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let staged = dest.with_file_name(format!(".starship.{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&staged);
-        if fs::copy(&binary, &staged).is_ok()
-            && fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).is_ok()
-            && fs::rename(&staged, &dest).is_ok()
-        {
-            ok = true;
-        } else {
-            let _ = fs::remove_file(&staged);
-        }
+        ok = copy_executable_atomic(&binary, &dest);
     }
     let _ = fs::remove_dir_all(&tmp);
     ok
@@ -1358,7 +1346,7 @@ fn copy_compat_assets(lib: &Path) {
         ("bat.txt", EMBED_BAT),
     ] {
         let content = legacy_asset(name, embedded);
-        let _ = fs::write(lib.join(name), content);
+        let _ = app::write_atomic(&lib.join(name), &content);
     }
     let themes_dir = app::assets_dir().join("themes");
     let dest_dir = lib.join("themes");
@@ -1368,7 +1356,7 @@ fn copy_compat_assets(lib: &Path) {
             for entry in rd.flatten() {
                 let name = entry.file_name();
                 if name.to_string_lossy().ends_with(".colorscheme") && entry.path().is_file() {
-                    let _ = fs::copy(entry.path(), dest_dir.join(name));
+                    let _ = app::copy_file(&entry.path(), &dest_dir.join(name));
                 }
             }
         }
@@ -1377,7 +1365,7 @@ fn copy_compat_assets(lib: &Path) {
     for (name, body) in assets::THEMES {
         let dest = dest_dir.join(name);
         if !dest.is_file() {
-            let _ = fs::write(dest, body);
+            let _ = app::write_atomic(&dest, body);
         }
     }
 }
@@ -1531,7 +1519,7 @@ pub fn install_darky_autoswitch(desktop: &str) -> bool {
     if let Some(parent) = autostart.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if fs::copy(&helper, &autostart).is_ok() {
+    if app::copy_file(&helper, &autostart) {
         if !watcher_running() {
             launch_watcher();
         }
@@ -1740,7 +1728,7 @@ fn auto_switch(want: &str) -> i32 {
                     return 1;
                 }
             }
-            if fs::copy(&helper, &autostart).is_err() {
+            if !app::copy_file(&helper, &autostart) {
                 return 1;
             }
             if !watcher_running() {

@@ -83,6 +83,41 @@ printf 'theme blue\nfont_family JetBrains Mono\n' > "$HOME/.config/darky/darky.c
 ck "explicit font override kept in config" '[[ "$(cfg_get "$CFG" fontFamily)" == "JetBrains Mono" ]]'
 ck "explicit font override kept in darky.conf" 'grep -qx "font_family JetBrains Mono" "$HOME/.config/darky/darky.conf"'
 
+# darky.conf is edited in place: formatting, comments, unrelated lines and CRLF survive.
+newhome tc-conf-format
+CFG="$HOME/.config/darky/config.json"
+mkdir -p "$(dirname "$CFG")"
+printf '{"theme":"blue","fontFamily":"Fira Code"}\n' > "$CFG"
+printf '# keep comment\r\n  color_theme   =  blue   # palette\r\npreset   = matte\r\nopacity\t= 0.88\r\nfontfamily   Fira Code  # font\r\nunrelated = keep\r\n' > "$HOME/.config/darky/darky.conf"
+"$BIN" __test apply-config purple glass 0.80 1 >/dev/null 2>&1
+ck "darky.conf formatting and CRLF preserved" 'python3 - "$HOME/.config/darky/darky.conf" <<'"'"'PY'"'"'
+import sys
+text = open(sys.argv[1], "rb").read().decode("utf-8")
+expected = "# keep comment\r\n  color_theme   =  purple   # palette\r\npreset   = glass\r\nopacity\t= 0.8\r\nfontfamily   Fira Code  # font\r\nunrelated = keep\r\n"
+if text != expected:
+    print(repr(text))
+    sys.exit(1)
+PY'
+before_inode="$(stat -c %i "$HOME/.config/darky/darky.conf")"
+"$BIN" __test apply-config purple glass 0.80 1 >/dev/null 2>&1
+ck "darky.conf no-op sync does not rewrite" '[[ "$(stat -c %i "$HOME/.config/darky/darky.conf")" == "$before_inode" ]]'
+
+# missing keys are appended after existing content without disturbing comments
+newhome tc-conf-append
+CFG="$HOME/.config/darky/config.json"
+mkdir -p "$(dirname "$CFG")"
+printf '{"theme":"blue","fontFamily":"Fira Code"}\n' > "$CFG"
+printf 'theme = blue\n# keep comment\n' > "$HOME/.config/darky/darky.conf"
+"$BIN" __test apply-config purple glass 0.80 1 >/dev/null 2>&1
+ck "darky.conf appends missing appearance keys" 'python3 - "$HOME/.config/darky/darky.conf" <<'"'"'PY'"'"'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+expected = "theme = purple\n# keep comment\npreset glass\nopacity 0.8\nfont_family Fira Code\n"
+if text != expected:
+    print(repr(text))
+    sys.exit(1)
+PY'
+
 # ── retheme updates theme even without legacy terminals ──
 EMPTY_BIN="$TEST_TMP/empty-bin"
 rm -rf "$EMPTY_BIN"; mkdir -p "$EMPTY_BIN"
@@ -123,7 +158,12 @@ out="$(bash "$TAPP/scripts/install.sh" --no-build 2>&1)"; rc=$?
 ck "scripts/install.sh --no-build succeeds" '[[ $rc -eq 0 && "$out" == *"Darky installed"* ]]'
 ck "binary installed" '[ -x "$HOME/.local/bin/darky" ] && "$HOME/.local/bin/darky" | grep -q "fake darky"'
 ck "desktop entry installed" '[ -f "$HOME/.local/share/applications/darky.desktop" ] && grep -qF "Exec=$HOME/.local/bin/darky" "$HOME/.local/share/applications/darky.desktop" && grep -qx "Name=Darky" "$HOME/.local/share/applications/darky.desktop" && ! grep -q "Darky Terminal" "$HOME/.local/share/applications/darky.desktop"'
-ck "desktop entry validates" 'command -v desktop-file-validate >/dev/null 2>&1 && desktop-file-validate "$HOME/.local/share/applications/darky.desktop" || true'
+ck "installer leaves no desktop temp files" '! compgen -G "$HOME/.local/share/applications/.darky.desktop.*" >/dev/null'
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    ck "desktop entry validates" 'desktop-file-validate "$HOME/.local/share/applications/darky.desktop" >/dev/null'
+else
+    echo "skip: desktop-file-validate not installed"
+fi
 ck "icons installed" '[ -f "$HOME/.local/share/icons/hicolor/128x128/apps/darky.png" ] && [ -f "$HOME/.local/share/icons/hicolor/512x512/apps/darky.png" ]'
 ck "installer has no Darky Terminal branding" '! grep -q "Darky Terminal" "$ROOT/scripts/install.sh"'
 out="$(bash "$TAPP/scripts/install.sh" --uninstall 2>&1)"; rc=$?
@@ -168,5 +208,20 @@ mkdir -p "$(dirname "$CFG")"
 printf '{"theme":"blue"}\n' > "$CFG"
 "$BIN" __test remove-terminal-app >/dev/null 2>&1
 ck "uninstall removes fresh terminal config dir" '[ ! -f "$CFG" ] && [ ! -d "$(dirname "$CFG")" ]'
+
+# scripts/uninstall.sh removes symlinks themselves and never follows or recurses.
+newhome tc-uninstall-symlink
+mkdir -p "$HOME/real-target/keep" "$HOME/.local/bin" \
+    "$HOME/.local/share/applications/darky.desktop" \
+    "$HOME/.local/share/icons/hicolor/128x128/apps" \
+    "$HOME/.local/share/icons/hicolor/512x512/apps"
+printf 'keep\n' > "$HOME/real-target/keep/file"
+printf 'sentinel\n' > "$HOME/real-target/sentinel"
+printf 'inside dir\n' > "$HOME/.local/share/applications/darky.desktop/keep"
+ln -s "$HOME/real-target" "$HOME/.local/bin/darky"
+ln -s "$HOME/real-target/sentinel" "$HOME/.local/share/icons/hicolor/128x128/apps/darky.png"
+ln -s "$HOME/real-target/keep/file" "$HOME/.local/share/icons/hicolor/512x512/apps/darky.png"
+out="$(bash "$ROOT/scripts/uninstall.sh" 2>&1)"; rc=$?
+ck "uninstall removes only files and symlinks without recursing" '[[ $rc -eq 0 && ! -L "$HOME/.local/bin/darky" && ! -L "$HOME/.local/share/icons/hicolor/128x128/apps/darky.png" && ! -L "$HOME/.local/share/icons/hicolor/512x512/apps/darky.png" && -d "$HOME/.local/share/applications/darky.desktop" ]] && grep -qx "inside dir" "$HOME/.local/share/applications/darky.desktop/keep" && grep -qx keep "$HOME/real-target/keep/file" && grep -qx sentinel "$HOME/real-target/sentinel"'
 
 finish

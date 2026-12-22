@@ -150,6 +150,7 @@ cp "$ROOT/packaging/common/darky.desktop.in" "$PERCENT_HOME/portable/darky.deskt
 PERCENT_RC=0
 HOME="$PERCENT_HOME" bash "$PERCENT_HOME/portable/install.sh" >/dev/null 2>&1 || PERCENT_RC=$?
 ck "portable installer escapes literal percent in Exec" '[[ $PERCENT_RC -eq 0 ]] && grep -qxF "Exec=\"$TEST_TMP/home-%%percent/.local/bin/darky\"" "$PERCENT_HOME/.local/share/applications/darky.desktop"'
+ck "portable installer leaves no desktop temp files" '! compgen -G "$SPECIAL_HOME/.local/share/applications/.darky.desktop.*" >/dev/null && ! compgen -G "$SPACE_HOME/.local/share/applications/.darky.desktop.*" >/dev/null && ! compgen -G "$PERCENT_HOME/.local/share/applications/.darky.desktop.*" >/dev/null'
 REL_RC=0
 HOME="relative/home" bash "$ROOT/packaging/portable/install.sh" >/dev/null 2>&1 || REL_RC=$?
 EMPTY_RC=0
@@ -350,7 +351,7 @@ ck "new packaging shell files parse and writers compile" 'bash -n "$ROOT/packagi
 
 # ── bump-version works on a throwaway copy of the metadata ──
 BV="$TEST_TMP/bump-root"
-mkdir -p "$BV/scripts" "$BV/packaging/arch" "$BV/packaging/common" \
+mkdir -p "$BV/scripts" "$BV/docs" "$BV/packaging/arch" "$BV/packaging/common" \
     "$BV/packaging/alpine" "$BV/packaging/void" "$BV/packaging/solus" \
     "$BV/packaging/nix" "$BV/packaging/gentoo"
 for crate in darky-app darky-core darky-term darky-render darky-legacy; do
@@ -359,6 +360,7 @@ for crate in darky-app darky-core darky-term darky-render darky-legacy; do
 done
 cp "$ROOT/scripts/bump-version.sh" "$BV/scripts/"
 cp "$ROOT/VERSION" "$BV/VERSION"
+cp "$ROOT/docs/DARKY-SKILL.md" "$BV/docs/"
 for f in Cargo.lock packaging/arch/PKGBUILD packaging/arch/.SRCINFO \
     packaging/common/dev.darky.Darky.metainfo.xml \
     packaging/alpine/APKBUILD packaging/void/template \
@@ -366,11 +368,13 @@ for f in Cargo.lock packaging/arch/PKGBUILD packaging/arch/.SRCINFO \
     cp "$ROOT/$f" "$BV/$f"
 done
 cp "$ROOT"/packaging/gentoo/darky-*.ebuild "$BV/packaging/gentoo/"
+old_version="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 out="$(bash "$BV/scripts/bump-version.sh" 9.8.7 2>&1)"; rc=$?
 check_bump_tree() {
-    python3 - "$BV" <<'PY'
-import pathlib, re, sys
-r = pathlib.Path(sys.argv[1]); v = "9.8.7"
+    python3 - "$BV" "$old_version" <<'PY'
+import datetime, pathlib, re, sys
+r = pathlib.Path(sys.argv[1]); old = sys.argv[2]; v = "9.8.7"
+today = datetime.date.today().isoformat()
 assert (r / "VERSION").read_text().strip() == v
 for crate in ["darky-app", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
     assert re.search(r"(?m)^version = \"9[.]8[.]7\"", (r / "crates" / crate / "Cargo.toml").read_text()), crate
@@ -385,7 +389,13 @@ assert "pkgver=9.8.7" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "v9.8.7.tar.gz" in (r / "packaging/arch/PKGBUILD").read_text()
 assert "pkgver = 9.8.7" in (r / "packaging/arch/.SRCINFO").read_text()
 assert "darky-9.8.7.tar.gz::" in (r / "packaging/arch/.SRCINFO").read_text()
-assert "<release version=\"9.8.7\"" in (r / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()
+meta = (r / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()
+assert f'<release version="{v}" date="{today}">' in meta
+assert f'<release version="{old}"' in meta
+assert meta.index(f'<release version="{v}"') < meta.index(f'<release version="{old}"')
+skill = (r / "docs/DARKY-SKILL.md").read_text()
+assert re.search(r"(?m)^\s*version:\s*9[.]8[.]7\s*$", skill)
+assert re.search(r"(?m)^\s*updated:\s*" + re.escape(today) + r"\s*$", skill)
 apk = (r / "packaging/alpine/APKBUILD").read_text()
 assert "pkgver=9.8.7" in apk
 assert re.search(r"(?m)^sha512sums=\"[0-9a-f]{128}  darky-\$pkgver\.tar\.gz\"$", apk)
@@ -401,12 +411,37 @@ assert sorted(p.name for p in (r / "packaging/gentoo").glob("darky-*.ebuild")) =
 PY
 }
 ck "bump-version updates a throwaway metadata tree" '[[ $rc -eq 0 && "$out" == *"9.8.7"* ]] && check_bump_tree'
-old_version="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 ck "bump-version renames the ebuild and reminds about checksums" '[[ "$out" == *"darky-9.8.7"* || "$out" == *"9.8.7"* ]] && [[ "$out" == *"Reminder"* && "$out" == *"checksum"* ]] && [ -f "$BV/packaging/gentoo/darky-9.8.7.ebuild" ] && [ ! -e "$BV/packaging/gentoo/darky-'"$old_version"'.ebuild" ]'
 if bash "$BV/scripts/bump-version.sh" not-a-version >/dev/null 2>&1; then
     ck "bump-version rejects invalid versions" 'false'
 else
     ck "bump-version rejects invalid versions" 'true'
+fi
+
+# Staged bump-version runs must not partially mutate the tree on failure.
+BADV="$TEST_TMP/bump-invalid"
+cp -a "$BV" "$BADV"
+python3 - "$BADV/packaging/nix/package.nix" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+assert 'version = "9.8.7";' in text
+path.write_text(text.replace('version = "9.8.7";', 'version_missing = true;', 1), encoding="utf-8")
+PY
+cp -a "$BADV" "$TEST_TMP/bump-invalid-snap"
+if bash "$BADV/scripts/bump-version.sh" 8.1.2 >/dev/null 2>&1; then
+    ck "bump-version rejects a broken metadata tree without mutation" 'false'
+else
+    ck "bump-version rejects a broken metadata tree without mutation" 'diff -r "$BADV" "$TEST_TMP/bump-invalid-snap" >/dev/null && [ ! -e "$BADV/packaging/gentoo/darky-8.1.2.ebuild" ] && grep -qx "9.8.7" "$BADV/VERSION"'
+fi
+BADE="$TEST_TMP/bump-ebuilds"
+cp -a "$BV" "$BADE"
+cp "$BADE/packaging/gentoo/darky-9.8.7.ebuild" "$BADE/packaging/gentoo/darky-9.8.6.ebuild"
+cp -a "$BADE" "$TEST_TMP/bump-ebuilds-snap"
+if bash "$BADE/scripts/bump-version.sh" 8.1.2 >/dev/null 2>&1; then
+    ck "bump-version refuses an ambiguous gentoo tree without mutation" 'false'
+else
+    ck "bump-version refuses an ambiguous gentoo tree without mutation" 'diff -r "$BADE" "$TEST_TMP/bump-ebuilds-snap" >/dev/null && [ ! -e "$BADE/packaging/gentoo/darky-8.1.2.ebuild" ] && grep -qx "9.8.7" "$BADE/VERSION"'
 fi
 
 # ── cross-arch package builder matrix (structural validation) ──
@@ -457,6 +492,26 @@ EOF
     if [ "$rc" -ne 0 ]; then cat "$BT/env-alias.log"; fi
     ck "builder honors DARKY_BIN/DARKY_OUT and --only aliases" '[[ $rc -eq 0 ]] && grep -q "Gentoo GPKG package (aarch64 keywords)" "$BT/env-alias.log" && grep -q "Nix NAR (aarch64-linux)" "$BT/env-alias.log"'
     ck "alias build contains only gpkg and nar" 'python3 "$ROOT/tests/validate_packages.py" --version "$VERSION" --arch aarch64 --out "$envout" --formats ebuild,nix --fake-binary "$BT/fake-darky"'
+
+    STALE_OUT="$BT/out-stale"
+    mkdir -p "$STALE_OUT"
+    printf 'stale\n' > "$STALE_OUT/darky_${VERSION}_amd64.deb"
+    printf 'stale\n' > "$STALE_OUT/darky-0.0.1-linux-x86_64.tar.gz"
+    bash "$ROOT/packaging/build-packages.sh" --arch x86_64 --binary "$BT/fake-darky" \
+        --out "$STALE_OUT" --only tarball > "$BT/stale.log" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then cat "$BT/stale.log"; fi
+    ck "builder checksums only freshly built artifacts" '[[ $rc -eq 0 ]] && python3 - "$STALE_OUT" "$VERSION" <<'"'"'PY'"'"'
+import pathlib, sys
+out = pathlib.Path(sys.argv[1]); version = sys.argv[2]
+entries = [line for line in (out / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if line.strip()]
+fresh = f"darky-{version}-linux-x86_64.tar.gz"
+assert len(entries) == 1, entries
+assert entries[0].endswith("  " + fresh), entries
+assert "darky_0.0.1" not in entries[0]
+assert f"darky_{version}_amd64.deb" not in entries[0]
+assert (out / fresh).is_file()
+PY'
 
     out="$(bash "$ROOT/packaging/build-packages.sh" --arch riscv64 --only tarball 2>&1)"; rc=$?
     ck "builder rejects unsupported architectures" '[[ $rc -ne 0 && "$out" == *"unsupported architecture"* ]]'

@@ -324,7 +324,7 @@ pub fn install_shell(state: &mut ShellState, manager: &str) -> bool {
         let saved = backup_dir.join("old-shell");
         let already_saved = fs::metadata(&saved).map(|m| m.len() > 0).unwrap_or(false);
         if !already_saved {
-            let _ = fs::write(&saved, format!("{}\n", state.old_shell));
+            let _ = app::write_atomic(&saved, &format!("{}\n", state.old_shell));
             app::info(&format!("Original shell saved: {}", state.old_shell));
         } else {
             app::info(&format!(
@@ -546,11 +546,8 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
         let first = app::lines_of(&ml4w).first().cloned().unwrap_or_default();
         let base = strip_launcher_shell(&first);
         if is_bare_name(&base) {
-            let backup = app::tmp_suffix(&ml4w, ".darky-backup");
-            if !backup.is_file() {
-                let _ = fs::copy(&ml4w, &backup);
-            }
-            if fs::write(&ml4w, format!("{base} -e {chosen}\n")).is_ok() {
+            app::backup_once(&ml4w);
+            if app::write_atomic(&ml4w, &format!("{base} -e {chosen}\n")) {
                 add_exec(&ml4w);
                 app::success(&format!("ml4w terminal launcher now starts {chosen}."));
             } else {
@@ -573,7 +570,7 @@ pub fn apply_shell_default(state: &mut ShellState) -> bool {
              \x20   exec {chosen}\n\
              fi\n"
         );
-        if fs::write(&bridge, content).is_ok() {
+        if app::write_atomic(&bridge, &content) {
             app::success(&format!("ml4w bash loader will hand over to {chosen}."));
         } else {
             app::warn(&format!("Could not write {}.", bridge.display()));
@@ -1542,6 +1539,114 @@ fn unguard_zoxide_line(line: &str) -> Option<String> {
     Some(format!("{}{}", &line[..indent_len], body))
 }
 
+fn is_migration_marker(line: &str) -> bool {
+    contains_before(line, "Migrated from ", " by Darky")
+}
+
+/// Tokenize the small shell keywords we care about, ignoring quoted text and
+/// comments so a string or comment cannot close a generated block early.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut at_boundary = true;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            at_boundary = false;
+            continue;
+        }
+        if ch == '\\' {
+            let _ = chars.next();
+            at_boundary = false;
+            continue;
+        }
+        if ch == '#' && at_boundary {
+            break;
+        }
+        let is_word =
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '=' | ':' | '/' | '.' | '$');
+        if is_word {
+            current.push(ch);
+            at_boundary = false;
+        } else {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            at_boundary = matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n' | ' ' | '\t');
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn shell_if_delta(line: &str) -> i32 {
+    let mut delta = 0;
+    for word in shell_words(line) {
+        match word.as_str() {
+            "if" => delta += 1,
+            "fi" | "end" => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn is_generated_agent_if(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix("if") else {
+        return false;
+    };
+    if !rest
+        .chars()
+        .next()
+        .map(|c| c.is_whitespace())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    line.contains("SSH_AUTH_SOCK")
+}
+
+fn remove_agent_blocks(lines: Vec<String>) -> Vec<String> {
+    let marker = "Darky — ssh/gpg agent";
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        if lines[index].contains(marker) {
+            index += 1;
+            while index < lines.len() && is_generated_agent_if(&lines[index]) {
+                let mut depth = 0i32;
+                while index < lines.len() {
+                    depth += shell_if_delta(&lines[index]);
+                    index += 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(lines[index].clone());
+        index += 1;
+    }
+    out
+}
+
 /// `remove_migrated_config`: restore migrated rc files from backup, otherwise
 /// delete the migrated block, then strip Darky's own lines.
 pub fn remove_migrated_config() -> bool {
@@ -1554,34 +1659,29 @@ pub fn remove_migrated_config() -> bool {
         if !rc.is_file() {
             continue;
         }
-        if app::file_contains(&rc, "Migrated from") {
-            found = true;
-            let backup = app::backup_path(&rc);
-            if backup.is_file() {
-                if fs::copy(&backup, &rc).is_ok() {
-                    app::success(&format!(
-                        "Restored {} from backup (migrated settings removed).",
-                        rc.display()
-                    ));
-                } else {
-                    app::warn(&format!("Could not restore {} from backup.", rc.display()));
-                }
+        let initial = app::lines_of(&rc);
+        if !initial.iter().any(|line| is_migration_marker(line)) {
+            strip_darky_shell_lines(&rc);
+            continue;
+        }
+        found = true;
+        let backup = app::backup_path(&rc);
+        if backup.is_file() {
+            if app::copy_file(&backup, &rc) {
+                let _ = fs::remove_file(&backup);
+                app::success(&format!(
+                    "Restored {} from backup (migrated settings removed).",
+                    rc.display()
+                ));
             } else {
-                let mut lines = app::lines_of(&rc);
-                lines = delete_range(
-                    lines,
-                    |line| contains_before(line, "Migrated from ", " by Darky"),
-                    |line| line.is_empty(),
-                );
-                lines = delete_range(
-                    lines,
-                    |line| line.contains("Darky — ssh/gpg agent"),
-                    |line| line == "fi",
-                );
-                app::write_lines(&rc, &lines);
-                app::success(&format!("Removed migrated block from {}.", rc.display()));
+                app::warn(&format!("Could not restore {} from backup.", rc.display()));
             }
-            let _ = fs::remove_file(&backup);
+        } else {
+            let mut lines = initial;
+            lines = delete_range(lines, is_migration_marker, |line| line.is_empty());
+            lines = remove_agent_blocks(lines);
+            app::write_lines(&rc, &lines);
+            app::success(&format!("Removed migrated block from {}.", rc.display()));
         }
         strip_darky_shell_lines(&rc);
     }
@@ -1686,7 +1786,8 @@ pub fn remove_shell(manager: &str) -> bool {
     // Undo the ml4w terminal launcher override.
     let ml4w = app::home().join(".config/ml4w/settings/terminal.sh");
     let ml4w_backup = app::tmp_suffix(&ml4w, ".darky-backup");
-    if ml4w_backup.is_file() && fs::rename(&ml4w_backup, &ml4w).is_ok() {
+    if ml4w_backup.is_file() && app::copy_file(&ml4w_backup, &ml4w) {
+        let _ = fs::remove_file(&ml4w_backup);
         add_exec(&ml4w);
         app::success("ml4w terminal launcher restored.");
     }

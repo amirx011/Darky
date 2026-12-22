@@ -1702,8 +1702,17 @@ impl<'a> FrameBuilder<'a> {
         let cursor_color = term.theme_cursor();
         let (sel_bg, sel_fg) = selection_colors(self.theme);
 
-        // Inline graphics placements.
-        let mut placements: Vec<_> = term.graphics.placements.iter().collect();
+        // Inline graphics placements (current screen only).
+        let on_alt = term.is_alt_screen();
+        let oldest = term
+            .scrolled_lines
+            .saturating_sub(term.scrollback_len() as u64);
+        let mut placements: Vec<_> = term
+            .graphics
+            .placements
+            .iter()
+            .filter(|p| p.alt_screen == on_alt && (p.alt_screen || p.abs_row >= oldest))
+            .collect();
         placements.sort_by_key(|p| p.z_index);
         for placement in placements {
             let Some(image) = term.graphics.images.get(&placement.image_id) else {

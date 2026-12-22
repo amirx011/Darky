@@ -41,14 +41,18 @@ install -m 644 "$HERE/darky.png" "$ICON_DIR/512x512/apps/darky.png"
 install -m 644 "$HERE/darky-128.png" "$ICON_DIR/128x128/apps/darky.png"
 template="$(<"$HERE/darky.desktop")"
 exec_arg="$(quote_desktop_exec "$DEST/darky")"
+desktop_tmp="$(mktemp "$APPS/.darky.desktop.XXXXXX")"
+trap 'rm -f -- "$desktop_tmp"' EXIT
 printf '%s\n' "$template" | while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
         "Exec=@EXEC@") printf 'Exec=%s\n' "$exec_arg" ;;
         "TryExec=@EXEC@") printf 'TryExec=%s\n' "$DEST/darky" ;;
         *) printf '%s\n' "$line" ;;
     esac
-done > "$APPS/darky.desktop"
-chmod 644 "$APPS/darky.desktop"
+done > "$desktop_tmp"
+chmod 644 "$desktop_tmp"
+mv -f -- "$desktop_tmp" "$APPS/darky.desktop"
+desktop_tmp=""
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APPS" >/dev/null 2>&1 || true

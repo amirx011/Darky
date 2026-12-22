@@ -101,6 +101,9 @@ impl Parser {
                 0x20..=0x2f => {
                     if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
                         self.intermediates.push(byte);
+                    } else {
+                        self.clear_sequence();
+                        self.state = State::CsiIgnore;
                     }
                 }
                 0x30..=0x7e => {
@@ -193,6 +196,7 @@ impl Parser {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
+                0x7f => {}
                 0x1b => {
                     self.clear_sequence();
                     self.state = State::Escape;
@@ -221,6 +225,7 @@ impl Parser {
                     self.clear_sequence();
                     self.state = State::Ground;
                 }
+                0x7f => {}
                 0x1b => {
                     self.clear_sequence();
                     self.state = State::Escape;
@@ -475,14 +480,18 @@ impl Parser {
             b' '..=b'/' => {
                 if self.intermediates.len() < MAX_CSI_INTERMEDIATES {
                     self.intermediates.push(byte);
+                    self.state = State::EscapeIntermediate;
+                } else {
+                    self.clear_sequence();
+                    self.state = State::CsiIgnore;
                 }
-                self.state = State::EscapeIntermediate;
             }
             b'0'..=b'~' => {
                 term.esc_dispatch(&[], byte);
                 self.clear_sequence();
                 self.state = State::Ground;
             }
+            0x7f => {}
             0x1b => {
                 self.clear_sequence();
                 self.state = State::Escape;

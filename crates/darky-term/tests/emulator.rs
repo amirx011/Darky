@@ -1039,7 +1039,7 @@ fn inline_placements_are_capped_oldest_first() {
     let original_y = t.graphics.placements[0].cell_y;
     t.feed(b"\x1b[4;1H");
     for _ in 0..1025 {
-        t.feed(b"\x1b_Ga=p,i=1,c=1,r=1\x1b\\");
+        t.feed(b"\x1b_Ga=p,i=1,c=1,r=1,C=1\x1b\\");
     }
     assert_eq!(t.graphics.placements.len(), 1024);
     assert!(t.graphics.placements.iter().all(|p| p.cell_y != original_y));
@@ -1506,4 +1506,274 @@ fn restore_cursor_without_saved_state_resets_charset_and_origin() {
     t.feed(b"\x1b[3;1H\x1b[?6h\x1b(0\x1b8q");
     assert_eq!(t.cursor_position(), (1, 0));
     assert_eq!(row_text(&t, 0), "q");
+}
+
+#[test]
+fn charsets_g0_and_g1_are_independent() {
+    let mut t = Terminal::new(8, 2, 10);
+    // G0 is graphics, G1 is still ASCII: SO must print plain ASCII.
+    t.feed(b"\x1b(0\x0eq");
+    assert_eq!(row_text(&t, 0), "q");
+    // SI selects G0 again, which still maps 'q' to a line-drawing glyph.
+    t.feed(b"\x0fq");
+    assert_eq!(row_text(&t, 0), "q\u{2500}");
+
+    let mut t = Terminal::new(8, 2, 10);
+    // Designating G1 as graphics leaves G0 ASCII.
+    t.feed(b"\x1b)0\x0eq\x0fq");
+    assert_eq!(row_text(&t, 0), "\u{2500}q");
+}
+
+#[test]
+fn del_inside_escape_and_csi_sequences_is_ignored() {
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b[31\x7f;1mX");
+    let cell = &t.lines()[0].cells[0];
+    assert_eq!(cell.ch, 'X');
+    assert_eq!(cell.fg, Color::Indexed(1));
+    assert!(cell.attrs.bold);
+
+    let mut t = Terminal::new(8, 2, 10);
+    t.feed(b"\x1b\x7f[32mY");
+    let cell = &t.lines()[0].cells[0];
+    assert_eq!(cell.ch, 'Y');
+    assert_eq!(cell.fg, Color::Indexed(2));
+}
+
+#[test]
+fn osc133_on_alt_screen_does_not_leak_to_primary() {
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b[?1049h\x1b]133;A\x07\x1b]133;C\x07\x1b[?1049l");
+    assert!(t.prompt_markers.is_empty());
+    assert!(t.shell_marks().is_empty());
+}
+
+#[test]
+fn hyperlink_pruning_keeps_saved_cursor_link() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"\x1b]8;;https://saved.example\x1b\\\x1b7\x1b]8;;\x1b\\");
+    for i in 0..4096u32 {
+        t.feed(format!("\x1b]8;;https://example.com/{i}\x1b\\\x1b]8;;\x1b\\").as_bytes());
+    }
+    assert!(t.hyperlinks.len() <= 2, "len={}", t.hyperlinks.len());
+    t.feed(b"\x1b8Z");
+    let id = t.lines()[0].cells[0]
+        .hyperlink
+        .expect("restored cursor keeps its hyperlink");
+    assert_eq!(
+        t.hyperlinks.get(&id).map(String::as_str),
+        Some("https://saved.example")
+    );
+}
+
+#[test]
+fn scrollback_trim_prunes_stale_placements_and_markers() {
+    let mut t = Terminal::new(10, 2, 2);
+    t.feed(b"\x1b]133;A\x07");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.prompt_markers, vec![0]);
+    t.feed(b"x\r\n1\r\n2\r\n3\r\n4");
+    let oldest = t.scrolled_lines.saturating_sub(t.scrollback_len() as u64);
+    assert!(oldest > 0);
+    assert!(t.graphics.placements.is_empty());
+    assert!(t.prompt_markers.iter().all(|&m| m >= oldest));
+    assert!(t.shell_marks().iter().all(|(_, m)| *m >= oldest));
+}
+
+#[test]
+fn resize_resizes_scrollback_and_preserves_alt_placement_row() {
+    let mut t = Terminal::new(8, 4, 10);
+    t.feed(b"11111111\r\n22222222\r\n33333333\r\n44444444\r\n55555555");
+    assert!(t.scrollback_len() >= 1);
+    t.resize(4, 4);
+    for i in 0..t.scrollback_len() {
+        let line = t.view_line(i, t.max_scroll_offset()).unwrap();
+        assert_eq!(line.cells.len(), 4);
+    }
+
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4");
+    t.feed(b"\x1b[?1049h\x1b[3;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    let placement = &t.graphics.placements[0];
+    assert!(placement.alt_screen);
+    let row_before = placement.abs_row - t.scrolled_lines;
+    t.resize(10, 2);
+    assert_eq!(t.scrolled_lines, 2);
+    let placement = &t.graphics.placements[0];
+    assert_eq!(placement.abs_row - t.scrolled_lines, row_before);
+    t.resize(10, 4);
+    assert_eq!(t.scrolled_lines, 0);
+    let placement = &t.graphics.placements[0];
+    assert_eq!(placement.abs_row - t.scrolled_lines, row_before);
+}
+
+#[test]
+fn origin_mode_cha_vpa_and_inline_cursor_move_once() {
+    let mut t = Terminal::new(10, 5, 10);
+    t.feed(b"\x1b[2;4r\x1b[?69h\x1b[3;8s\x1b[?6h");
+    assert_eq!(t.cursor_position(), (2, 1));
+    // CHA is relative to the left margin but must keep the absolute row.
+    t.feed(b"\x1b[5G");
+    assert_eq!(t.cursor_position(), (6, 1));
+    // VPA is relative to scroll top but must keep the absolute column.
+    t.feed(b"\x1b[2d");
+    assert_eq!(t.cursor_position(), (6, 2));
+    // Inline graphics cursor advancement is already an absolute cell.
+    t.feed(b"\x1b[1;2H");
+    assert_eq!(t.cursor_position(), (3, 1));
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=7,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.cursor_position(), (4, 1));
+}
+
+#[test]
+fn overlong_escape_intermediates_are_ignored() {
+    let mut t = Terminal::new(6, 2, 10);
+    t.feed(b"A");
+    let mut seq = b"\x1b#".to_vec();
+    seq.extend(std::iter::repeat_n(b'*', 16));
+    seq.push(b'8');
+    t.feed(&seq);
+    // The malformed DECALN must not fill the screen with 'E'. The parser
+    // ignores through the next final byte, so B terminates the ignored
+    // sequence and C prints normally.
+    assert_eq!(row_text(&t, 0), "A");
+    t.feed(b"BC");
+    assert_eq!(row_text(&t, 0), "AC");
+}
+
+#[test]
+fn disabling_autowrap_does_not_wrap_pending_character() {
+    let mut t = Terminal::new(4, 1, 10);
+    t.feed(b"abcd");
+    assert_eq!(t.cursor_position(), (3, 0));
+    t.feed(b"\x1b[?7l");
+    t.feed(b"e");
+    assert_eq!(row_text(&t, 0), "abce");
+    assert_eq!(t.cursor_position(), (3, 0));
+    assert_eq!(t.scrollback_len(), 0);
+}
+
+#[test]
+fn alt_screen_placements_are_isolated_from_primary_and_leave() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+    t.feed(b"\x1b[?1049h\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 2);
+    // ED2 on the alt screen must leave the primary placement alone.
+    t.feed(b"\x1b[2J");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+    // A new alt placement disappears on leave and re-entry.
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 2);
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.graphics.placements.len(), 1);
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(t.graphics.placements.iter().all(|p| !p.alt_screen));
+}
+
+#[test]
+fn alt_screen_placement_eviction_and_delete_do_not_touch_primary() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,p=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    t.feed(b"\x1b[?1049h");
+    for id in 2..=1025u32 {
+        let seq = format!("\x1b_Ga=p,i=1,p={id},c=1,r=1,q=1\x1b\\");
+        t.feed(seq.as_bytes());
+    }
+    assert_eq!(t.graphics.placements.len(), 1025);
+    assert!(t
+        .graphics
+        .placements
+        .iter()
+        .any(|p| p.placement_id == 1 && !p.alt_screen));
+    // Delete commands on alt affect only the alt screen.
+    t.feed(b"\x1b_Ga=d,d=p,p=2,q=1\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1024);
+    assert!(t.graphics.placements.iter().all(|p| p.placement_id != 2));
+    t.feed(b"\x1b_Ga=d,d=I,i=1,q=1\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert!(t.graphics.images.contains_key(&1));
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].placement_id, 1);
+    assert!(!t.graphics.placements[0].alt_screen);
+}
+
+#[test]
+fn inline_graphics_responses_obey_terminal_cap() {
+    let mut t = Terminal::new(10, 4, 10);
+    for _ in 0..5000 {
+        t.feed(b"\x1b_Ga=q,i=1;\x1b\\");
+    }
+    let replies = t.take_responses();
+    assert!(!replies.is_empty());
+    assert!(replies.len() <= 64 * 1024, "len={}", replies.len());
+    // Replies are still delivered normally when under the cap.
+    t.feed(b"\x1b_Ga=q,i=1,q=0;\x1b\\");
+    assert_eq!(t.take_responses(), b"\x1b_Gi=1;OK\x1b\\");
+}
+
+#[test]
+fn combining_mark_marks_target_row_dirty() {
+    let mut t = Terminal::new(4, 2, 10);
+    t.feed("a".as_bytes());
+    t.clear_dirty();
+    t.feed("\u{0301}".as_bytes());
+    assert!(t.dirty);
+    assert!(t.dirty_rows[0]);
+    assert!(!t.dirty_rows[1]);
+    assert_eq!(t.lines()[0].cells[0].text(), "a\u{0301}");
+}
+
+#[test]
+fn malformed_osc4_pairs_do_not_desync_indices() {
+    let mut t = Terminal::new(8, 2, 10);
+    let original = t.palette_color(1);
+    t.feed(b"\x1b]4;bad;1;rgb:ff/00/00\x1b\\");
+    assert_eq!(t.palette_color(1), original);
+    t.feed(b"\x1b]4;bad;1;2;rgb:ff/00/00\x1b\\");
+    assert_eq!(t.palette_color(2), [255, 0, 0]);
+    assert_eq!(t.palette_color(1), original);
+}
+
+#[test]
+fn alt_screen_preserves_primary_scroll_offset() {
+    let mut t = Terminal::new(4, 2, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5");
+    assert!(t.scrollback_len() >= 2);
+    t.scroll_offset = 1;
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(t.scroll_offset, 0);
+    t.feed(b"alt");
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.scroll_offset, 1);
+}
+
+#[test]
+fn decslrm_under_origin_mode_keeps_cursor_in_scroll_region() {
+    let mut t = Terminal::new(10, 5, 10);
+    t.feed(b"\x1b[2;4r\x1b[?6h\x1b[?69h\x1b[3;8s");
+    assert_eq!(t.cursor_position(), (2, 1));
+}
+
+#[test]
+fn il_and_dl_outside_scroll_region_leave_cursor_unchanged() {
+    let mut t = Terminal::new(6, 4, 10);
+    t.feed(b"\x1b[2;3r\x1b[4;3H");
+    assert_eq!(t.cursor_position(), (2, 3));
+    t.feed(b"\x1b[2L");
+    assert_eq!(t.cursor_position(), (2, 3));
+    t.feed(b"\x1b[2M");
+    assert_eq!(t.cursor_position(), (2, 3));
+    // Above the scrolling region as well.
+    t.feed(b"\x1b[1;3H\x1b[L");
+    assert_eq!(t.cursor_position(), (2, 0));
+    t.feed(b"\x1b[M");
+    assert_eq!(t.cursor_position(), (2, 0));
 }

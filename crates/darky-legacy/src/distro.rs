@@ -651,6 +651,37 @@ pub fn uninstall_pkg_name(manager: &str, pkg: &str) -> String {
     pkg.to_string()
 }
 
+/// `xbps-query -l` lines look like `ii  pkg-1.2.3_1  description`. Strip
+/// the `-version_revision` suffix (a package name can contain `-`).
+fn xbps_package_name(spec: &str) -> &str {
+    match spec.rsplit_once('-') {
+        Some((name, version))
+            if !name.is_empty()
+                && version
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false) =>
+        {
+            name
+        }
+        _ => spec,
+    }
+}
+
+fn xbps_lists_installed(output: &str, pkg: &str) -> bool {
+    output.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("ii") {
+            return false;
+        }
+        fields
+            .next()
+            .map(|spec| xbps_package_name(spec) == pkg)
+            .unwrap_or(false)
+    })
+}
+
 /// Check whether a package is installed using the distro's query tool.
 pub fn pkg_installed(manager: &str, pkg: &str) -> bool {
     let pkg = uninstall_pkg_name(manager, pkg);
@@ -672,12 +703,7 @@ pub fn pkg_installed(manager: &str, pkg: &str) -> bool {
             let Some(out) = app::output("xbps-query", &["-l"]) else {
                 return false;
             };
-            String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                line.split_whitespace()
-                    .nth(1)
-                    .map(|name| name == p)
-                    .unwrap_or(false)
-            })
+            xbps_lists_installed(&String::from_utf8_lossy(&out.stdout), p)
         }
         "emerge" => {
             if Path::new("/var/db/pkg").join(&pkg).is_dir() {

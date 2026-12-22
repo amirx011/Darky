@@ -274,6 +274,10 @@ rm -rf "$WORK"
 mkdir -p "$OUT" "$WORK/stage"
 
 STAGE="$WORK/stage"
+BUILT_ARTIFACTS=()
+artifact() {
+    BUILT_ARTIFACTS+=("$(basename "$1")")
+}
 log "Staging Darky $VERSION for $ARCH desktop assets"
 install -Dm755 "$BIN" "$STAGE/usr/bin/darky"
 install -Dm644 "$ROOT/README.md" "$STAGE/usr/share/doc/darky/README.md"
@@ -323,6 +327,7 @@ if wants deb; then
     (cd "$root" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
     dpkg-deb --root-owner-group -Zxz --build "$root" \
         "$OUT/darky_${VERSION}_${DEB_ARCH}.deb" >/dev/null
+    artifact "$OUT/darky_${VERSION}_${DEB_ARCH}.deb"
 fi
 
 if wants rpm; then
@@ -343,6 +348,7 @@ if wants rpm; then
     rpm_file="$(find "$WORK/rpm/RPMS" -name 'darky-*.rpm' | head -n1)"
     [ -n "$rpm_file" ] || { echo "RPM build produced no output" >&2; exit 1; }
     cp "$rpm_file" "$OUT/darky-${VERSION}-1.${RPM_ARCH}.rpm"
+    artifact "$OUT/darky-${VERSION}-1.${RPM_ARCH}.rpm"
 fi
 
 if wants arch; then
@@ -387,6 +393,7 @@ EOF
         bsdtar --zstd -cf "$OUT/darky-${VERSION}-1-${ARCH_PKG_ARCH}.pkg.tar.zst" \
             --uid 0 --gid 0 --uname root --gname root .PKGINFO .MTREE usr
     )
+    artifact "$OUT/darky-${VERSION}-1-${ARCH_PKG_ARCH}.pkg.tar.zst"
 fi
 
 if wants tarball; then
@@ -403,6 +410,7 @@ if wants tarball; then
     install -m 644 "$ROOT/README.md" "$ROOT/LICENSE" "$tarball/"
     tar -C "$WORK/tarball" --owner=0 --group=0 --numeric-owner \
         -czf "$OUT/darky-${VERSION}-linux-${ARCH}.tar.gz" "darky-${VERSION}"
+    artifact "$OUT/darky-${VERSION}-linux-${ARCH}.tar.gz"
 fi
 
 if wants appimage; then
@@ -484,12 +492,14 @@ EOF
         cat "$WORK/appimage/build.log" >&2
         exit 1
     fi
+    artifact "$OUT/Darky-${VERSION}-${APPIMAGE_ARCH}.AppImage"
 fi
 
 run_writer() {
     python3 "$ROOT/packaging/package-writers.py" "$1" \
         --stage "$STAGE" --version "$VERSION" --arch "$ARCH" \
         --out "$2" --timestamp "$BUILD_EPOCH"
+    artifact "$2"
 }
 
 if wants apk; then
@@ -517,17 +527,12 @@ if wants nix; then
     run_writer nar "$OUT/darky-${VERSION}-${NIX_SYSTEM}.nar"
 fi
 
-if command -v sha256sum >/dev/null 2>&1; then
+if command -v sha256sum >/dev/null 2>&1 && [ "${#BUILT_ARTIFACTS[@]}" -gt 0 ]; then
     (
         cd "$OUT"
-        shopt -s nullglob
-        files=(darky_*.deb darky-*.rpm darky-*.pkg.tar.zst Darky-*.AppImage \
-            darky-*-linux-*.tar.gz darky-*-r0.*.apk darky-*_1.*.xbps \
-            darky-*-1-1-*.eopkg darky-*-1.gpkg.tar darky-*-*.nar)
-        if [ "${#files[@]}" -gt 0 ]; then
-            mapfile -t files < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
-            sha256sum "${files[@]}" > SHA256SUMS
-        fi
+        mapfile -t files < <(printf '%s\n' "${BUILT_ARTIFACTS[@]}" | LC_ALL=C sort -u)
+        sha256sum "${files[@]}" > "$WORK/SHA256SUMS"
+        mv -f "$WORK/SHA256SUMS" "$OUT/SHA256SUMS"
     )
 fi
 

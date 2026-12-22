@@ -6,6 +6,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CYAN: &str = "\x1b[0;36m";
 pub const GREEN: &str = "\x1b[0;32m";
@@ -341,7 +343,7 @@ pub fn backup_once(path: &Path) {
     if backup.exists() {
         return;
     }
-    let _ = fs::copy(path, backup);
+    let _ = copy_file(path, &backup);
 }
 
 pub fn backup_path(path: &Path) -> PathBuf {
@@ -356,21 +358,67 @@ pub fn tmp_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-pub fn write_atomic(path: &Path, content: &str) -> bool {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && fs::create_dir_all(parent).is_err() {
-            return false;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    tmp_suffix(
+        target,
+        &format!(".{}.{}.{}.darky-tmp", std::process::id(), nanos, seq),
+    )
+}
+
+/// Follow a final symlink (including a chain) so atomic replacements write the
+/// target instead of unlinking the link. Parent-directory symlinks are left to
+/// the kernel.
+fn resolve_write_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&current) {
+                Ok(link) if link.is_absolute() => current = link,
+                Ok(link) => {
+                    let parent = current.parent().unwrap_or_else(|| Path::new("."));
+                    current = parent.join(link);
+                }
+                Err(_) => break,
+            },
+            _ => break,
         }
     }
-    let mode = fs::metadata(path)
+    current
+}
+
+fn ensure_parent_dir(path: &Path) -> bool {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => fs::create_dir_all(parent).is_ok(),
+        _ => true,
+    }
+}
+
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+pub fn write_atomic(path: &Path, content: &str) -> bool {
+    let target = resolve_write_target(path);
+    if !ensure_parent_dir(&target) {
+        return false;
+    }
+    let mode = fs::metadata(&target)
         .map(|m| m.mode() & 0o777)
         .unwrap_or(0o600);
     let mut attempts = 0u32;
     let tmp = loop {
-        let candidate = tmp_suffix(
-            path,
-            &format!(".{}.{}.darky-tmp", std::process::id(), attempts),
-        );
+        let candidate = unique_temp_path(&target);
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -394,23 +442,57 @@ pub fn write_atomic(path: &Path, content: &str) -> bool {
             Err(_) => return false,
         }
     };
-    if fs::rename(&tmp, path).is_err() {
+    if fs::rename(&tmp, &target).is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    sync_parent_dir(&target);
     true
 }
 
 pub fn copy_file(src: &Path, dest: &Path) -> bool {
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
+    let target = resolve_write_target(dest);
+    if !ensure_parent_dir(&target) {
+        return false;
     }
-    fs::copy(src, dest).is_ok()
+    let Ok(meta) = fs::metadata(src) else {
+        return false;
+    };
+    let mut attempts = 0u32;
+    let tmp = loop {
+        let candidate = unique_temp_path(&target);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut out) => {
+                let copy_result = (|| -> io::Result<()> {
+                    let mut input = fs::File::open(src)?;
+                    io::copy(&mut input, &mut out)?;
+                    out.sync_all()?;
+                    fs::set_permissions(&candidate, meta.permissions())?;
+                    Ok(())
+                })();
+                if copy_result.is_err() {
+                    let _ = fs::remove_file(&candidate);
+                    return false;
+                }
+                break candidate;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(_) => return false,
+        }
+    };
+    if fs::rename(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    sync_parent_dir(&target);
+    true
 }
 
 pub fn darky_glob(dir: &Path, suffix: &str) -> Vec<PathBuf> {

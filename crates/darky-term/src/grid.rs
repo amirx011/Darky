@@ -47,7 +47,9 @@ pub struct SavedCursor {
     pub pen: Pen,
     pub wrap_next: bool,
     pub origin_mode: bool,
-    pub charset: usize,
+    pub charset_g0: usize,
+    pub charset_g1: usize,
+    pub active_charset: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -61,8 +63,11 @@ pub struct Screen {
     pub scroll_bottom: usize,
     pub saved_cursor: Option<SavedCursor>,
     pub origin_mode: bool,
-    /// G0/G1 charset slot: 0 = ASCII, 1 = DEC special graphics.
-    pub charset: usize,
+    /// G0/G1 charset slots: 0 = ASCII, 1 = DEC special graphics.
+    pub charset_g0: usize,
+    pub charset_g1: usize,
+    /// Currently selected GL slot: 0 = G0, 1 = G1.
+    pub active_charset: usize,
 }
 
 impl Screen {
@@ -77,7 +82,9 @@ impl Screen {
             scroll_bottom: rows.saturating_sub(1),
             saved_cursor: None,
             origin_mode: false,
-            charset: 0,
+            charset_g0: 0,
+            charset_g1: 0,
+            active_charset: 0,
         }
     }
 

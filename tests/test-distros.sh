@@ -117,6 +117,14 @@ ck "gentoo fastfetch atom" '[[ "$("$BIN" __pkg-name emerge fastfetch)" == app-mi
 ck "gentoo starship atom" '[[ "$("$BIN" __pkg-name emerge starship)" == app-misc/starship ]]'
 ck "gentoo font atom" '[[ "$("$BIN" __pkg-name emerge jetbrains-mono-fonts-all)" == media-fonts/jetbrains-mono ]]'
 
+# Void xbps-query -l output uses "ii pkg-version_rev description" lines.
+newhome xbps-installed
+ck "xbps installed package parsed from -l" 'FAKE_XBPS_LIST="ii  starship-1.21.2_1  The minimal, blazing-fast prompt" "$BIN" __pkg-installed xbps starship >/dev/null 2>&1'
+ck "xbps installed hyphenated package parsed" 'FAKE_XBPS_LIST="ii  jetbrains-mono-2.304_1  Font" "$BIN" __pkg-installed xbps jetbrains-mono >/dev/null 2>&1'
+ck "xbps only lines with ii count as installed" '! FAKE_XBPS_LIST="un  starship-1.21.2_1  removed" "$BIN" __pkg-installed xbps starship >/dev/null 2>&1'
+ck "xbps exact package name is required" '! FAKE_XBPS_LIST="ii  starship-git-1.0_1  git build" "$BIN" __pkg-installed xbps starship >/dev/null 2>&1'
+ck "xbps query uses package manager list" 'grep -q "^xbps-query -l$" "$DARKY_TEST_LOG"'
+
 # ── uninstall mirror: detection + removal dispatch ──
 while IFS=$'\t' read -r name fixture pm expected; do
     [ -n "$name" ] || continue

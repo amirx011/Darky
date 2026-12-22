@@ -1,2 +1,3 @@
 #!/usr/bin/env bash
+echo "blackbox-terminal $*" >> "${DARKY_TEST_LOG:-/dev/null}"
 exit 0

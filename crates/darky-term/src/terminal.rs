@@ -106,6 +106,8 @@ pub struct Terminal {
     alt_active: bool,
     scrollback: Scrollback,
     pub scroll_offset: usize,
+    /// Primary-screen scroll offset saved while the alternate screen is active.
+    saved_scroll_offset: usize,
     /// Total lines ever pushed to the scrollback (used to pin the viewport
     /// and inline graphics placements while output keeps arriving).
     pub scrolled_lines: u64,
@@ -193,6 +195,7 @@ impl Terminal {
             alt_active: false,
             scrollback: Scrollback::new(scrollback_limit),
             scroll_offset: 0,
+            saved_scroll_offset: 0,
             scrolled_lines: 0,
             cell_px: (0, 0),
             screen_px: (0, 0),
@@ -279,6 +282,7 @@ impl Terminal {
         // active pen (which would paint bold/colours/hyperlinks onto them).
         let pen = Pen::default();
         let old_rows = self.rows;
+        let old_scrolled = self.scrolled_lines;
         // Keep the primary screen's rows and scrollback consistent even while
         // the alternate screen is active; otherwise resizing in an alt-screen
         // app silently loses primary lines or fails to pull history back.
@@ -318,12 +322,45 @@ impl Terminal {
         self.rows = rows;
         self.left_margin = 0;
         self.right_margin = cols;
+        for line in &mut self.scrollback.lines {
+            line.resize(cols, &pen);
+        }
         self.primary.resize(cols, rows, &pen);
         self.alt.resize(cols, rows, &pen);
+        // Alternate-screen placements use page-relative anchors expressed as
+        // `scrolled_lines + row`; keep them on the same visual row when the
+        // resize pushed primary lines into or pulled them out of history.
+        let delta = self.scrolled_lines as i64 - old_scrolled as i64;
+        if delta != 0 {
+            for placement in &mut self.graphics.placements {
+                if placement.alt_screen {
+                    placement.abs_row = if delta > 0 {
+                        placement.abs_row.saturating_add(delta as u64)
+                    } else {
+                        placement.abs_row.saturating_sub((-delta) as u64)
+                    };
+                }
+            }
+        }
+        self.prune_history_metadata();
         self.tab_stops = (0..cols).map(|i| i % 8 == 0).collect();
         self.dirty_rows = vec![true; rows];
         self.dirty = true;
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
+    /// Drop metadata anchored to history lines that have been trimmed out of
+    /// the scrollback. Alternate-screen placements are page-relative and are
+    /// kept until their screen is left.
+    fn prune_history_metadata(&mut self) {
+        let oldest = self
+            .scrolled_lines
+            .saturating_sub(self.scrollback.len() as u64);
+        self.graphics
+            .placements
+            .retain(|p| p.alt_screen || p.abs_row >= oldest);
+        self.prompt_markers.retain(|&m| m >= oldest);
+        self.shell_marks.retain(|(_, m)| *m >= oldest);
     }
 
     pub fn lines(&self) -> &[Line] {
@@ -706,7 +743,13 @@ impl Terminal {
     }
 
     fn translate_charset(&self, ch: char) -> char {
-        if self.active_screen().charset == 1 {
+        let screen = self.active_screen();
+        let slot = if screen.active_charset == 1 {
+            screen.charset_g1
+        } else {
+            screen.charset_g0
+        };
+        if slot == 1 {
             match ch {
                 '`' => '◆',
                 'a' => '▒',
@@ -768,16 +811,26 @@ impl Terminal {
             };
             (tx, y)
         };
-        let screen = self.active_screen_mut();
-        if let Some(line) = screen.lines.get_mut(y) {
-            if let Some(cell) = line.cells.get_mut(target_x) {
+        let changed = {
+            let screen = self.active_screen_mut();
+            if let Some(cell) = screen
+                .lines
+                .get_mut(y)
+                .and_then(|line| line.cells.get_mut(target_x))
+            {
                 cell.append_extra(ch);
+                true
+            } else {
+                false
             }
+        };
+        if changed {
+            self.mark_row(y);
         }
     }
 
     fn wrap_pending(&self, _width: usize) -> bool {
-        self.active_screen().wrap_next
+        self.auto_wrap && self.active_screen().wrap_next
     }
 
     fn do_wrap(&mut self) {
@@ -876,6 +929,7 @@ impl Terminal {
                     self.scrolled_lines += 1;
                     self.primary.lines.insert(bottom, Line::new(cols, &pen));
                 }
+                self.prune_history_metadata();
             } else {
                 scroll_region_up(
                     &mut self.primary.lines,
@@ -945,11 +999,12 @@ impl Terminal {
                 s.wrap_next = false;
             }
             0x0e => {
-                // SO: select G1 charset (we only track G0/G1 as a single slot).
-                self.active_screen_mut().charset = 1;
+                // SO: select G1 as the active GL charset.
+                self.active_screen_mut().active_charset = 1;
             }
             0x0f => {
-                self.active_screen_mut().charset = 0;
+                // SI: select G0 as the active GL charset.
+                self.active_screen_mut().active_charset = 0;
             }
             0x18 | 0x1a => {}
             _ => {}
@@ -1017,15 +1072,61 @@ impl Terminal {
         }
         if origin {
             y = (y + top).min(bottom);
-        }
-        if y < top || y > bottom {
-            y = if origin { top } else { y.min(rows - 1) };
+            if y < top {
+                y = top;
+            }
         }
         let s = self.active_screen_mut();
         s.cursor_x = x;
         s.cursor_y = y;
         s.wrap_next = false;
-        let _ = &mut x;
+    }
+
+    /// Absolute cursor placement used by protocols that already computed a
+    /// viewport cell (inline graphics cursor advancement).
+    fn set_cursor_absolute(&mut self, x: usize, y: usize) {
+        let x = x.min(self.cols - 1);
+        let y = y.min(self.rows - 1);
+        let s = self.active_screen_mut();
+        s.cursor_x = x;
+        s.cursor_y = y;
+        s.wrap_next = false;
+    }
+
+    /// CHA/HPA: move to a 1-based column without changing the absolute row.
+    fn set_cursor_column(&mut self, col: usize) {
+        let cols = self.cols;
+        let origin = self.active_screen().origin_mode;
+        let (left_m, right_m) = self.horizontal_margins();
+        let mut x = col.min(cols - 1);
+        if self.slrm_enabled {
+            if origin {
+                x = x.saturating_add(left_m).min(right_m.saturating_sub(1));
+            } else {
+                x = x.clamp(left_m, right_m.saturating_sub(1));
+            }
+        }
+        let s = self.active_screen_mut();
+        s.cursor_x = x;
+        s.wrap_next = false;
+    }
+
+    /// VPA: move to a 1-based row without changing the absolute column.
+    fn set_cursor_row(&mut self, row: usize) {
+        let rows = self.rows;
+        let origin = self.active_screen().origin_mode;
+        let top = self.active_screen().scroll_top;
+        let bottom = self.active_screen().scroll_bottom.min(rows - 1);
+        let mut y = row.min(rows - 1);
+        if origin {
+            y = y.saturating_add(top).min(bottom);
+            if y < top {
+                y = top;
+            }
+        }
+        let s = self.active_screen_mut();
+        s.cursor_y = y;
+        s.wrap_next = false;
     }
 
     fn move_cursor_rel(&mut self, dx: i32, dy: i32) {
@@ -1061,7 +1162,9 @@ impl Terminal {
             pen: s.pen,
             wrap_next: s.wrap_next,
             origin_mode: s.origin_mode,
-            charset: s.charset,
+            charset_g0: s.charset_g0,
+            charset_g1: s.charset_g1,
+            active_charset: s.active_charset,
         });
     }
 
@@ -1076,14 +1179,18 @@ impl Terminal {
             s.pen = saved.pen;
             s.wrap_next = saved.wrap_next;
             s.origin_mode = saved.origin_mode;
-            s.charset = saved.charset;
+            s.charset_g0 = saved.charset_g0;
+            s.charset_g1 = saved.charset_g1;
+            s.active_charset = saved.active_charset;
         } else {
             s.cursor_x = 0;
             s.cursor_y = 0;
             s.pen = Pen::default();
             s.wrap_next = false;
             s.origin_mode = false;
-            s.charset = 0;
+            s.charset_g0 = 0;
+            s.charset_g1 = 0;
+            s.active_charset = 0;
         }
     }
 
@@ -1152,9 +1259,17 @@ impl Terminal {
                 for row in 0..rows {
                     self.erase_cells(row, 0, cols);
                 }
-                self.graphics
-                    .placements
-                    .retain(|p| p.abs_row < self.scrolled_lines);
+                let alt = self.alt_active;
+                let oldest = self.scrolled_lines;
+                self.graphics.placements.retain(|p| {
+                    if p.alt_screen != alt {
+                        true
+                    } else if alt {
+                        false
+                    } else {
+                        p.abs_row < oldest
+                    }
+                });
             }
             3 => {
                 // ED 3 erases saved scrollback only; the visible screen (and
@@ -1198,6 +1313,8 @@ impl Terminal {
             if save_cursor {
                 self.save_cursor();
             }
+            self.saved_scroll_offset = self.scroll_offset;
+            self.scroll_offset = 0;
             self.alt_active = true;
             let pen = Pen::default();
             if clear {
@@ -1219,6 +1336,9 @@ impl Terminal {
             self.alt.cursor_x = 0;
             self.alt.cursor_y = 0;
         }
+        if clear {
+            self.graphics.placements.retain(|p| !p.alt_screen);
+        }
         self.dirty = true;
         self.dirty_rows.fill(true);
     }
@@ -1229,7 +1349,9 @@ impl Terminal {
             if restore_cursor {
                 self.restore_cursor();
             }
-            self.scroll_offset = 0;
+            self.graphics.placements.retain(|p| !p.alt_screen);
+            self.scroll_offset = self.saved_scroll_offset.min(self.scrollback.len());
+            self.saved_scroll_offset = 0;
             self.dirty = true;
             self.dirty_rows.fill(true);
         }
@@ -1273,6 +1395,7 @@ impl Terminal {
         self.last_printed = None;
         self.alt_active = false;
         self.scroll_offset_clear();
+        self.saved_scroll_offset = 0;
         self.auto_wrap = true;
         self.insert_mode = false;
         self.newline_mode = false;
@@ -1329,9 +1452,13 @@ impl Terminal {
         self.primary.pen = pen;
         self.alt.pen = pen;
         self.primary.origin_mode = false;
-        self.primary.charset = 0;
+        self.primary.charset_g0 = 0;
+        self.primary.charset_g1 = 0;
+        self.primary.active_charset = 0;
         self.alt.origin_mode = false;
-        self.alt.charset = 0;
+        self.alt.charset_g0 = 0;
+        self.alt.charset_g1 = 0;
+        self.alt.active_charset = 0;
         self.active_screen_mut().scroll_top = 0;
         self.active_screen_mut().scroll_bottom = self.rows - 1;
         self.active_screen_mut().saved_cursor = None;
@@ -1343,10 +1470,11 @@ impl Terminal {
     pub(crate) fn esc_dispatch(&mut self, intermediates: &[u8], final_byte: u8) {
         if !intermediates.is_empty() {
             match (intermediates[0], final_byte) {
-                (b'(', b'0') => self.active_screen_mut().charset = 1,
-                (b'(', b'B') | (b'(', b'U') => self.active_screen_mut().charset = 0,
+                (b'(', b'0') => self.active_screen_mut().charset_g0 = 1,
+                (b'(', b'B') | (b'(', b'U') => self.active_screen_mut().charset_g0 = 0,
+                (b')', b'0') => self.active_screen_mut().charset_g1 = 1,
+                (b')', b'B') | (b')', b'U') => self.active_screen_mut().charset_g1 = 0,
                 (b'#', b'8') => self.decaln(),
-                (b')', b'0') => {}
                 _ => {}
             }
             return;
@@ -1510,8 +1638,7 @@ impl Terminal {
             }
             b'G' | b'`' => {
                 let col = p(0, 1).saturating_sub(1);
-                let y = self.active_screen().cursor_y;
-                self.set_cursor(col, y);
+                self.set_cursor_column(col);
             }
             b'H' | b'f' => {
                 let row = p(0, 1).saturating_sub(1);
@@ -1529,19 +1656,19 @@ impl Terminal {
                 let y = self.active_screen().cursor_y;
                 let top = self.active_screen().scroll_top;
                 let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
-                let (left, right) = self.horizontal_margins();
-                let pen = self.erase_pen();
-                let screen = self.active_screen_mut();
                 if y >= top && y <= bottom {
+                    let (left, right) = self.horizontal_margins();
+                    let pen = self.erase_pen();
+                    let screen = self.active_screen_mut();
                     scroll_region_down(&mut screen.lines, y, bottom, count, &pen, left, right);
+                    screen.cursor_x = left;
+                    screen.wrap_next = false;
+                    let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
+                    if y <= end {
+                        self.dirty_rows[y..=end].fill(true);
+                    }
+                    self.dirty = true;
                 }
-                self.active_screen_mut().cursor_x = left;
-                self.active_screen_mut().wrap_next = false;
-                let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
-                if y <= end {
-                    self.dirty_rows[y..=end].fill(true);
-                }
-                self.dirty = true;
             }
             b'M' => {
                 // DL
@@ -1549,19 +1676,19 @@ impl Terminal {
                 let y = self.active_screen().cursor_y;
                 let top = self.active_screen().scroll_top;
                 let bottom = self.active_screen().scroll_bottom.min(self.rows - 1);
-                let (left, right) = self.horizontal_margins();
-                let pen = self.erase_pen();
-                let screen = self.active_screen_mut();
                 if y >= top && y <= bottom {
+                    let (left, right) = self.horizontal_margins();
+                    let pen = self.erase_pen();
+                    let screen = self.active_screen_mut();
                     scroll_region_up(&mut screen.lines, y, bottom, count, &pen, left, right);
+                    screen.cursor_x = left;
+                    screen.wrap_next = false;
+                    let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
+                    if y <= end {
+                        self.dirty_rows[y..=end].fill(true);
+                    }
+                    self.dirty = true;
                 }
-                self.active_screen_mut().cursor_x = left;
-                self.active_screen_mut().wrap_next = false;
-                let end = bottom.min(self.dirty_rows.len().saturating_sub(1));
-                if y <= end {
-                    self.dirty_rows[y..=end].fill(true);
-                }
-                self.dirty = true;
             }
             b'P' => {
                 // DCH
@@ -1626,8 +1753,7 @@ impl Terminal {
             }
             b'd' => {
                 let row = p(0, 1).saturating_sub(1);
-                let x = self.active_screen().cursor_x;
-                self.set_cursor(x, row);
+                self.set_cursor_row(row);
             }
             b'e' => {
                 let n = p(0, 1);
@@ -1762,7 +1888,7 @@ impl Terminal {
                         self.right_margin = right;
                         let s = self.active_screen_mut();
                         s.cursor_x = left0;
-                        s.cursor_y = 0;
+                        s.cursor_y = if s.origin_mode { s.scroll_top } else { 0 };
                         s.wrap_next = false;
                     }
                 } else if params.is_empty() && intermediates.is_empty() {
@@ -1969,7 +2095,12 @@ impl Terminal {
                 s.cursor_y = if on { s.scroll_top } else { 0 };
                 s.wrap_next = false;
             }
-            7 => self.auto_wrap = on,
+            7 => {
+                self.auto_wrap = on;
+                if !on {
+                    self.active_screen_mut().wrap_next = false;
+                }
+            }
             69 => {
                 self.slrm_enabled = on;
                 if !on {
@@ -2139,6 +2270,20 @@ impl Terminal {
             return;
         }
         let mut used = std::collections::HashSet::new();
+        let mut add_pen = |pen: &Pen| {
+            if let Some(id) = pen.hyperlink {
+                used.insert(id);
+            }
+        };
+        for screen in [&self.primary, &self.alt] {
+            add_pen(&screen.pen);
+            if let Some(saved) = &screen.saved_cursor {
+                add_pen(&saved.pen);
+            }
+        }
+        if let Some(id) = self.current_hyperlink {
+            used.insert(id);
+        }
         let screens = [&self.primary.lines, &self.alt.lines];
         for lines in screens {
             for line in lines {
@@ -2264,6 +2409,12 @@ impl Terminal {
                 self.mark_colors_dirty();
             }
             "133" => {
+                // Shell integration markers describe the primary shell view;
+                // full-screen apps on the alternate screen must not leak
+                // markers into primary history.
+                if self.alt_active {
+                    return;
+                }
                 // Shell integration markers: mark prompt rows for the UI.
                 let marker = rest.chars().next().unwrap_or(' ');
                 if matches!(marker, 'A' | 'B' | 'C' | 'D') {
@@ -2332,11 +2483,11 @@ impl Terminal {
         let mut changed = false;
         let mut parts = rest.split(';');
         while let Some(idx_str) = parts.next() {
-            let Ok(idx) = idx_str.parse::<usize>() else {
-                continue;
-            };
             let Some(spec) = parts.next() else {
                 break;
+            };
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                continue;
             };
             if idx >= 256 {
                 continue;
@@ -2364,9 +2515,13 @@ impl Terminal {
         if bytes.first() == Some(&b'G') {
             let cursor = self.cursor_position();
             let absolute = self.scrolled_lines + cursor.1 as u64;
-            let advance = self
-                .graphics
-                .handle_apc(bytes, cursor, absolute, self.cell_px);
+            let advance =
+                self.graphics
+                    .handle_apc(bytes, cursor, absolute, self.cell_px, self.alt_active);
+            let replies = std::mem::take(&mut self.graphics.responses);
+            for reply in replies {
+                self.push_response(&reply);
+            }
             if let Some((cols, rows, true)) = advance {
                 let cols_n = self.cols.max(1) as u64;
                 let rows_n = self.rows.max(1) as u64;
@@ -2380,7 +2535,7 @@ impl Terminal {
                     self.scroll_up(overflow as usize);
                     y = y.saturating_sub(overflow).min(rows_n - 1);
                 }
-                self.set_cursor(x, y as usize);
+                self.set_cursor_absolute(x, y as usize);
             }
             self.dirty = true;
         }

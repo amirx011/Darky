@@ -121,6 +121,13 @@ pub fn dispatch(args: &[String]) -> i32 {
             kwin::remove_kwin_glass();
             0
         }
+        "remove-fastfetch-configs" => {
+            if uninstall::remove_darky_configs_inner(true) {
+                0
+            } else {
+                1
+            }
+        }
         "restore-extras" => {
             if state::restore_extras() {
                 0
@@ -131,6 +138,13 @@ pub fn dispatch(args: &[String]) -> i32 {
         "setup-fish" => {
             let path = rest.first().map(Path::new);
             if writers::setup_fish(path) {
+                0
+            } else {
+                1
+            }
+        }
+        "remove-migrated-config" => {
+            if shell::remove_migrated_config() {
                 0
             } else {
                 1
@@ -180,6 +194,25 @@ pub fn dispatch(args: &[String]) -> i32 {
             } else {
                 1
             }
+        }
+        "restore-terminal-setup" => {
+            if uninstall::restore_terminal_setup() {
+                0
+            } else {
+                1
+            }
+        }
+        "relaunch-terminal" => {
+            let term = rest.first().map(String::as_str).unwrap_or("");
+            if state::relaunch_terminal(term) {
+                0
+            } else {
+                1
+            }
+        }
+        "remove-hypr" => {
+            hypr::remove_hyprland_config();
+            0
         }
         "theme-writer" => {
             let Some(name) = rest.first().map(String::as_str) else {

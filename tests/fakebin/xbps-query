@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Minimal xbps-query replacement for the headless tests.
+echo "xbps-query $*" >> "${DARKY_TEST_LOG:-/dev/null}"
+if [ "${1:-}" = "-l" ]; then
+    printf '%s\n' "${FAKE_XBPS_LIST:-}"
+fi
+exit 0
