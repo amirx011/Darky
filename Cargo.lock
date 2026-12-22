@@ -365,7 +365,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "darky"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arboard",
  "darky-core",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "darky-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "portable-pty",
@@ -391,14 +391,14 @@ dependencies = [
 
 [[package]]
 name = "darky-legacy"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "darky-render"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "darky-term",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "darky-term"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "png 0.17.16",

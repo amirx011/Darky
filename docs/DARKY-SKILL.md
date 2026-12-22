@@ -4,8 +4,8 @@ description: >
   Engineering contract, architecture map and verification checklist for Darky.
 metadata:
   project: Darky
-  version: 0.4.0
-  updated: 2026-12-21
+  version: 0.4.1
+  updated: 2026-12-22
 ---
 
 # Darky engineering skill

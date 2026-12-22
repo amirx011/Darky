@@ -1,13 +1,13 @@
 [package]
 name = "darky-render"
-version = "0.4.0"
+version = "0.4.1"
 rust-version = "1.90"
 edition = "2021"
 description = "Native wgpu/glyphon terminal renderer for Darky"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-darky-term = { path = "../darky-term", version = "0.4.0" }
+darky-term = { path = "../darky-term", version = "0.4.1" }
 bytemuck = { version = "1", features = ["derive"] }
 glyphon = "0.12"
 wgpu = "30"

@@ -1,12 +1,24 @@
-# Darky 0.4.0 — native Linux desktop terminal
+# Darky 0.4.1 — stability and installer hardening
 
-Darky 0.4.0 is a native Linux terminal emulator written in Rust with a custom
-`wgpu`/`glyphon` renderer and a full VT emulator. It ships twelve
-colour palettes across six colour families with Light, Dark and Follow system
-appearance modes, three surface presets, Breeze-style vector window controls,
-tabs that follow the shell's working directory, configurable typography,
-split panes, scrollback search, a command palette, session restore, drag and
-drop, an unsafe-paste guard and English/Persian localization with RTL layout.
+Darky 0.4.1 is a native Linux terminal emulator written in Rust with a custom
+`wgpu`/`glyphon` renderer and a full VT emulator. This release focuses on
+reliability across the emulator, the legacy theme installer and the release
+tooling while keeping the existing UI and configuration contracts.
+
+## Highlights
+
+- Hardened terminal parsing, scroll regions, inline graphics placement limits,
+  wide-cell updates and OSC/color handling with regression coverage.
+- Added adaptive scroll speed and a draggable scrollbar.
+- Made legacy theme setup and restore atomic, symlink-aware and safe around
+  CRLF files, inline comments and user-owned configuration.
+- Updated Alacritty, Terminator, Foot, Ghostty, WezTerm and Hyprland handling
+  to edit and clean only exact Darky entries.
+- Fixed XBPS package detection, Fastfetch ownership restore, colour-only
+  restore and native/Flatpak BlackBox relaunch.
+- Hardened packaging scripts: staged version bumps with release history,
+  fresh-artifact-only `SHA256SUMS`, atomic desktop entries and symlink-safe
+  uninstallers.
 
 ## Release assets
 
