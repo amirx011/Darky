@@ -1,6 +1,6 @@
 pkgbase = darky
 	pkgdesc = Native GPU terminal with themes, tabs and matte glass
-	pkgver = 0.4.1
+	pkgver = 0.4.2
 	pkgrel = 1
 	url = https://github.com/amirx011/Darky
 	arch = x86_64
@@ -23,7 +23,7 @@ pkgbase = darky
 	depends = hicolor-icon-theme
 	optdepends = ttf-jetbrains-mono-nerd: coding font with ligatures and icons
 	optdepends = wl-clipboard: Wayland clipboard integration
-	source = darky-0.4.1.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.4.1.tar.gz
+	source = darky-0.4.2.tar.gz::https://github.com/amirx011/Darky/archive/refs/tags/v0.4.2.tar.gz
 	sha256sums = f030ebd7d15b11debb7398ada60b9949376133322a1039c4f1a331c90a82b74b
 
 pkgname = darky

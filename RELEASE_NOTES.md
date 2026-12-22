@@ -1,24 +1,26 @@
-# Darky 0.4.1 — stability and installer hardening
+# Darky 0.4.2 — readable light themes and the bat banner
 
-Darky 0.4.1 is a native Linux terminal emulator written in Rust with a custom
-`wgpu`/`glyphon` renderer and a full VT emulator. This release focuses on
-reliability across the emulator, the legacy theme installer and the release
-tooling while keeping the existing UI and configuration contracts.
+Darky 0.4.2 is a native Linux terminal emulator written in Rust with a custom
+`wgpu`/`glyphon` renderer and a full VT emulator. This release fixes light
+theme readability and restores Darky's own startup banner art.
 
 ## Highlights
 
-- Hardened terminal parsing, scroll regions, inline graphics placement limits,
-  wide-cell updates and OSC/color handling with regression coverage.
-- Added adaptive scroll speed and a draggable scrollbar.
-- Made legacy theme setup and restore atomic, symlink-aware and safe around
-  CRLF files, inline comments and user-owned configuration.
-- Updated Alacritty, Terminator, Foot, Ghostty, WezTerm and Hyprland handling
-  to edit and clean only exact Darky entries.
-- Fixed XBPS package detection, Fastfetch ownership restore, colour-only
-  restore and native/Flatpak BlackBox relaunch.
-- Hardened packaging scripts: staged version bumps with release history,
-  fresh-artifact-only `SHA256SUMS`, atomic desktop entries and symlink-safe
-  uninstallers.
+- Darkened the ANSI palettes of all six light colour families so every
+  foreground colour reaches at least 4.5:1 contrast on the light background,
+  including `palette[7]`, `palette[8]` and the cursor/accent tones.
+- Matched the light Konsole colour schemes to the new palettes so exported
+  themes, the emulator and the legacy installer stay in sync.
+- Made the Starship prompt palettes follow the resolved theme and light/dark
+  mode, so light sessions get readable prompt colours instead of dark ones.
+- Restored Darky's bat logo in the startup banner: managed Fastfetch configs
+  now render `~/.config/fastfetch/bat.txt` instead of the OS/distribution
+  logo, and a missing logo file is recreated by the app, the legacy retheme
+  flow and the installer.
+- Re-synchronised managed Fastfetch and Starship files whenever the theme or
+  mode changes, while leaving custom user configuration untouched.
+- Added regression tests for light palette contrast, Starship mode sync,
+  Fastfetch bat/light output and the shell-level banner path.
 
 ## Release assets
 
