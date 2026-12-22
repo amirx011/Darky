@@ -5,7 +5,7 @@ release    : 1
 # Refresh the source hash after pushing the tag for a new version; ypkg
 # verifies the SHA256 of the downloaded archive and rejects placeholders.
 source     :
-    - https://github.com/amirx011/Darky/archive/refs/tags/v0.4.3.tar.gz : 53ffc002733310cd36ac6c60fe1dff850b5c5edfc89f0134aafc1955c2c9be53
+    - https://github.com/amirx011/Darky/archive/refs/tags/v0.4.3.tar.gz : 1ccdd6e1fc9c4a060370f98411f3996a684ae8a4788dd6e91cead1598e01693f
 homepage   : https://github.com/amirx011/Darky
 license    : GPL-3.0-or-later
 component  : system.utils
