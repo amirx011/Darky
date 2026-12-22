@@ -130,7 +130,15 @@ printf '{"modules":["bat.txt"]}\n' > "$HOME/.config/fastfetch/config.jsonc"
 printf 'USER CONFIG BEFORE DARKY\n' > "$HOME/.config/fastfetch/config.jsonc.darky-backup"
 printf '{"user":"keep"}\n' > "$HOME/.config/fastfetch/config-startup.jsonc"
 printf 'STALE BACKUP MUST STAY\n' > "$HOME/.config/fastfetch/config-startup.jsonc.darky-backup"
-cp "$LEGACY/bat.txt" "$HOME/.config/fastfetch/bat.txt"
+cat > "$HOME/.config/fastfetch/bat.txt" <<'BAT'
+    =/\                 /\=
+    / \'._   (\_/)   _.'/ \
+   / .''._'--(o.o)--'_.''. \
+  /.' _/ |`'=/ " \='`| \_ `.\
+ /` .' `\;-,'\___/',-;/` '. '\
+/.-'       `\(-V-)/`       `-.\
+`            "   "            `
+BAT
 printf 'USER BAT BEFORE DARKY\n' > "$HOME/.config/fastfetch/bat.txt.darky-backup"
 cat > "$HOME/.bashrc" <<'EOF'
 # keep this line
@@ -145,6 +153,16 @@ ck "fastfetch owned config restored from backup" 'grep -qx "USER CONFIG BEFORE D
 ck "fastfetch owned bat restored from backup" 'grep -qx "USER BAT BEFORE DARKY" "$HOME/.config/fastfetch/bat.txt" && [ ! -e "$HOME/.config/fastfetch/bat.txt.darky-backup" ]'
 ck "fastfetch user-owned file and stale backup kept" 'grep -qx "{\"user\":\"keep\"}" "$HOME/.config/fastfetch/config-startup.jsonc" && grep -qx "STALE BACKUP MUST STAY" "$HOME/.config/fastfetch/config-startup.jsonc.darky-backup"'
 ck "fastfetch shell startup lines removed selectively" 'grep -qx "# keep this line" "$HOME/.bashrc" && grep -qx "echo config-startup.jsonc" "$HOME/.bashrc" && grep -qx "alias ff=.fastfetch." "$HOME/.bashrc" && ! grep -q "fastfetch --config" "$HOME/.bashrc"'
+
+newhome un-fastfetch-new
+mkdir -p "$HOME/.config/fastfetch"
+printf '// Darky fastfetch config — managed by Darky installer\n{"modules":[]}\n' > "$HOME/.config/fastfetch/config.jsonc"
+printf '// Darky fastfetch config — managed by Darky installer\n{"modules":[]}\n' > "$HOME/.config/fastfetch/config-startup.jsonc"
+printf 'USER CONFIG BEFORE DARKY\n' > "$HOME/.config/fastfetch/config.jsonc.darky-backup"
+out="$("$BIN" __test remove-fastfetch-configs 2>&1)"; rc=$?
+ck "new fastfetch cleanup succeeds" '[[ $rc -eq 0 && "$out" == *"fastfetch configs removed"* ]]'
+ck "new fastfetch config restored from backup" 'grep -qx "USER CONFIG BEFORE DARKY" "$HOME/.config/fastfetch/config.jsonc" && [ ! -e "$HOME/.config/fastfetch/config.jsonc.darky-backup" ]'
+ck "new fastfetch startup config removed" '[ ! -e "$HOME/.config/fastfetch/config-startup.jsonc" ]'
 
 newhome un-fastfetch-user
 mkdir -p "$HOME/.config/fastfetch"

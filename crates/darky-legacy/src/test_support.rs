@@ -93,6 +93,14 @@ pub fn dispatch(args: &[String]) -> i32 {
                 1
             }
         }
+        "install-zsh" => {
+            let chosen = rest.first().map(String::as_str).unwrap_or("bash");
+            if extras::install_zsh_plugins(chosen) {
+                0
+            } else {
+                1
+            }
+        }
         "install-app" => {
             let Some(script_dir) = rest.first() else {
                 return 2;

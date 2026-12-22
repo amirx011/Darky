@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) const FASTFETCH_MARKER: &str = "// Darky fastfetch config";
 const EMBED_FF_CONFIG: &str = include_str!("../../../legacy/config.jsonc");
 const EMBED_FF_STARTUP: &str = include_str!("../../../legacy/config-startup.jsonc");
-const EMBED_BAT: &str = include_str!("../../../legacy/bat.txt");
 const EMBED_STARSHIP: &str = include_str!("../../../legacy/starship.toml");
 const EMBED_PROFILE: &str = include_str!("../../../legacy/Darky.profile");
 
@@ -22,7 +22,8 @@ const USAGE: &str = "darky-theme — switch the Darky shell theme
 
 Usage:
   darky-theme list              show every theme (the active one is marked *)
-  darky-theme theme <name>      switch to: blue, orange, purple, green or a -light variant
+  darky-theme theme <name>      switch to: blue, orange, purple, green, teal, rose
+                                or a -light variant
   darky-theme theme light       switch the current theme to its light variant
   darky-theme theme dark        switch the current theme to its dark variant
   darky-theme theme auto        match the desktop's light/dark mode right now
@@ -367,7 +368,7 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
         let dir = app::home().join(".config/fastfetch");
         let _ = fs::create_dir_all(&dir);
 
-        for f in ["config.jsonc", "config-startup.jsonc", "bat.txt"] {
+        for f in ["config.jsonc", "config-startup.jsonc"] {
             let dest = dir.join(f);
             if dest.is_file() {
                 app::backup_once(&dest);
@@ -377,7 +378,6 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
         for (f, fallback) in [
             ("config.jsonc", EMBED_FF_CONFIG),
             ("config-startup.jsonc", EMBED_FF_STARTUP),
-            ("bat.txt", EMBED_BAT),
         ] {
             let content = legacy_asset(f, fallback);
             if !app::write_atomic(&dir.join(f), &content) {
@@ -388,9 +388,6 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
 
         if !apply_fastfetch_theme(pal) {
             app::warn("Step 'fastfetch theme' did not finish cleanly — continuing with the rest.");
-        }
-        if !apply_fastfetch_logo() {
-            app::warn("Step 'fastfetch logo' did not finish cleanly — continuing with the rest.");
         }
 
         if chosen_shell == "fish" {
@@ -414,22 +411,6 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
 
 fn shell_rc_for(chosen_shell: &str) -> PathBuf {
     crate::shell::shell_rc_path(chosen_shell).unwrap_or_else(|| app::home().join(".bashrc"))
-}
-
-fn find_json_field_colon(line: &str, key: &str) -> Option<(usize, usize)> {
-    let needle = format!("\"{key}\"");
-    let start = line.find(&needle)?;
-    let after = start + needle.len();
-    let bytes = line.as_bytes();
-    let mut j = after;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b':' {
-        Some((start, j + 1))
-    } else {
-        None
-    }
 }
 
 fn replace_json_field(
@@ -546,230 +527,28 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
 
     if startup.is_file() {
         let original = app::read_lossy(&startup);
-        let recoloured = recolor_hex_codes(&original, pal.accent);
-        if !app::write_atomic(&startup, &recoloured) {
+        let legacy_bat = original.contains("bat.txt");
+        let managed = legacy_bat || original.contains(FASTFETCH_MARKER);
+        let base = if managed {
+            legacy_asset("config-startup.jsonc", EMBED_FF_STARTUP)
+        } else {
+            original.clone()
+        };
+        let recoloured = recolor_hex_codes(&base, pal.accent);
+        if recoloured != original && !app::write_atomic(&startup, &recoloured) {
             app::warn("Fastfetch: could not recolour config-startup.jsonc.");
+        } else if legacy_bat {
+            app::success("Fastfetch: startup banner now uses the system logo.");
         } else if recoloured
             .to_ascii_lowercase()
             .contains(&format!("#{}", pal.accent).to_ascii_lowercase())
+            && recoloured != original
         {
             app::success(&format!(
                 "Fastfetch: startup logo colour set to {}.",
                 pal.name
             ));
-        } else {
-            app::warn("Fastfetch: could not recolour config-startup.jsonc.");
         }
-    }
-    true
-}
-
-fn replace_source_in_line(line: &str, logo: &str) -> (String, bool) {
-    let Some((start, after_colon)) = find_json_field_colon(line, "source") else {
-        return (line.to_string(), false);
-    };
-    let bytes = line.as_bytes();
-    let mut j = after_colon;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'"' {
-        if let Some(end_rel) = line[j + 1..].find('"') {
-            let val_end = j + 1 + end_rel + 1;
-            let new_line = format!(
-                "{} \"source\": \"{}\"{}",
-                &line[..start],
-                logo,
-                &line[val_end..]
-            );
-            return (new_line, true);
-        }
-    }
-    (line.to_string(), false)
-}
-
-fn replace_type_in_line(line: &str) -> Option<String> {
-    let (start, after_colon) = find_json_field_colon(line, "type")?;
-    let bytes = line.as_bytes();
-    let mut j = after_colon;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'"' {
-        let end_rel = line[j + 1..].find('"')?;
-        let val_end = j + 1 + end_rel + 1;
-        return Some(format!(
-            "{} \"type\": \"file\"{}",
-            &line[..start],
-            &line[val_end..]
-        ));
-    }
-    None
-}
-
-fn logo_brace_index(line: &str) -> Option<usize> {
-    let (_, after_colon) = find_json_field_colon(line, "logo")?;
-    let bytes = line.as_bytes();
-    let mut j = after_colon;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if j < bytes.len() && bytes[j] == b'{' {
-        Some(j)
-    } else {
-        None
-    }
-}
-
-/// Point `config.jsonc`'s logo source at `~/.config/fastfetch/bat.txt`.
-pub fn apply_fastfetch_logo() -> bool {
-    let cfg = app::home().join(".config/fastfetch/config.jsonc");
-    let logo = "~/.config/fastfetch/bat.txt";
-
-    if !cfg.is_file() {
-        return true;
-    }
-
-    let content = app::read_lossy(&cfg);
-    if content.contains("bat.txt") {
-        app::success("Fastfetch logo already points to bat.txt.");
-        return true;
-    }
-
-    let has_source = content
-        .split('\n')
-        .any(|line| find_json_field_colon(line, "source").is_some());
-
-    let mut lines: Vec<String> = content.split('\n').map(str::to_string).collect();
-
-    if has_source {
-        // Replace the source key inside the logo object only.
-        let mut in_logo = false;
-        let mut depth = 0i32;
-        let mut done = false;
-        for line in &mut lines {
-            if !in_logo && find_json_field_colon(line, "logo").is_some() {
-                in_logo = true;
-                depth = 0;
-            }
-            if in_logo && !done && find_json_field_colon(line, "source").is_some() {
-                let (new_line, ok) = replace_source_in_line(line, logo);
-                if ok {
-                    *line = new_line;
-                    done = true;
-                }
-            }
-            if in_logo {
-                let opens = line.matches('{').count() as i32;
-                let closes = line.matches('}').count() as i32;
-                depth += opens - closes;
-                if depth <= 0 {
-                    in_logo = false;
-                    depth = 0;
-                }
-            }
-        }
-        let updated = lines.join("\n");
-        if !app::write_atomic(&cfg, &updated) {
-            app::warn("Could not rewrite the fastfetch logo source.");
-            return false;
-        }
-        if updated.contains("bat.txt") {
-            app::success("Fastfetch logo replaced with bat.txt in config.jsonc.");
-        } else {
-            app::warn("Could not rewrite the fastfetch logo source.");
-        }
-        return true;
-    }
-
-    let start = lines
-        .iter()
-        .position(|line| find_json_field_colon(line, "logo").is_some());
-    let Some(start) = start else {
-        app::warn("Could not find a logo block in config.jsonc. Skipping logo override.");
-        return true;
-    };
-
-    let first_line = lines[start].clone();
-    if first_line.contains('}') {
-        let Some(brace) = logo_brace_index(&first_line) else {
-            app::warn("Could not inject the logo source into config.jsonc.");
-            return true;
-        };
-        let bytes = first_line.as_bytes();
-        let mut close = brace + 1;
-        while close < bytes.len() && matches!(bytes[close], b' ' | b'\t' | b'\r') {
-            close += 1;
-        }
-        let empty_object = close < bytes.len()
-            && bytes[close] == b'}'
-            && first_line[close + 1..]
-                .trim()
-                .trim_end_matches(',')
-                .trim()
-                .is_empty();
-
-        if empty_object {
-            let mut new_line = String::new();
-            new_line.push_str(&first_line[..brace]);
-            new_line.push_str(&format!("{{ \"source\": \"{logo}\", \"type\": \"file\" }}"));
-            new_line.push_str(&first_line[close + 1..]);
-            lines[start] = new_line;
-        } else {
-            let mut new_line = String::new();
-            new_line.push_str(&first_line[..brace + 1]);
-            new_line.push_str(&format!(" \"source\": \"{logo}\","));
-            new_line.push_str(&first_line[brace + 1..]);
-            if let Some(replaced) = replace_type_in_line(&new_line) {
-                new_line = replaced;
-            }
-            lines[start] = new_line;
-        }
-    } else {
-        let mut depth = 0i32;
-        let mut end = start;
-        for (idx, line) in lines.iter().enumerate().skip(start) {
-            let opens = line.matches('{').count() as i32;
-            let closes = line.matches('}').count() as i32;
-            depth += opens - closes;
-            if depth <= 0 {
-                end = idx;
-                break;
-            }
-        }
-        let has_type = lines[start..=end]
-            .iter()
-            .any(|line| find_json_field_colon(line, "type").is_some());
-        if let Some(brace) = logo_brace_index(&lines[start]) {
-            let first = lines[start].clone();
-            let mut new_line = String::new();
-            new_line.push_str(&first[..brace + 1]);
-            if has_type {
-                new_line.push_str(&format!(" \"source\": \"{logo}\","));
-            } else {
-                new_line.push_str(&format!(" \"source\": \"{logo}\", \"type\": \"file\","));
-            }
-            new_line.push_str(&first[brace + 1..]);
-            lines[start] = new_line;
-            if has_type {
-                for line in &mut lines[start..=end] {
-                    if let Some(replaced) = replace_type_in_line(line) {
-                        *line = replaced;
-                    }
-                }
-            }
-        }
-    }
-
-    let updated = lines.join("\n");
-    if !app::write_atomic(&cfg, &updated) {
-        app::warn("Could not inject the logo source into config.jsonc.");
-        return false;
-    }
-    if updated.contains("bat.txt") {
-        app::success("Fastfetch logo source injected into config.jsonc.");
-    } else {
-        app::warn("Could not inject the logo source into config.jsonc.");
     }
     true
 }
@@ -1133,15 +912,16 @@ pub fn install_starship(
 /// Step 6: clone zsh-autosuggestions and zsh-syntax-highlighting and source
 /// them from ~/.zshrc with tagged lines.
 pub fn install_zsh_plugins(chosen_shell: &str) -> bool {
+    // Only zsh users get the zsh plugin step. Do not print a heading or ask
+    // when the user chose bash or fish, even if an old ~/.zshrc exists.
+    if chosen_shell != "zsh" {
+        return true;
+    }
     println!();
     println!("{}━━━ Step 6: zsh plugins ━━━{}", app::BOLD, app::RESET);
 
     if !app::cmd_exists("zsh") {
         app::info("zsh is not installed — skipping zsh plugins.");
-        return true;
-    }
-    if chosen_shell != "zsh" && !app::home().join(".zshrc").is_file() {
-        app::info("zsh is not your shell — skipping zsh plugins.");
         return true;
     }
     if !app::ask("  Install zsh-autosuggestions + zsh-syntax-highlighting?") {
@@ -1343,7 +1123,6 @@ fn copy_compat_assets(lib: &Path) {
         ("config.jsonc", EMBED_FF_CONFIG),
         ("config-startup.jsonc", EMBED_FF_STARTUP),
         ("starship.toml", EMBED_STARSHIP),
-        ("bat.txt", EMBED_BAT),
     ] {
         let content = legacy_asset(name, embedded);
         let _ = app::write_atomic(&lib.join(name), &content);
@@ -1483,7 +1262,31 @@ pub fn install_darky_cli(chosen_shell: &str) -> bool {
     true
 }
 
-/// Step 8: enable automatic light/dark sync on KDE Plasma, GNOME or XFCE.
+fn desktop_display_name(desktop: &str) -> String {
+    match desktop {
+        "kde" => "KDE Plasma".to_string(),
+        "gnome" => "GNOME".to_string(),
+        "xfce" => "XFCE".to_string(),
+        "hyprland" => "Hyprland".to_string(),
+        "cinnamon" => "Cinnamon".to_string(),
+        "mate" => "MATE".to_string(),
+        "lxqt" => "LXQt".to_string(),
+        "lxde" => "LXDE".to_string(),
+        "sway" => "Sway".to_string(),
+        "cosmic" => "COSMIC".to_string(),
+        "budgie" => "Budgie".to_string(),
+        "" | "unknown" => "your desktop".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "your desktop".to_string(),
+            }
+        }
+    }
+}
+
+/// Step 8: enable automatic light/dark sync on any desktop.
 pub fn install_darky_autoswitch(desktop: &str) -> bool {
     println!();
     println!(
@@ -1492,15 +1295,7 @@ pub fn install_darky_autoswitch(desktop: &str) -> bool {
         app::RESET
     );
 
-    let desktop_name = match desktop {
-        "kde" => "KDE Plasma",
-        "gnome" => "GNOME",
-        "xfce" => "XFCE",
-        _ => {
-            app::info("Not a KDE, GNOME or XFCE session — skipping automatic light/dark sync.");
-            return true;
-        }
-    };
+    let desktop_name = desktop_display_name(desktop);
 
     let helper = helper_desktop_path();
     if !helper.is_file() {
@@ -1534,78 +1329,9 @@ pub fn install_darky_autoswitch(desktop: &str) -> bool {
 
 // ─── Watcher loop ─────────────────────────────────────────────────
 
-enum WatchMode {
-    KdeTool(&'static str),
-    KdeFile,
-    Gnome,
-    Xfce,
-}
-
-fn stdout_trim_newlines(program: &str, args: &[&str]) -> String {
-    app::output(program, args)
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim_end_matches(['\n', '\r'])
-                .to_string()
-        })
-        .unwrap_or_default()
-}
-
-fn read_kdeglobals_scheme() -> String {
-    let path = app::home().join(".config/kdeglobals");
-    let text = app::read_lossy(&path);
-    let mut in_general = false;
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with('[') {
-            in_general = line == "[General]";
-            continue;
-        }
-        if in_general {
-            if let Some((key, value)) = line.split_once('=') {
-                if key == "ColorScheme" {
-                    return value.to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-fn watch_read_scheme(mode: &WatchMode) -> String {
-    match mode {
-        WatchMode::KdeTool(tool) => stdout_trim_newlines(
-            tool,
-            &[
-                "--file",
-                "kdeglobals",
-                "--group",
-                "General",
-                "--key",
-                "ColorScheme",
-            ],
-        ),
-        WatchMode::KdeFile => read_kdeglobals_scheme(),
-        WatchMode::Gnome => {
-            let a = stdout_trim_newlines(
-                "gsettings",
-                &["get", "org.gnome.desktop.interface", "color-scheme"],
-            );
-            let b = stdout_trim_newlines(
-                "gsettings",
-                &["get", "org.gnome.desktop.interface", "gtk-theme"],
-            );
-            let combined = format!("{a}\n{b}");
-            combined.trim_end_matches(['\n', '\r']).to_string()
-        }
-        WatchMode::Xfce => {
-            stdout_trim_newlines("xfconf-query", &["-c", "xsettings", "-p", "/Net/ThemeName"])
-        }
-    }
-}
-
-/// Background loop for `darky-theme watch`: poll the desktop appearance
-/// setting every 10 seconds and call `darky-theme theme auto` when it changes.
+/// Background loop for `darky-theme watch`: poll every available desktop
+/// appearance source every 10 seconds and call `darky-theme theme auto` when
+/// anything changes. Works on KDE, GNOME, XFCE and generic desktop sessions.
 pub fn watch_loop() -> i32 {
     let pid_path = watcher_pid_path();
     if let Some(parent) = pid_path.parent() {
@@ -1622,39 +1348,9 @@ pub fn watch_loop() -> i32 {
         }
     };
 
-    let session = app::env_nonempty("XDG_CURRENT_DESKTOP")
-        .or_else(|| app::env_nonempty("XDG_SESSION_DESKTOP"))
-        .or_else(|| app::env_nonempty("DESKTOP_SESSION"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    let mode = if session.contains("kde") || session.contains("plasma") {
-        if app::cmd_exists("kreadconfig6") {
-            WatchMode::KdeTool("kreadconfig6")
-        } else if app::cmd_exists("kreadconfig5") {
-            WatchMode::KdeTool("kreadconfig5")
-        } else if app::home().join(".config/kdeglobals").is_file() {
-            WatchMode::KdeFile
-        } else {
-            return 0;
-        }
-    } else if session.contains("gnome") || session.contains("unity") {
-        if !app::cmd_exists("gsettings") {
-            return 0;
-        }
-        WatchMode::Gnome
-    } else if session.contains("xfce") {
-        if !app::cmd_exists("xfconf-query") {
-            return 0;
-        }
-        WatchMode::Xfce
-    } else {
-        return 0;
-    };
-
     let mut last = String::new();
     loop {
-        let scheme = watch_read_scheme(&mode);
+        let scheme = theme::appearance_signature();
         if !scheme.is_empty() && scheme != last {
             last = scheme;
             let _ = Command::new(&bin)
@@ -1697,14 +1393,12 @@ fn list_themes() {
 }
 
 fn apply_theme_cli(name: &str) -> i32 {
-    match name {
-        "auto" | "light" | "dark" | "blue" | "orange" | "purple" | "green" | "blue-light"
-        | "orange-light" | "purple-light" | "green-light" => {}
-        _ => {
-            eprintln!("darky-theme: unknown theme '{name}'");
-            eprintln!("Run 'darky-theme list' to see the available themes.");
-            return 2;
-        }
+    let known = matches!(name, "auto" | "light" | "dark")
+        || palette::THEMES.contains(&name.to_ascii_lowercase().as_str());
+    if !known {
+        eprintln!("darky-theme: unknown theme '{name}'");
+        eprintln!("Run 'darky-theme list' to see the available themes.");
+        return 2;
     }
     let Some(resolved) = theme::resolve_theme_name(name) else {
         eprintln!("darky-theme: unknown theme '{name}'");

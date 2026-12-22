@@ -1,7 +1,7 @@
 # Legacy Darky shell themes (Rust)
 
 This directory contains the original Darky shell-theme assets: Starship,
-Fastfetch, bat, terminal profiles (Alacritty, WezTerm, Ghostty, Foot,
+Fastfetch, terminal profiles (Alacritty, WezTerm, Ghostty, Foot,
 Konsole, GNOME Terminal, XFCE Terminal, …), colour schemes and templates.
 
 The legacy installer, uninstaller, state backup module and `darky-theme`
@@ -42,9 +42,16 @@ on launch, and installs its own Rust binary as **`darky-theme`**:
 ```bash
 darky-theme list
 darky-theme theme purple
+darky-theme theme teal-light
 darky-theme theme light
 darky-theme auto on
 ```
+
+Six colour families are supported (`blue`, `orange`, `purple`, `green`,
+`teal`, `rose`), each with a `-light` variant. The installer and
+`darky-theme auto` work across desktops: KDE uses KWin/KConfig, GNOME-like
+desktops use `gsettings`, XFCE uses `xfconf`, and other sessions fall back to
+GTK settings and any available XDG settings provider.
 
 `darky-theme` is a copy of the compiled `darky-legacy` binary; it dispatches
 on its argv0. The background light/dark watcher also lives in the same binary

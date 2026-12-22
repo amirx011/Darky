@@ -92,7 +92,10 @@ out="$("$BIN" __test install-autoswitch xfce 2>&1)"; rc=$?
 ck "XFCE autoswitch enables autostart" '[[ $rc -eq 0 && -f "$HOME/.config/autostart/darky-lightdark.desktop" ]] && [[ "$out" == *"XFCE light/dark sync enabled"* ]]'
 rm -f "$HOME/.config/autostart/darky-lightdark.desktop"
 out="$("$BIN" __test install-autoswitch mate 2>&1)"; rc=$?
-ck "other DE skips autoswitch" '[[ $rc -eq 0 && ! -f "$HOME/.config/autostart/darky-lightdark.desktop" ]] && [[ "$out" == *"skipping automatic light/dark sync"* ]]'
+ck "MATE autoswitch enables autostart" '[[ $rc -eq 0 && -f "$HOME/.config/autostart/darky-lightdark.desktop" ]] && [[ "$out" == *"MATE light/dark sync enabled"* ]]'
+rm -f "$HOME/.config/autostart/darky-lightdark.desktop"
+out="$("$BIN" __test install-autoswitch unknown 2>&1)"; rc=$?
+ck "unknown desktop autoswitch enables autostart" '[[ $rc -eq 0 && -f "$HOME/.config/autostart/darky-lightdark.desktop" ]] && [[ "$out" == *"your desktop light/dark sync enabled"* ]]'
 
 "$BIN" __test install-cli bash >/dev/null 2>&1
 ck "darky-theme CLI installed executable" '[ -x "$HOME/.local/bin/darky-theme" ] && "$HOME/.local/bin/darky-theme" --help >/dev/null 2>&1'
@@ -137,9 +140,37 @@ if command -v timeout >/dev/null 2>&1; then
     : > "$DARKY_TEST_LOG"
     XDG_CURRENT_DESKTOP=XFCE timeout 1 "$BIN" watch >/dev/null 2>&1 || true
     ck "XFCE watcher calls darky-theme theme auto" 'grep -qx "darky-theme theme auto" "$DARKY_TEST_LOG"'
-    out="$(XDG_CURRENT_DESKTOP=MATE timeout 1 "$BIN" watch 2>&1)"; rc=$?
-    ck "unknown-session watcher exits immediately" '[[ $rc -eq 0 && -z "$out" ]]'
+    : > "$DARKY_TEST_LOG"
+    XDG_CURRENT_DESKTOP=MATE timeout 1 "$BIN" watch >/dev/null 2>&1 || true
+    ck "MATE watcher calls darky-theme theme auto" 'grep -qx "darky-theme theme auto" "$DARKY_TEST_LOG"'
+    : > "$DARKY_TEST_LOG"
+    XDG_CURRENT_DESKTOP=LXQt timeout 1 "$BIN" watch >/dev/null 2>&1 || true
+    ck "generic desktop watcher calls darky-theme theme auto" 'grep -qx "darky-theme theme auto" "$DARKY_TEST_LOG"'
 fi
+
+# ── generic desktop light/dark ──
+newhome generic-light
+reset_de; export XDG_CURRENT_DESKTOP=LXQt
+gsettings set org.gnome.desktop.interface color-scheme "prefer-light"
+ck "generic desktop auto resolves blue-light" '[[ "$("$BIN" __test resolve-theme auto)" == blue-light ]]'
+gsettings set org.gnome.desktop.interface color-scheme "prefer-dark"
+ck "generic desktop auto resolves blue" '[[ "$("$BIN" __test resolve-theme auto)" == blue ]]'
+gsettings reset org.gnome.desktop.interface color-scheme
+gsettings reset org.gnome.desktop.interface gtk-theme
+mkdir -p "$HOME/.config/gtk-3.0"
+printf '[Settings]\ngtk-theme-name=Adwaita-dark\n' > "$HOME/.config/gtk-3.0/settings.ini"
+ck "GTK settings.ini dark fallback" '! "$BIN" __test system-is-light >/dev/null 2>&1'
+printf '[Settings]\ngtk-theme-name=Adwaita\n' > "$HOME/.config/gtk-3.0/settings.ini"
+ck "GTK settings.ini light fallback" '"$BIN" __test system-is-light >/dev/null 2>&1'
+
+# ── zsh plugin step is skipped for bash/fish ──
+newhome zsh-skip
+printf '# user zshrc\n' > "$HOME/.zshrc"
+cp "$HOME/.zshrc" "$TEST_TMP/zshrc-before"
+out="$("$BIN" __test install-zsh bash 2>&1)"; rc=$?
+ck "bash skips zsh plugin step silently" '[[ $rc -eq 0 && -z "$out" ]] && cmp -s "$HOME/.zshrc" "$TEST_TMP/zshrc-before"'
+out="$("$BIN" __test install-zsh fish 2>&1)"; rc=$?
+ck "fish skips zsh plugin step silently" '[[ $rc -eq 0 && -z "$out" ]] && cmp -s "$HOME/.zshrc" "$TEST_TMP/zshrc-before"'
 
 # ── GNOME retheme path (dconf profile + theme auto) ──
 newhome gnome-retheme

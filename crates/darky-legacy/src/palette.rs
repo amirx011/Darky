@@ -17,15 +17,19 @@ pub struct Palette {
     pub ff_dim: (i32, i32, i32),
 }
 
-pub const THEMES: [&str; 8] = [
+pub const THEMES: [&str; 12] = [
     "blue",
     "orange",
     "purple",
     "green",
+    "teal",
+    "rose",
     "blue-light",
     "orange-light",
     "purple-light",
     "green-light",
+    "teal-light",
+    "rose-light",
 ];
 
 pub fn hex_rgb(hex: &str) -> (i32, i32, i32) {
@@ -49,6 +53,7 @@ pub fn hex_mix(a: &str, b: &str, pct: i32) -> (i32, i32, i32) {
 }
 
 fn raw(key: &str) -> Option<Palette> {
+    let key = *THEMES.iter().find(|k| **k == key)?;
     let (lname, scheme, cursor_pastel, bg, fg, cursor, colors, accent, light) = match key {
         "blue" => (
             "Darky Blue",
@@ -104,6 +109,34 @@ fn raw(key: &str) -> Option<Palette> {
                 "263241", "FFA0A0", "AAE6B9", "F5DCA5", "BEEBC4", "C6BEF8", "96E1F5", "F3F7FD",
             ],
             "9DD6A4",
+            false,
+        ),
+        "teal" => (
+            "Darky Teal",
+            "DarkyTeal",
+            "5FE0D0",
+            "060D0C",
+            "EFFAF8",
+            "5FE0D0",
+            [
+                "060D0C", "F07178", "8CE99A", "F2D48A", "6CB6FF", "D0A9F5", "5FE0D0", "D8ECEA",
+                "557079", "FF8B92", "A8F5B4", "FFE7A8", "93CBFF", "E3C4FF", "8CF2E6", "EFFAF8",
+            ],
+            "5FE0D0",
+            false,
+        ),
+        "rose" => (
+            "Darky Rose",
+            "DarkyRose",
+            "FF8FB8",
+            "0F070B",
+            "FBEEF4",
+            "FF8FB8",
+            [
+                "0F070B", "FF6B81", "8FD99A", "F5D48A", "8AB4FF", "E2A8FF", "7FE0E8", "F3DCE8",
+                "705262", "FF8FA0", "AFEFB8", "FFE8AC", "A9C8FF", "F0C4FF", "A4EEF3", "FFF3F8",
+            ],
+            "F472B6",
             false,
         ),
         "blue-light" => (
@@ -162,6 +195,34 @@ fn raw(key: &str) -> Option<Palette> {
             "2E7D32",
             true,
         ),
+        "teal-light" => (
+            "Darky Teal Light",
+            "DarkyTealLight",
+            "0D9488",
+            "F1FBFA",
+            "102322",
+            "0D9488",
+            [
+                "1D3331", "B3261E", "2E7D32", "8A6A00", "0F766E", "7C4DBE", "0B7285", "D4F0EC",
+                "3D5955", "D32F2F", "388E3C", "A87F00", "0E8F84", "8E5BD0", "12869B", "FFFFFF",
+            ],
+            "0D9488",
+            true,
+        ),
+        "rose-light" => (
+            "Darky Rose Light",
+            "DarkyRoseLight",
+            "DB2777",
+            "FDF3F8",
+            "2A1621",
+            "DB2777",
+            [
+                "3B2A33", "B3261E", "2E7D32", "8A6A00", "BE185D", "7C4DBE", "0B7285", "F5D8E7",
+                "5C4652", "D32F2F", "388E3C", "A87F00", "DB2777", "8E5BD0", "12869B", "FFFFFF",
+            ],
+            "DB2777",
+            true,
+        ),
         _ => return None,
     };
     let (ar, ag, ab) = hex_rgb(accent);
@@ -171,18 +232,18 @@ fn raw(key: &str) -> Option<Palette> {
         ("#ffffff", 68, "#ffffff", 55)
     };
     let (sr, sg, sb) = hex_mix(accent, ramp_target, ramp_pct);
-    let mut ff_ramp = Vec::with_capacity(15);
-    for i in 0..15 {
+    let mut ff_ramp = Vec::with_capacity(16);
+    for i in 0..16 {
         ff_ramp.push((
-            sr + (ar - sr) * i / 14,
-            sg + (ag - sg) * i / 14,
-            sb + (ab - sb) * i / 14,
+            sr + (ar - sr) * i / 15,
+            sg + (ag - sg) * i / 15,
+            sb + (ab - sb) * i / 15,
         ));
     }
     let ff_user = hex_mix(accent, user_target, user_pct);
     let ff_dim = hex_mix(accent, bg, 35);
     Some(Palette {
-        key: THEMES.iter().copied().find(|k| *k == key).unwrap_or("blue"),
+        key,
         name: lname,
         scheme,
         cursor_pastel,

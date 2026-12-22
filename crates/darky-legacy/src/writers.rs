@@ -2047,7 +2047,7 @@ pub fn setup_fish(config_path_override: Option<&Path>) -> bool {
     // Fish needs starship init in config.fish (not .bashrc/.zshrc).
     add_fish_starship_init(&cfg);
 
-    // The bat banner is opt-in from Darky's settings now, so drop any old
+    // The fastfetch banner is opt-in from Darky's settings now, so drop any old
     // auto-run fastfetch line left behind by previous installs.
     if strip_fastfetch_startup(&cfg) {
         app::success("Fish: removed old fastfetch startup line.");

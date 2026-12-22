@@ -150,12 +150,15 @@ bash tests/run.sh
 ## Legacy theme installer
 
 `crates/darky-legacy` and `legacy/` provide the original shell/theme stack for
-remaining supported terminals, plus Starship, Fastfetch and bat setup:
+remaining supported terminals, plus Starship and Fastfetch setup:
 
 ```bash
 cargo run --manifest-path crates/darky-legacy/Cargo.toml -- install --theme purple --preset glass
 ```
 
+`--theme` accepts all six families (`blue`, `orange`, `purple`, `green`,
+`teal`, `rose`) and their `-light` variants; the installer and desktop
+light/dark sync are desktop-neutral (KDE, GNOME, XFCE and generic sessions).
 See [`legacy/README.md`](legacy/README.md) for install, retheme and uninstall
 details.
 

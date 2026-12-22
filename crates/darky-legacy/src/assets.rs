@@ -3,7 +3,7 @@
 
 pub const PROFILE: &str = include_str!("../../../legacy/Darky.profile");
 
-pub const THEMES: [(&str, &str); 8] = [
+pub const THEMES: [(&str, &str); 12] = [
     (
         "DarkyBlue.colorscheme",
         include_str!("../../../legacy/themes/DarkyBlue.colorscheme"),
@@ -35,6 +35,22 @@ pub const THEMES: [(&str, &str); 8] = [
     (
         "DarkyPurpleLight.colorscheme",
         include_str!("../../../legacy/themes/DarkyPurpleLight.colorscheme"),
+    ),
+    (
+        "DarkyRose.colorscheme",
+        include_str!("../../../legacy/themes/DarkyRose.colorscheme"),
+    ),
+    (
+        "DarkyRoseLight.colorscheme",
+        include_str!("../../../legacy/themes/DarkyRoseLight.colorscheme"),
+    ),
+    (
+        "DarkyTeal.colorscheme",
+        include_str!("../../../legacy/themes/DarkyTeal.colorscheme"),
+    ),
+    (
+        "DarkyTealLight.colorscheme",
+        include_str!("../../../legacy/themes/DarkyTealLight.colorscheme"),
     ),
 ];
 

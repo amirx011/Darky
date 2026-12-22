@@ -114,7 +114,7 @@ pub struct Config {
     pub close_on_exit: bool,
     /// User-overridable shortcuts, keyed by action name.
     pub keybindings: std::collections::BTreeMap<String, String>,
-    /// Show the fastfetch bat banner in each new tab (opt-in, off by default).
+    /// Show the fastfetch system banner in each new tab (opt-in, off by default).
     pub show_banner: bool,
     pub confirm_paste: bool,
     /// OSC 52 clipboard writes are opt-in because terminal output is untrusted.
@@ -596,7 +596,7 @@ impl Config {
         out.push_str("# starship_theme: darky-blue ... darky-rose-light\n");
         out.push_str(&format!("starship_theme {}\n", self.starship_theme));
         out.push_str(&format!("close_on_exit {}\n", yes_no(self.close_on_exit)));
-        out.push_str("# show_banner: print the fastfetch bat banner in each new tab\n");
+        out.push_str("# show_banner: print the fastfetch system banner in each new tab\n");
         out.push_str(&format!("show_banner {}\n", yes_no(self.show_banner)));
         out.push_str(&format!("confirm_paste {}\n", yes_no(self.confirm_paste)));
         out.push_str(&format!("allow_osc52 {}\n", yes_no(self.allow_osc52)));

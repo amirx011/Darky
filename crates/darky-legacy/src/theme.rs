@@ -4,7 +4,7 @@
 use crate::app;
 use crate::palette::{self, Palette};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const TERMINAL_TABLE: [(&str, &str); 13] = [
@@ -249,89 +249,208 @@ fn trim_quotes(s: &str) -> String {
         .to_string()
 }
 
-pub fn gnome_is_light() -> bool {
-    let home = app::home();
-    if app::cmd_exists("gsettings") {
-        let scheme = app::capture_trim(
-            "gsettings",
-            &["get", "org.gnome.desktop.interface", "color-scheme"],
-        )
+fn gsettings_interface_is_light(schema: &str) -> Option<bool> {
+    if !app::cmd_exists("gsettings") {
+        return None;
+    }
+    let scheme = app::capture_trim("gsettings", &["get", schema, "color-scheme"])
         .to_ascii_lowercase()
         .replace(['\'', '"', ' '], "");
-        if scheme.contains("prefer-dark") {
-            return false;
+    if scheme.contains("prefer-dark") {
+        return Some(false);
+    }
+    if scheme.contains("prefer-light") {
+        return Some(true);
+    }
+    let gtk = trim_quotes(&app::capture_trim(
+        "gsettings",
+        &["get", schema, "gtk-theme"],
+    ));
+    if gtk.is_empty() {
+        return None;
+    }
+    Some(!gtk.to_ascii_lowercase().contains("dark"))
+}
+
+fn gtk_settings_file_is_light(path: &Path) -> Option<bool> {
+    if !path.is_file() {
+        return None;
+    }
+    let text = app::read_lossy(path);
+    let mut in_settings = false;
+    let mut prefer_dark = false;
+    for line in text.lines() {
+        if line.starts_with('[') {
+            in_settings = line == "[Settings]";
+            continue;
         }
-        if scheme.contains("prefer-light") {
-            return true;
+        if !in_settings {
+            continue;
         }
-        let gtk = trim_quotes(&app::capture_trim(
-            "gsettings",
-            &["get", "org.gnome.desktop.interface", "gtk-theme"],
-        ));
-        if gtk.to_ascii_lowercase().contains("dark") {
-            return false;
+        if let Some(v) = line.strip_prefix("gtk-theme-name=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(!v.to_ascii_lowercase().contains("dark"));
+            }
         }
-        if !gtk.is_empty() {
-            return true;
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "gtk-application-prefer-dark-theme" {
+                prefer_dark = matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true");
+            }
         }
     }
+    if prefer_dark {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// GTK theme fallback shared by GNOME-like and generic desktops.
+fn gtk_fallback_is_light() -> Option<bool> {
     if let Some(gtk) = app::env_nonempty("GTK_THEME") {
-        return !gtk.to_ascii_lowercase().contains("dark");
+        return Some(!gtk.to_ascii_lowercase().contains("dark"));
     }
-    let ini = home.join(".config/gtk-3.0/settings.ini");
-    if ini.is_file() {
-        let text = app::read_lossy(&ini);
-        let mut in_settings = false;
-        for line in text.lines() {
-            if line.starts_with('[') {
-                in_settings = line == "[Settings]";
-                continue;
-            }
-            if in_settings {
-                if let Some(v) = line.strip_prefix("gtk-theme-name=") {
-                    let v = v.trim();
-                    if v.to_ascii_lowercase().contains("dark") {
-                        return false;
-                    }
-                    if !v.is_empty() {
-                        return true;
-                    }
-                }
-            }
+    let home = app::home();
+    for path in [
+        home.join(".config/gtk-4.0/settings.ini"),
+        home.join(".config/gtk-3.0/settings.ini"),
+    ] {
+        if let Some(light) = gtk_settings_file_is_light(&path) {
+            return Some(light);
         }
     }
-    false
+    None
+}
+
+pub fn gnome_is_light() -> bool {
+    if let Some(light) = gsettings_interface_is_light("org.gnome.desktop.interface") {
+        return light;
+    }
+    gtk_fallback_is_light().unwrap_or(false)
+}
+
+fn xfce_theme_setting() -> Option<String> {
+    if !app::cmd_exists("xfconf-query") {
+        return None;
+    }
+    let theme = app::capture_trim("xfconf-query", &["-c", "xsettings", "-p", "/Net/ThemeName"]);
+    (!theme.is_empty()).then_some(theme)
 }
 
 pub fn xfce_is_light() -> bool {
-    if !app::cmd_exists("xfconf-query") {
-        return false;
+    if let Some(theme) = xfce_theme_setting() {
+        return !theme.to_ascii_lowercase().contains("dark");
     }
-    let theme = app::capture_trim("xfconf-query", &["-c", "xsettings", "-p", "/Net/ThemeName"]);
-    let lower = theme.to_ascii_lowercase();
-    if lower.contains("dark") {
-        false
-    } else {
-        !theme.is_empty()
+    gtk_fallback_is_light().unwrap_or(false)
+}
+
+fn gsettings_schema_for(desktop: &str) -> Option<&'static str> {
+    if !app::cmd_exists("gsettings") {
+        return None;
     }
+    let candidates: &[&'static str] = match desktop {
+        "cinnamon" => &[
+            "org.cinnamon.desktop.interface",
+            "org.gnome.desktop.interface",
+        ],
+        "mate" => &["org.mate.interface", "org.gnome.desktop.interface"],
+        _ => &["org.gnome.desktop.interface"],
+    };
+    let schemas = app::run_capture("gsettings", &["list-schemas"]).unwrap_or_default();
+    candidates
+        .iter()
+        .copied()
+        .find(|schema| schemas.lines().any(|line| line == *schema))
+}
+
+fn generic_is_light(desktop: &str) -> bool {
+    if desktop == "xfce" {
+        if let Some(theme) = xfce_theme_setting() {
+            return !theme.to_ascii_lowercase().contains("dark");
+        }
+    }
+    if let Some(schema) = gsettings_schema_for(desktop) {
+        if let Some(light) = gsettings_interface_is_light(schema) {
+            return light;
+        }
+    }
+    if desktop != "kde" && desktop != "xfce" {
+        if let Some(theme) = xfce_theme_setting() {
+            return !theme.to_ascii_lowercase().contains("dark");
+        }
+    }
+    gtk_fallback_is_light().unwrap_or(false)
 }
 
 pub fn system_is_light() -> bool {
-    match mode_desktop().as_str() {
-        "gnome" => gnome_is_light(),
-        "kde" => plasma_is_light(),
-        "xfce" => xfce_is_light(),
-        _ => {
-            if app::cmd_exists("gsettings") {
-                if let Some(schemas) = app::run_capture("gsettings", &["list-schemas"]) {
-                    if schemas.lines().any(|l| l == "org.gnome.desktop.interface") {
-                        return gnome_is_light();
-                    }
-                }
+    let desktop = mode_desktop();
+    match desktop.as_str() {
+        "kde" => {
+            if app::cmd_exists("kreadconfig6")
+                || app::cmd_exists("kreadconfig5")
+                || app::home().join(".config/kdeglobals").is_file()
+            {
+                plasma_is_light()
+            } else {
+                generic_is_light(&desktop)
             }
-            false
+        }
+        "gnome" | "unity" => gnome_is_light(),
+        _ => generic_is_light(&desktop),
+    }
+}
+
+/// Snapshot of every readable desktop appearance source. The watcher compares
+/// this string and re-applies `theme auto` whenever any value changes.
+pub fn appearance_signature() -> String {
+    let mut out = String::new();
+    let desktop = mode_desktop();
+    // KDE does not use gsettings for its own appearance; avoid spawning it
+    // every poll on Plasma sessions.
+    if desktop != "kde" {
+        if let Some(schema) = gsettings_schema_for(&desktop) {
+            let scheme = app::capture_trim("gsettings", &["get", schema, "color-scheme"]);
+            let gtk = app::capture_trim("gsettings", &["get", schema, "gtk-theme"]);
+            out.push_str(&format!("{schema}:{scheme}:{gtk}\n"));
         }
     }
+    for tool in ["kreadconfig6", "kreadconfig5"] {
+        if app::cmd_exists(tool) {
+            let scheme = app::capture_trim(
+                tool,
+                &[
+                    "--file",
+                    "kdeglobals",
+                    "--group",
+                    "General",
+                    "--key",
+                    "ColorScheme",
+                ],
+            );
+            out.push_str(&format!("{tool}:{scheme}\n"));
+            break;
+        }
+    }
+    let kdeglobals = app::home().join(".config/kdeglobals");
+    if kdeglobals.is_file() {
+        out.push_str(&format!("kdeglobals:{}\n", app::read_lossy(&kdeglobals)));
+    }
+    if let Some(theme) = xfce_theme_setting() {
+        out.push_str(&format!("xfce:{theme}\n"));
+    }
+    if let Some(gtk) = app::env_nonempty("GTK_THEME") {
+        out.push_str(&format!("env:{gtk}\n"));
+    }
+    for path in [
+        app::home().join(".config/gtk-4.0/settings.ini"),
+        app::home().join(".config/gtk-3.0/settings.ini"),
+    ] {
+        if path.is_file() {
+            out.push_str(&format!("{}:{}\n", path.display(), app::read_lossy(&path)));
+        }
+    }
+    out
 }
 
 pub fn resolve_theme_name(want: &str) -> Option<String> {

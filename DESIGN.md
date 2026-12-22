@@ -68,9 +68,12 @@ text and decorations keep their own alpha.
 Run-to-run stability: axis-aligned quads with no radius/border snap to whole
 pixels. Terminal text is grouped into runs by (colour, weight, italic, script
 class). ASCII runs shape as one buffer (fast path); every other glyph is pinned
-to the cell it owns and clipped to that cell, so fallback fonts (Persian, CJK,
-emoji, Nerd Icons) can never push the rest of the row out of the grid.
-Right-to-left scripts get their own run so cosmic-text applies bidi ordering.
+to the cell it owns so fallback fonts (Persian, CJK, emoji, Nerd Icons) can
+never push the rest of the row out of the grid. Right-to-left runs stay clipped
+to their cells; single-cell glyph runs clip vertically to the row band but may
+overflow horizontally into the viewport, because Nerd Font icons have a wider
+advance than one monospace cell. Right-to-left scripts get their own run so
+cosmic-text applies bidi ordering.
 
 Buffer uploads use `bytemuck::cast_slice` on `#[repr(C)]` POD structs; there is
 no `unsafe` transmute left in the renderer.

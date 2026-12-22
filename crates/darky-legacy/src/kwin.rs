@@ -243,15 +243,24 @@ pub fn apply_kwin_glass(terminals: &[String]) {
     apply_kwin_glass_inner(terminals);
 }
 
-/// KDE-only entry point, mirroring the shell's `apply_desktop_glass` guard.
+/// Desktop-aware glass entry point.
 ///
-/// Returns true when the KWin step ran (desktop is `kde` and a kwriteconfig
-/// tool was found), false otherwise.
+/// KDE Plasma uses KWin blur plus window rules; Hyprland configures blur in
+/// its own file; other desktops keep their compositor's glass settings.
 pub fn apply_desktop_glass(desktop: &str, terminals: &[String]) -> bool {
-    if desktop != "kde" {
-        return false;
+    if desktop == "kde" {
+        return apply_kwin_glass_inner(terminals);
     }
-    apply_kwin_glass_inner(terminals)
+    if desktop == "hyprland" {
+        app::info(
+            "Hyprland detected — blur and opacity are configured in the Hyprland config step.",
+        );
+    } else {
+        app::info(&format!(
+            "Glass on {desktop}: keeping your desktop compositor's blur/opacity; terminal transparency is still applied."
+        ));
+    }
+    false
 }
 
 /// Restore the previous blur setting and remove Darky's KWin rule groups.

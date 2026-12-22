@@ -53,9 +53,10 @@ Usage: darky-legacy install [options]
 
 Options:
   --theme <name>   Terminal colour theme. Dark: blue (default), orange, purple,
-                   green. Light: blue-light, orange-light, purple-light,
-                   green-light. Also: light, dark (variant of the current
-                   theme) and auto (follow the desktop's light/dark mode).
+                   green, teal, rose. Light: add -light to any family
+                   (blue-light, orange-light, purple-light, green-light,
+                   teal-light, rose-light). Also: light, dark (variant of the
+                   current theme) and auto (follow the desktop's light/dark mode).
   --preset <name>
                    Darky surface preset: matte (88%, default), glass
                    (80%) or solid (100%). Written to
@@ -89,7 +90,7 @@ fn parse_preset_arg(opts: &mut InstallOptions, raw: &str) -> Result<(), String> 
 fn parse_theme_arg(opts: &mut InstallOptions, raw: &str) -> Result<(), String> {
     let Some(key) = theme::resolve_theme_name(raw) else {
         return Err(format!(
-            "Unknown theme '{raw}'. Use: blue, orange, purple, green (or a -light variant)."
+            "Unknown theme '{raw}'. Use: blue, orange, purple, green, teal, rose (or a -light variant)."
         ));
     };
     opts.theme_key = Some(key);
@@ -117,7 +118,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallOptions, String> {
                 i += 1;
                 if i >= args.len() {
                     return Err(
-                        "--theme needs a value: blue, orange, purple, green (or a -light variant)."
+                        "--theme needs a value: blue, orange, purple, green, teal, rose (or a -light variant)."
                             .into(),
                     );
                 }
@@ -169,12 +170,15 @@ pub fn choose_theme(opts: &mut InstallOptions) -> bool {
     println!("  2) Darky Orange  Papirus deep orange");
     println!("  3) Darky Purple  Dracula purple");
     println!("  4) Darky Green   pastel green");
+    println!("  5) Darky Teal    deep teal");
+    println!("  6) Darky Rose    soft rose");
     println!();
-    println!("  Light variants: --theme blue-light (or run 'darky-theme theme light' later).");
+    println!("  Light variants: add -light (e.g. --theme blue-light, teal-light, rose-light),");
+    println!("  or run 'darky-theme theme light' later.");
     println!();
     loop {
         print!(
-            "{}Pick a theme [1-4 / name, Enter = blue]:{} ",
+            "{}Pick a theme [1-6 / name, Enter = blue]:{} ",
             app::BOLD,
             app::RESET
         );
@@ -183,17 +187,22 @@ pub fn choose_theme(opts: &mut InstallOptions) -> bool {
         let _ = io::stdin().read_line(&mut ans);
         let ans = ans.trim().to_ascii_lowercase();
         let key = match ans.as_str() {
-            "" | "1" | "blue" | "b" => "blue",
-            "2" | "orange" | "o" => "orange",
-            "3" | "purple" | "p" => "purple",
-            "4" | "green" | "g" => "green",
+            "" | "1" | "blue" | "b" => "blue".to_string(),
+            "2" | "orange" | "o" => "orange".to_string(),
+            "3" | "purple" | "p" => "purple".to_string(),
+            "4" | "green" | "g" => "green".to_string(),
+            "5" | "teal" | "t" => "teal".to_string(),
+            "6" | "rose" | "r" => "rose".to_string(),
+            other if palette::THEMES.contains(&other) => other.to_string(),
             _ => {
-                println!("Please enter 1-4, or blue / orange / purple / green.");
+                println!(
+                    "Please enter 1-6, or blue / orange / purple / green / teal / rose (or a -light variant)."
+                );
                 continue;
             }
         };
-        pal = palette::get(key).unwrap();
-        opts.theme_key = Some(key.to_string());
+        pal = palette::get(&key).unwrap();
+        opts.theme_key = Some(key);
         opts.theme_chosen = true;
         break;
     }
@@ -276,7 +285,9 @@ pub fn install_rounded_corners(desktop: &str) -> bool {
         return true;
     }
     if desktop != "kde" {
-        app::info("Rounded corners are only configured for KDE and Hyprland. Skipping.");
+        app::info(&format!(
+            "Rounded corners on {desktop} are managed by your desktop/compositor — no extra config needed."
+        ));
         return true;
     }
     if !app::ask("  Enable rounded window corners?") {
@@ -535,7 +546,7 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
         app::RESET
     );
     println!(
-        "{}║     Darky-Plasma Installer     ║{}",
+        "{}║        Darky Installer         ║{}",
         app::CYAN,
         app::RESET
     );

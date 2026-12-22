@@ -6,6 +6,7 @@
 use crate::app;
 use crate::config as cfg;
 use crate::distro;
+use crate::extras;
 use crate::hypr;
 use crate::kwin;
 use crate::shell;
@@ -59,10 +60,6 @@ fn manager() -> String {
         }
         Err(e) => app::error_exit(&e),
     }
-}
-
-fn legacy_dir() -> PathBuf {
-    app::assets_dir()
 }
 
 fn basename(path: &Path) -> String {
@@ -197,24 +194,13 @@ fn binary_is_darky_app(path: &Path) -> bool {
             .any(|w| w == b"DARKY_TERMINAL_CONFIG")
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::read(a), fs::read(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
 // ─── Step 1: KDE Rounded Corners ──────────────
 
 /// Remove the rounded-corner tweaks (Breeze effect keys, the old COPR
 /// package and Darky's glass rules), then reconfigure KWin live.
 pub fn remove_rounded_corners() -> bool {
     println!();
-    println!(
-        "{}━━━ Step 1: KDE Rounded Corners ━━━{}",
-        app::BOLD,
-        app::RESET
-    );
+    println!("{}━━━ Step 1: Rounded Corners ━━━{}", app::BOLD, app::RESET);
 
     let kwc = if app::cmd_exists("kwriteconfig6") {
         Some("kwriteconfig6")
@@ -758,6 +744,30 @@ pub fn remove_darky_cli_inner(force_confirm: bool) -> bool {
 
 // ─── Step 4: Darky fastfetch configs ──────────
 
+/// ASCII bat logo shipped by older Darky installs. Kept here only so the
+/// uninstaller can recognize and remove that legacy file after it was dropped
+/// from the asset set.
+const LEGACY_BAT_BODY: &str = r#"    =/\                 /\=
+    / \'._   (\_/)   _.'/ \
+   / .''._'--(o.o)--'_.''. \
+  /.' _/ |`'=/ " \='`| \_ `.\
+ /` .' `\;-,'\___/',-;/` '. '\
+/.-'       `\(-V-)/`       `-.\
+`            "   "            `
+"#;
+
+fn is_darky_fastfetch_config(path: &Path) -> bool {
+    path.is_file()
+        && (app::file_contains(path, extras::FASTFETCH_MARKER)
+            || app::file_contains(path, "bat.txt"))
+}
+
+fn is_legacy_darky_bat(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|body| body == LEGACY_BAT_BODY)
+        .unwrap_or(false)
+}
+
 /// Shell-compatible entry point: removes Darky-owned fastfetch configs and
 /// restores snapshots belonging to another dotfile setup.
 pub fn remove_darky_configs() -> bool {
@@ -775,20 +785,19 @@ pub fn remove_darky_configs_inner(force_confirm: bool) -> bool {
 
     let home = app::home();
     let ffdir = home.join(".config/fastfetch");
-    let repo_bat = legacy_dir().join("bat.txt");
 
     // Only claim files that are actually Darky's. A user config.jsonc that
-    // never referenced the Darky bat (because the copy step was declined)
-    // must survive the uninstall.
+    // never carried Darky's marker (or referenced the old bat logo) must
+    // survive the uninstall.
     let mut has_files = false;
     for name in ["config.jsonc", "config-startup.jsonc"] {
         let file = ffdir.join(name);
-        if file.is_file() && app::file_contains(&file, "bat.txt") {
+        if is_darky_fastfetch_config(&file) {
             has_files = true;
         }
     }
     let ff_bat = ffdir.join("bat.txt");
-    if ff_bat.is_file() && repo_bat.is_file() && same_file(&ff_bat, &repo_bat) {
+    if ff_bat.is_file() && is_legacy_darky_bat(&ff_bat) {
         has_files = true;
     }
 
@@ -806,16 +815,11 @@ pub fn remove_darky_configs_inner(force_confirm: bool) -> bool {
     let mut removed: Vec<&str> = Vec::new();
     for name in ["config.jsonc", "config-startup.jsonc"] {
         let file = ffdir.join(name);
-        if file.is_file() && app::file_contains(&file, "bat.txt") && fs::remove_file(&file).is_ok()
-        {
+        if is_darky_fastfetch_config(&file) && fs::remove_file(&file).is_ok() {
             removed.push(name);
         }
     }
-    if ff_bat.is_file()
-        && repo_bat.is_file()
-        && same_file(&ff_bat, &repo_bat)
-        && fs::remove_file(&ff_bat).is_ok()
-    {
+    if ff_bat.is_file() && is_legacy_darky_bat(&ff_bat) && fs::remove_file(&ff_bat).is_ok() {
         removed.push("bat.txt");
     }
     app::success("Darky fastfetch configs removed.");
@@ -1092,7 +1096,7 @@ pub fn uninstall_main(args: &[String]) -> i32 {
         app::RESET
     );
     println!(
-        "{}{}║    Darky-Plasma Uninstaller    ║{}",
+        "{}{}║       Darky Uninstaller        ║{}",
         app::BOLD,
         app::RED,
         app::RESET

@@ -578,6 +578,27 @@ struct TermRun {
     italic: bool,
 }
 
+/// Clip rectangle for a shaped terminal run.
+///
+/// ASCII runs shape across their cells and only clip to the viewport. RTL runs
+/// stay inside their own cells. Single-cell glyphs (fallback fonts, emoji,
+/// Nerd Icons) clip to the row band but may overflow horizontally inside the
+/// viewport, because icon glyphs are wider than one monospace cell.
+fn run_clip_rect(
+    kind: RunKind,
+    clip: Rect,
+    x: f32,
+    w: f32,
+    row_y: f32,
+    cell_h: f32,
+) -> Option<Rect> {
+    match kind {
+        RunKind::Ascii => Some(clip),
+        RunKind::Cell => clip.intersect(&Rect::new(clip.x, row_y, clip.w, cell_h)),
+        RunKind::Rtl => clip.intersect(&Rect::new(x, row_y, w, cell_h)),
+    }
+}
+
 /// Arabic, Hebrew, Syriac, Thaana, NKo and the Arabic presentation forms.
 fn is_rtl_char(ch: char) -> bool {
     matches!(ch as u32,
@@ -1788,14 +1809,11 @@ impl<'a> FrameBuilder<'a> {
             let x = ox + run.start as f32 * cell_w;
             let w = run.end.saturating_sub(run.start).max(1) as f32 * cell_w;
             // Glyphs from fallback fonts (Persian, CJK, emoji, Nerd Icons) do
-            // not have a monospace advance equal to `cell_w`. Clip every
-            // non-ASCII run to its own cells so one glyph can never shift the
-            // rest of the row.
-            let clip_rect = if run.kind == RunKind::Ascii {
-                Some(clip)
-            } else {
-                clip.intersect(&Rect::new(x, row_y, w, cell_h))
-            };
+            // not have a monospace advance equal to `cell_w`. Each glyph is
+            // still pinned to its own cell so it cannot shift the rest of the
+            // row, but a Nerd Font icon can be wider than one cell and must be
+            // allowed to overflow horizontally into the viewport.
+            let clip_rect = run_clip_rect(run.kind, clip, x, w, row_y, cell_h);
             let Some(clip_rect) = clip_rect else { return };
             scene.text(TextItem {
                 x,
@@ -4240,6 +4258,29 @@ mod tests {
         // Out-of-range offsets are clamped to the track.
         let clamped = scrollbar_thumb(track, 24, 10, 999, 22.0);
         assert!((clamped.y - track.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cell_glyphs_can_overflow_horizontally_but_rtl_stays_in_cell() {
+        let viewport = Rect::new(10.0, 20.0, 800.0, 400.0);
+        let row_y = 120.0;
+        // A Nerd Font icon pinned in one 8px cell may draw past its cell into
+        // the viewport instead of being clipped at the cell edge.
+        let cell =
+            run_clip_rect(RunKind::Cell, viewport, 82.0, 8.0, row_y, 16.0).expect("cell clip");
+        assert_eq!(cell.x, viewport.x);
+        assert_eq!(cell.w, viewport.w);
+        assert_eq!(cell.y, row_y);
+        assert_eq!(cell.h, 16.0);
+        // RTL runs stay clipped to the run's own cells.
+        let rtl = run_clip_rect(RunKind::Rtl, viewport, 82.0, 16.0, row_y, 16.0).expect("rtl clip");
+        assert_eq!(rtl.x, 82.0);
+        assert_eq!(rtl.w, 16.0);
+        // Everything still clips to the viewport vertically.
+        let top_row =
+            run_clip_rect(RunKind::Cell, viewport, 82.0, 8.0, 12.0, 16.0).expect("top clip");
+        assert_eq!(top_row.y, viewport.y);
+        assert_eq!(top_row.bottom(), 28.0);
     }
 
     #[test]
