@@ -747,7 +747,7 @@ pub fn remove_darky_cli_inner(force_confirm: bool) -> bool {
 /// ASCII bat logo shipped by older Darky installs. Kept here only so the
 /// uninstaller can recognize and remove that legacy file after it was dropped
 /// from the asset set.
-const LEGACY_BAT_BODY: &str = r#"    =/\                 /\=
+pub(crate) const LEGACY_BAT_BODY: &str = r#"    =/\                 /\=
     / \'._   (\_/)   _.'/ \
    / .''._'--(o.o)--'_.''. \
   /.' _/ |`'=/ " \='`| \_ `.\

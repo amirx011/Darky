@@ -166,12 +166,15 @@ resulting change is persisted with the debounced config writer.
   into a new tab and has no `showBanner` / `show_banner` option. The startup
   banner lives only in `darky-legacy` as an opt-in shell-rc line
   (`fastfetch --config ~/.config/fastfetch/config-startup.jsonc`) enabled
-  during the legacy install; it renders Darky's bat logo
-  (`~/.config/fastfetch/bat.txt`), not the OS/distribution logo. Darky-managed
-  `config.jsonc` and Starship's `palette` line are resynchronised when the
-  resolved theme or light/dark mode changes (light palettes use darker,
-  readable ANSI and prompt colours); custom files and the legacy startup
-  config are left untouched by the app.
+  during the legacy install. Darky's Fastfetch templates use the normal
+  built-in OS logo (`"type": "auto"`, auto-detected per Linux distribution
+  and tinted with the Darky theme) instead of a bundled bat file; no
+  `~/.config/fastfetch/bat.txt` is created, and old Darky-owned copies are
+  cleaned up on retheme. Darky-managed `config.jsonc` and
+  Starship's `palette` line are resynchronised when the resolved theme or
+  light/dark mode changes (light palettes use darker, readable ANSI and
+  prompt colours); custom files and the legacy startup config are left
+  untouched by the app.
 - **Human-editable config:** `~/.config/darky/darky.conf` is a commented
   flat `option value` mirror of `config.json` created on first launch. It is parsed
   with `Config::apply_conf` on top of the JSON values and rewritten with

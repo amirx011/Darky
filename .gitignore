@@ -35,3 +35,6 @@ packaging/out/
 __pycache__/
 *.pyc
 crates/**/Cargo.lock
+
+# ___ Backup_______________________________
+darky-sessions-backup-*.zst

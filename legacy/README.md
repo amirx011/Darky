@@ -26,7 +26,8 @@ cargo run --manifest-path crates/darky-legacy/Cargo.toml -- uninstall
 Interactive installs always prompt for the colour family, the surface preset
 and whether to enable the opt-in Fastfetch startup banner
 (`fastfetch --config ~/.config/fastfetch/config-startup.jsonc` in the shell
-rc, using Darky's bat logo). Any `--theme`, `--preset` or `--startup-banner`
+rc, using the normal Fastfetch logo for the detected Linux distribution,
+tinted with the Darky theme). Any `--theme`, `--preset` or `--startup-banner`
 flag pre-fills the prompt default; for scripted (non-interactive) installs
 the flags are used directly. The startup banner can also be toggled later with
 `darky-theme banner on|off|status`.

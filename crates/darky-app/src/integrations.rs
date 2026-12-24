@@ -17,9 +17,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const STARSHIP_TEMPLATE: &str = include_str!("../../../legacy/starship.toml");
 pub const FASTFETCH_MARKER: &str = "// Darky fastfetch config";
 const FASTFETCH_TEMPLATE: &str = include_str!("../../../legacy/config.jsonc");
-const FASTFETCH_BAT_TEMPLATE: &str = include_str!("../../../legacy/bat.txt");
 const TEMPLATE_LOGO_ACCENT: &str = "#94B9F8";
 const TEMPLATE_LOGO_DETAIL: &str = "#F3F7FD";
+/// Old Darky bat logo kept only so upgrades and uninstall can recognize it.
+const LEGACY_BAT_BODY: &str = r#"    =/\                 /\=
+    / \'._   (\_/)   _.'/ \
+   / .''._'--(o.o)--'_.''. \
+  /.' _/ |`'=/ " \='`| \_ `.\
+ /` .' `\;-,'\___/',-;/` '. '\
+/.-'       `\(-V-)/`       `-.\
+`            "   "            `
+"#;
 
 pub const SHELL_IDS: [&str; 3] = ["bash", "zsh", "fish"];
 
@@ -446,6 +454,7 @@ pub fn fastfetch_config_for(theme: &ThemeDef) -> String {
 }
 
 fn is_darky_fastfetch_config(text: &str) -> bool {
+    // Keep recognizing the retired bat-based template so upgrades replace it.
     text.contains(FASTFETCH_MARKER) || text.contains("bat.txt")
 }
 
@@ -468,7 +477,10 @@ pub fn apply_fastfetch_theme(theme: &ThemeDef, config_base: &Path) -> bool {
         changed = true;
     }
     let bat = dir.join("bat.txt");
-    if !bat.is_file() && write_atomic(&bat, FASTFETCH_BAT_TEMPLATE).is_ok() {
+    let owned_bat = fs::read_to_string(&bat)
+        .map(|body| body == LEGACY_BAT_BODY)
+        .unwrap_or(false);
+    if owned_bat && fs::remove_file(&bat).is_ok() {
         changed = true;
     }
     changed
@@ -1313,12 +1325,14 @@ mod tests {
     }
 
     #[test]
-    fn fastfetch_sync_uses_bat_logo_and_rethemes_light_output() {
+    fn fastfetch_sync_uses_normal_os_logo_and_rethemes_light_output() {
         let presets = darky_render::presets();
         let light = presets.themes.get("blue-light").unwrap();
         let config = fastfetch_config_for(light);
-        assert!(config.contains("\"type\": \"file\""));
-        assert!(config.contains("\"source\": \"~/.config/fastfetch/bat.txt\""));
+        assert!(config.contains("\"type\": \"auto\""));
+        assert!(!config.contains("\"type\": \"small\""));
+        assert!(!config.contains("\"source\""));
+        assert!(!config.contains("bat.txt"));
         assert!(config.contains(&format!("#{}", light.accent.trim_start_matches('#'))));
         assert!(!config.contains("38;5;"));
         assert!(!config.contains("[96m"));
@@ -1334,11 +1348,9 @@ mod tests {
         .unwrap();
         let startup = format!("{FASTFETCH_MARKER}\n{{\"logo\":{{\"type\":\"file\"}}}}\n");
         fs::write(ffdir.join("config-startup.jsonc"), &startup).unwrap();
+        fs::write(ffdir.join("bat.txt"), LEGACY_BAT_BODY).unwrap();
         assert!(apply_fastfetch_theme(light, &dir));
-        assert_eq!(
-            fs::read_to_string(ffdir.join("bat.txt")).unwrap(),
-            FASTFETCH_BAT_TEMPLATE
-        );
+        assert!(!ffdir.join("bat.txt").exists());
         assert_eq!(
             fs::read_to_string(ffdir.join("config.jsonc")).unwrap(),
             config
@@ -1356,6 +1368,7 @@ mod tests {
         let custom = "{\"logo\":{\"type\":\"auto\"},\"modules\":[]}\n";
         fs::write(custom_ff.join("config.jsonc"), custom).unwrap();
         fs::write(custom_ff.join("config-startup.jsonc"), custom).unwrap();
+        fs::write(custom_ff.join("bat.txt"), "my own bat\n").unwrap();
         assert!(!apply_fastfetch_theme(light, &custom_dir));
         assert_eq!(
             fs::read_to_string(custom_ff.join("config.jsonc")).unwrap(),
@@ -1365,7 +1378,10 @@ mod tests {
             fs::read_to_string(custom_ff.join("config-startup.jsonc")).unwrap(),
             custom
         );
-        assert!(!custom_ff.join("bat.txt").exists());
+        assert_eq!(
+            fs::read_to_string(custom_ff.join("bat.txt")).unwrap(),
+            "my own bat\n"
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&custom_dir);
     }

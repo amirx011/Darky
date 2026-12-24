@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fastfetch config uses the Darky bat logo (not the distro logo) and shows the
-# local IP; retheme migrates both existing fastfetch configs and restores bat.txt.
+# Fastfetch config uses the normal per-OS built-in logo (type auto) instead of
+# the old bat and shows the local IP; retheme migrates old configs.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 export PATH="$ROOT/tests/fakebin:/usr/bin:/bin"
 
@@ -22,21 +22,30 @@ cat > "$HOME/.config/fastfetch/config-startup.jsonc" <<'JSON'
   "modules": []
 }
 JSON
+cat > "$HOME/.config/fastfetch/bat.txt" <<'BAT'
+    =/\                 /\=
+    / \'._   (\_/)   _.'/ \
+   / .''._'--(o.o)--'_.''. \
+  /.' _/ |`'=/ " \='`| \_ `.\
+ /` .' `\;-,'\___/',-;/` '. '\
+/.-'       `\(-V-)/`       `-.\
+`            "   "            `
+BAT
 out="$(XDG_CURRENT_DESKTOP=KDE "$BIN" --retheme --theme purple 2>&1)"; rc=$?
 ck "retheme completes with existing fastfetch config" '[[ $rc -eq 0 && "$out" == *"Theme switched to Darky Purple."* ]]'
 cfg="$HOME/.config/fastfetch/config.jsonc"
 startup="$HOME/.config/fastfetch/config-startup.jsonc"
 ck "fastfetch config marked as Darky" 'grep -q "^// Darky fastfetch config" "$cfg" && grep -q "^// Darky fastfetch config" "$startup"'
-ck "fastfetch uses Darky bat logo" 'grep -q "\"type\": \"file\"" "$cfg" && grep -q "\"source\": \"~/.config/fastfetch/bat.txt\"" "$cfg" && ! grep -q "\"type\": \"auto\"" "$cfg" && cmp -s "$HOME/.config/fastfetch/bat.txt" "$LEGACY/bat.txt"'
-ck "startup banner uses Darky bat logo" 'grep -q "\"type\": \"file\"" "$startup" && grep -q "\"source\": \"~/.config/fastfetch/bat.txt\"" "$startup" && ! grep -q "\"type\": \"auto\"" "$startup"'
+ck "fastfetch uses normal OS logo" 'grep -q "\"type\": \"auto\"" "$cfg" && ! grep -q "\"type\": \"small\"" "$cfg" && ! grep -q "\"source\"" "$cfg" && ! grep -q "bat.txt" "$cfg" && [ ! -e "$HOME/.config/fastfetch/bat.txt" ]'
+ck "startup banner uses normal OS logo" 'grep -q "\"type\": \"auto\"" "$startup" && ! grep -q "\"type\": \"small\"" "$startup" && ! grep -q "\"source\"" "$startup" && ! grep -q "bat.txt" "$startup"'
 ck "fastfetch lists local IP" 'grep -q "\"type\": \"localip\"" "$cfg" && grep -q "Local IP" "$cfg"'
 ck "local IP row uses themed true colour" 'grep -q "38;2;" "$cfg" && ! grep -q "38;5;240m" "$cfg"'
-ck "legacy fastfetch assets use Darky bat logo and local IP" 'grep -q "\"source\": \"~/.config/fastfetch/bat.txt\"" "$LEGACY/config.jsonc" "$LEGACY/config-startup.jsonc" && [ -s "$LEGACY/bat.txt" ] && ! grep -q "\"type\": \"auto\"" "$LEGACY/config.jsonc" "$LEGACY/config-startup.jsonc" && grep -q "\"type\": \"localip\"" "$LEGACY/config.jsonc"'
+ck "legacy fastfetch assets use normal OS logo and local IP" 'grep -q "\"type\": \"auto\"" "$LEGACY/config.jsonc" "$LEGACY/config-startup.jsonc" && ! grep -q "\"type\": \"small\"" "$LEGACY/config.jsonc" "$LEGACY/config-startup.jsonc" && ! grep -q "\"source\"" "$LEGACY/config.jsonc" "$LEGACY/config-startup.jsonc" && ! grep -q "bat.txt" "$LEGACY/config.jsonc" "$LEGACY/config-startup.jsonc" && [ ! -e "$LEGACY/bat.txt" ] && grep -q "\"type\": \"localip\"" "$LEGACY/config.jsonc"'
 
 if command -v fastfetch >/dev/null 2>&1; then
     out="$(fastfetch --config "$cfg" --pipe 2>&1)"; rc=$?
     ck "fastfetch accepts regenerated config" '[[ $rc -eq 0 && "$out" == *"Local IP"* ]]'
-    ck "fastfetch renders the Darky bat logo" '[[ "$out" == *"(o.o)"* ]]'
+    ck "fastfetch renders the normal OS logo (not the old bat)" '[[ "$out" != *"(o.o)"* ]]'
 fi
 
 newhome fastfetch-custom-startup

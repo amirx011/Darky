@@ -15,7 +15,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) const FASTFETCH_MARKER: &str = "// Darky fastfetch config";
 const EMBED_FF_CONFIG: &str = include_str!("../../../legacy/config.jsonc");
 const EMBED_FF_STARTUP: &str = include_str!("../../../legacy/config-startup.jsonc");
-const EMBED_BAT: &str = include_str!("../../../legacy/bat.txt");
 const EMBED_STARSHIP: &str = include_str!("../../../legacy/starship.toml");
 const EMBED_PROFILE: &str = include_str!("../../../legacy/Darky.profile");
 
@@ -372,7 +371,7 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
         let dir = app::home().join(".config/fastfetch");
         let _ = fs::create_dir_all(&dir);
 
-        for f in ["config.jsonc", "config-startup.jsonc", "bat.txt"] {
+        for f in ["config.jsonc", "config-startup.jsonc"] {
             let dest = dir.join(f);
             if dest.is_file() {
                 app::backup_once(&dest);
@@ -382,13 +381,13 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
         for (f, fallback) in [
             ("config.jsonc", EMBED_FF_CONFIG),
             ("config-startup.jsonc", EMBED_FF_STARTUP),
-            ("bat.txt", EMBED_BAT),
         ] {
-            let content = legacy_asset(f, fallback);
+            let content = fastfetch_template(f, fallback);
             if !app::write_atomic(&dir.join(f), &content) {
                 app::warn(&format!("Could not copy {f}."));
             }
         }
+        remove_legacy_bat(&dir);
         app::success(&format!("fastfetch configs copied ({}).", pal.name));
 
         if !apply_fastfetch_theme(pal) {
@@ -416,6 +415,31 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
 
 fn shell_rc_for(chosen_shell: &str) -> PathBuf {
     crate::shell::shell_rc_path(chosen_shell).unwrap_or_else(|| app::home().join(".bashrc"))
+}
+
+/// Fastfetch template from the installed asset dir, or the embedded copy when
+/// an older installed asset still points at the retired bat or small logo.
+fn fastfetch_template(name: &str, embedded: &str) -> String {
+    let content = legacy_asset(name, embedded);
+    let retired = content.contains("bat.txt")
+        || content.contains("\"type\": \"small\"")
+        || content.contains("\"type\":\"small\"");
+    if retired {
+        embedded.to_string()
+    } else {
+        content
+    }
+}
+
+/// Delete the old Darky bat logo if it is still the exact shipped asset.
+fn remove_legacy_bat(dir: &Path) {
+    let bat = dir.join("bat.txt");
+    if fs::read_to_string(&bat)
+        .map(|body| body == crate::uninstall::LEGACY_BAT_BODY)
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&bat);
+    }
 }
 
 fn replace_json_field(
@@ -494,7 +518,7 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
         return true;
     }
 
-    let mut text = legacy_asset("config.jsonc", EMBED_FF_CONFIG);
+    let mut text = fastfetch_template("config.jsonc", EMBED_FF_CONFIG);
     text = text
         .replace("#94B9F8", &format!("#{}", pal.accent))
         .replace("#F3F7FD", &format!("#{}", pal.fg));
@@ -531,10 +555,7 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
         app::warn("Fastfetch: could not recolour config.jsonc.");
         return false;
     }
-    let bat = dir.join("bat.txt");
-    if !bat.is_file() && !app::write_atomic(&bat, EMBED_BAT) {
-        app::warn("Fastfetch: could not restore bat.txt.");
-    }
+    remove_legacy_bat(&dir);
     app::success(&format!("Fastfetch: colour ramp rebuilt for {}.", pal.name));
 
     if startup.is_file() {
@@ -542,7 +563,7 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
         let legacy_bat = original.contains("bat.txt");
         let managed = legacy_bat || original.contains(FASTFETCH_MARKER);
         let recoloured = if managed {
-            legacy_asset("config-startup.jsonc", EMBED_FF_STARTUP)
+            fastfetch_template("config-startup.jsonc", EMBED_FF_STARTUP)
                 .replace("#94B9F8", &format!("#{}", pal.accent))
                 .replace("#F3F7FD", &format!("#{}", pal.fg))
         } else {
@@ -550,8 +571,8 @@ pub fn apply_fastfetch_theme(pal: &Palette) -> bool {
         };
         if recoloured != original && !app::write_atomic(&startup, &recoloured) {
             app::warn("Fastfetch: could not recolour config-startup.jsonc.");
-        } else if legacy_bat {
-            app::success("Fastfetch: startup banner uses the Darky bat logo.");
+        } else if legacy_bat && recoloured != original {
+            app::success("Fastfetch: startup banner now uses the normal system logo.");
         } else if recoloured
             .to_ascii_lowercase()
             .contains(&format!("#{}", pal.accent).to_ascii_lowercase())
@@ -1135,10 +1156,13 @@ fn copy_compat_assets(lib: &Path) {
         ("Darky.profile", EMBED_PROFILE),
         ("config.jsonc", EMBED_FF_CONFIG),
         ("config-startup.jsonc", EMBED_FF_STARTUP),
-        ("bat.txt", EMBED_BAT),
         ("starship.toml", EMBED_STARSHIP),
     ] {
-        let content = legacy_asset(name, embedded);
+        let content = if name == "config.jsonc" || name == "config-startup.jsonc" {
+            fastfetch_template(name, embedded)
+        } else {
+            legacy_asset(name, embedded)
+        };
         let _ = app::write_atomic(&lib.join(name), &content);
     }
     let themes_dir = app::assets_dir().join("themes");
