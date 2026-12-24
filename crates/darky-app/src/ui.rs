@@ -481,6 +481,25 @@ fn col(rgb: [u8; 3], alpha: f32) -> [f32; 4] {
     [c[0], c[1], c[2], alpha]
 }
 
+/// Foreground colour that stays readable on a solid accent button.
+fn accent_foreground_rgb(accent: [u8; 3]) -> [u8; 3] {
+    let sum: u32 = accent.iter().map(|v| *v as u32).sum();
+    if sum > 3 * 165 {
+        [12, 18, 26]
+    } else {
+        [255, 255, 255]
+    }
+}
+
+fn accent_foreground(accent: [u8; 3]) -> [f32; 4] {
+    col(accent_foreground_rgb(accent), 1.0)
+}
+
+/// Width of the four-swatch theme chip at a given chip height.
+fn swatch_chip_width(h: f32) -> f32 {
+    h * 1.6
+}
+
 fn selection_colors(theme: &ThemeDef) -> ([u8; 3], [u8; 3]) {
     (
         hex_to_rgb(&theme.selection_background),
@@ -2670,14 +2689,116 @@ impl<'a> FrameBuilder<'a> {
         (inner, outer)
     }
 
+    /// Draw a small line chevron (`up` flips it for an open dropdown).
+    fn chevron_icon(&mut self, cx: f32, cy: f32, size: f32, up: bool, color: [f32; 4], width: f32) {
+        let half = size * 0.5;
+        let rise = size * 0.58;
+        let sign = if up { -1.0 } else { 1.0 };
+        let wing_y = cy - sign * rise * 0.5;
+        let tip_y = cy + sign * rise * 0.5;
+        self.line(cx - half, wing_y, cx, tip_y, width, color);
+        self.line(cx, tip_y, cx + half, wing_y, width, color);
+    }
+
+    /// Small check mark used by selected look cards.
+    fn check_icon(&mut self, cx: f32, cy: f32, size: f32, color: [f32; 4], width: f32) {
+        let h = size * 0.5;
+        self.line(cx - h * 0.9, cy, cx - h * 0.2, cy + h * 0.65, width, color);
+        self.line(
+            cx - h * 0.2,
+            cy + h * 0.65,
+            cx + h,
+            cy - h * 0.55,
+            width,
+            color,
+        );
+    }
+
+    /// Circular reset arrow drawn from line quads.
+    fn reset_icon(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4], width: f32) {
+        use std::f32::consts::PI;
+        let start = -0.18 * PI;
+        let end = 1.34 * PI;
+        let steps = 10;
+        let point = |t: f32| (cx + radius * t.cos(), cy + radius * t.sin());
+        let mut prev = point(start);
+        for i in 1..=steps {
+            let t = start + (end - start) * (i as f32 / steps as f32);
+            let next = point(t);
+            self.line(prev.0, prev.1, next.0, next.1, width, color);
+            prev = next;
+        }
+        // Arrowhead at the top-left end pointing along the arc.
+        let tip = point(end);
+        let tangent = (-end.sin(), end.cos());
+        let radial = (end.cos(), end.sin());
+        let back = radius * 0.75;
+        let spread = radius * 0.58;
+        let b1 = (
+            tip.0 - tangent.0 * back + radial.0 * spread,
+            tip.1 - tangent.1 * back + radial.1 * spread,
+        );
+        let b2 = (
+            tip.0 - tangent.0 * back - radial.0 * spread,
+            tip.1 - tangent.1 * back - radial.1 * spread,
+        );
+        self.line(tip.0, tip.1, b1.0, b1.1, width, color);
+        self.line(tip.0, tip.1, b2.0, b2.1, width, color);
+    }
+
+    /// Four-stripe theme preview chip; `x` is the left edge and `cy` the
+    /// vertical centre.
+    fn swatch_chip(&mut self, x: f32, cy: f32, h: f32, swatches: &[String; 4]) {
+        let total_w = swatch_chip_width(h);
+        let pad = h * 0.125;
+        let gap = h * 0.05;
+        let stripe_w = (total_w - 2.0 * pad - 3.0 * gap) / 4.0;
+        let y = cy - h * 0.5;
+        let frame_bg = col([0, 0, 0], if self.colors.light { 0.12 } else { 0.32 });
+        self.bordered(
+            x,
+            y,
+            total_w,
+            h,
+            5.0 * self.s(),
+            frame_bg,
+            1.0 * self.s(),
+            self.colors.control_border,
+        );
+        for (i, color) in swatches.iter().enumerate() {
+            let sx = x + pad + i as f32 * (stripe_w + gap);
+            self.rounded(
+                sx,
+                y + pad,
+                stripe_w,
+                (h - 2.0 * pad).max(1.0),
+                1.5 * self.s(),
+                rgba(color, 1.0),
+            );
+        }
+    }
+
     fn card_heading(&mut self, x: f32, y: f32, rtl: bool, text: &str, size: f32, clip: Rect) {
+        let s = self.s();
         let w = self.measure_w(text, FontFamily::Ui, size);
         let tx = if rtl { x - w } else { x };
+        let bar_w = 3.0 * s;
+        let bar_h = 12.0 * s;
+        let bar_x = if rtl { x + 5.0 * s } else { x - 9.0 * s };
+        let bar_y = y + (size * 1.35 - bar_h).max(0.0) * 0.5;
+        self.rounded(
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            bar_w * 0.5,
+            col(self.colors.accent, 0.9),
+        );
         self.text(
             tx,
             y,
             size,
-            col(self.colors.fg, 0.95),
+            col(self.colors.fg, 0.96),
             FontFamily::Ui,
             text,
             true,
@@ -2718,46 +2839,65 @@ impl<'a> FrameBuilder<'a> {
         if n == 0 {
             return;
         }
-        let gap = 4.0 * s;
-        let item_w = (w - gap * (n as f32 - 1.0)) / n as f32;
+        let pad = 3.0 * s;
+        let gap = 3.0 * s;
+        let item_h = (h - 2.0 * pad).max(1.0);
+        let item_w = (w - 2.0 * pad - gap * (n as f32 - 1.0)) / n as f32;
         let accent = self.colors.accent;
-        let fg = col(self.colors.fg, 1.0);
+        let accent_fg = accent_foreground(accent);
+        let track_bg = col([0, 0, 0], if self.colors.light { 0.045 } else { 0.24 });
+        self.bordered(
+            x,
+            y,
+            w,
+            h,
+            11.0 * s,
+            track_bg,
+            1.0 * s,
+            self.colors.control_border,
+        );
         for (idx, (label, active, action)) in options.iter().enumerate() {
             let bx = if rtl {
-                x + w - (idx as f32 + 1.0) * item_w - idx as f32 * gap
+                x + w - pad - (idx as f32 + 1.0) * item_w - idx as f32 * gap
             } else {
-                x + idx as f32 * (item_w + gap)
+                x + pad + idx as f32 * (item_w + gap)
             };
-            let rect = Rect::new(bx, y, item_w, h);
+            let rect = Rect::new(bx, y + pad, item_w, item_h);
             let hovered = self.hovered(&rect);
             let bg = if *active {
-                self.colors.accent_bg
+                col(accent, 1.0)
             } else if hovered {
                 self.colors.control_bg_hover
             } else {
                 [0.0, 0.0, 0.0, 0.0]
             };
             let border = if *active {
-                col(accent, 0.6)
+                col(accent, 0.95)
+            } else if hovered {
+                col(self.colors.fg, 0.10)
             } else {
-                self.colors.control_border
+                [0.0, 0.0, 0.0, 0.0]
             };
             self.bordered(rect.x, rect.y, rect.w, rect.h, 8.0 * s, bg, 1.0 * s, border);
             let shown = self.elide(
                 label,
                 FontFamily::Ui,
                 10.5 * s,
-                (item_w - 8.0 * s).max(10.0),
+                (item_w - 10.0 * s).max(10.0),
             );
             self.text_aligned(
                 rect,
                 &shown,
                 10.5 * s,
-                if *active { col(accent, 1.0) } else { fg },
+                if *active {
+                    accent_fg
+                } else {
+                    col(self.colors.fg, if hovered { 1.0 } else { 0.84 })
+                },
                 FontFamily::Ui,
                 *active,
                 Align::Center,
-                Some(clip.tuple()),
+                Some((x, clip.y, x + w, clip.bottom())),
             );
             self.register(rect, action.clone(), Some(clip));
         }
@@ -2967,28 +3107,36 @@ impl<'a> FrameBuilder<'a> {
             true,
             Some(header_clip.tuple()),
         );
-        let close_sz = 26.0 * s;
+        let close_sz = 28.0 * s;
         let close_rect = Rect::new(
             if rtl {
                 inner_x
             } else {
                 inner_x + inner_w - close_sz
             },
-            panel.y + 10.0 * s,
+            panel.y + 9.0 * s,
             close_sz,
             close_sz,
         );
         let close_hover = self.hovered(&close_rect);
-        if close_hover {
-            self.rounded(
-                close_rect.x,
-                close_rect.y,
-                close_rect.w,
-                close_rect.h,
-                7.0 * s,
-                self.colors.control_bg_hover,
-            );
-        }
+        self.bordered(
+            close_rect.x,
+            close_rect.y,
+            close_rect.w,
+            close_rect.h,
+            8.0 * s,
+            if close_hover {
+                self.colors.control_bg_hover
+            } else {
+                self.colors.control_bg
+            },
+            1.0 * s,
+            if close_hover {
+                col(accent, 0.4)
+            } else {
+                self.colors.control_border
+            },
+        );
         self.text_aligned(
             close_rect,
             "×",
@@ -3007,34 +3155,34 @@ impl<'a> FrameBuilder<'a> {
 
         // Tab bar: segmented pill switcher.
         let track = Rect::new(inner_x, panel.y + header_h, inner_w, tabs_h);
+        let track_bg = col([0, 0, 0], if self.colors.light { 0.045 } else { 0.24 });
         self.bordered(
             track.x,
             track.y,
             track.w,
             track.h,
-            10.0 * s,
-            self.colors.control_bg,
+            11.0 * s,
+            track_bg,
             1.0 * s,
             self.colors.control_border,
         );
         let tab_pad = 3.0 * s;
-        let tab_w = (track.w - tab_pad * 2.0) / 2.0;
+        let tab_gap = 3.0 * s;
+        let tab_w = (track.w - tab_pad * 2.0 - tab_gap) / 2.0;
+        let tab_h = (track.h - tab_pad * 2.0).max(1.0);
+        let tab_accent = col(accent, 1.0);
+        let tab_accent_fg = accent_foreground(accent);
         let tabs = [
             (SettingsTab::Appearance, msg.appearance),
             (SettingsTab::Terminal, msg.tab_terminal),
         ];
         for (idx, (tab, label)) in tabs.iter().enumerate() {
             let tx = if rtl {
-                track.right() - tab_pad - (idx as f32 + 1.0) * tab_w
+                track.right() - tab_pad - (idx as f32 + 1.0) * tab_w - idx as f32 * tab_gap
             } else {
-                track.x + tab_pad + idx as f32 * tab_w
+                track.x + tab_pad + idx as f32 * (tab_w + tab_gap)
             };
-            let rect = Rect::new(
-                tx,
-                track.y + tab_pad,
-                tab_w,
-                (track.h - tab_pad * 2.0).max(1.0),
-            );
+            let rect = Rect::new(tx, track.y + tab_pad, tab_w, tab_h);
             let active = self.ui.settings_tab == *tab;
             let hovered = self.hovered(&rect);
             if active {
@@ -3044,29 +3192,36 @@ impl<'a> FrameBuilder<'a> {
                     rect.w,
                     rect.h,
                     8.0 * s,
-                    self.colors.accent_bg,
+                    tab_accent,
                     1.0 * s,
-                    col(accent, 0.55),
+                    col(accent, 0.95),
                 );
             } else if hovered {
-                self.rounded(
+                self.bordered(
                     rect.x,
                     rect.y,
                     rect.w,
                     rect.h,
                     8.0 * s,
                     self.colors.control_bg_hover,
+                    1.0 * s,
+                    col(self.colors.fg, 0.10),
                 );
             }
-            let shown = self.elide(label, FontFamily::Ui, 10.5 * s, (tab_w - 8.0 * s).max(10.0));
+            let shown = self.elide(
+                label,
+                FontFamily::Ui,
+                10.5 * s,
+                (tab_w - 10.0 * s).max(10.0),
+            );
             self.text_aligned(
                 rect,
                 &shown,
                 10.5 * s,
                 if active {
-                    col(accent, 1.0)
+                    tab_accent_fg
                 } else {
-                    col(self.colors.fg, 0.85)
+                    col(self.colors.fg, if hovered { 1.0 } else { 0.84 })
                 },
                 FontFamily::Ui,
                 active,
@@ -3125,7 +3280,7 @@ impl<'a> FrameBuilder<'a> {
         let hint_h = small_size * 1.35;
         let seg_h = 34.0 * s;
         let select_h = 40.0 * s;
-        let look_h = 46.0 * s;
+        let look_h = 66.0 * s;
         let slider_h = 44.0 * s;
         let pad_y = 12.0 * s;
         let gap = 12.0 * s;
@@ -3421,10 +3576,10 @@ impl<'a> FrameBuilder<'a> {
 
     fn draw_settings_reset(&mut self, y: &mut f32, inner_x: f32, inner_w: f32, clip: Rect) {
         let s = self.s();
+        let rtl = self.layout.rtl;
         let msg = self.msg();
-        let fg = col(self.colors.fg, 1.0);
         let accent = self.colors.accent;
-        let btn_h = 38.0 * s;
+        let btn_h = 40.0 * s;
         let gap = 10.0 * s;
 
         // Reset to defaults.
@@ -3437,25 +3592,44 @@ impl<'a> FrameBuilder<'a> {
             reset_rect.h,
             10.0 * s,
             if reset_hover {
-                self.colors.control_bg_hover
+                self.colors.accent_bg
             } else {
                 self.colors.control_bg
             },
             1.0 * s,
             if reset_hover {
-                col(accent, 0.4)
+                col(accent, 0.55)
             } else {
                 self.colors.control_border
             },
         );
-        self.text_aligned(
-            reset_rect,
-            msg.reset_defaults,
-            11.5 * s,
-            fg,
+        let label_size = 11.5 * s;
+        let label_color = if reset_hover {
+            col(accent, 1.0)
+        } else {
+            col(self.colors.fg, 0.95)
+        };
+        let text_w = self.measure_w(msg.reset_defaults, FontFamily::Ui, label_size);
+        let icon_r = 5.5 * s;
+        let icon_gap = 8.0 * s;
+        let content_w = icon_r * 2.0 + icon_gap + text_w;
+        let group_x = reset_rect.x + (reset_rect.w - content_w) * 0.5;
+        let (icon_cx, text_x) = if rtl {
+            (group_x + content_w - icon_r, group_x)
+        } else {
+            (group_x + icon_r, group_x + icon_r * 2.0 + icon_gap)
+        };
+        let cy = reset_rect.center_y();
+        self.reset_icon(icon_cx, cy, icon_r, label_color, 1.6 * s);
+        let ty = reset_rect.y + (reset_rect.h - label_size * 1.35) * 0.5;
+        self.text(
+            text_x,
+            ty,
+            label_size,
+            label_color,
             FontFamily::Ui,
+            msg.reset_defaults,
             false,
-            Align::Center,
             Some(clip.tuple()),
         );
         self.register(reset_rect, HitAction::Reset, Some(clip));
@@ -3476,6 +3650,7 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let rtl = self.layout.rtl;
         let hovered = self.hovered(&rect);
+        let accent = self.colors.accent;
         let bg = if open {
             self.colors.accent_bg
         } else if hovered {
@@ -3484,79 +3659,134 @@ impl<'a> FrameBuilder<'a> {
             self.colors.control_bg
         };
         let border = if open {
-            col(self.colors.accent, 0.6)
+            col(accent, 0.65)
+        } else if hovered {
+            col(accent, 0.35)
         } else {
             self.colors.control_border
         };
-        self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
-
-        let chev_rect = Rect::new(
-            if rtl {
-                rect.x + 6.0 * s
-            } else {
-                rect.right() - 24.0 * s
-            },
+        self.bordered(
+            rect.x,
             rect.y,
-            18.0 * s,
+            rect.w,
             rect.h,
+            10.0 * s,
+            bg,
+            1.0 * s,
+            border,
         );
-        let (mut text_left, mut text_right) = if rtl {
-            (chev_rect.right() + 4.0 * s, rect.right() - 10.0 * s)
+
+        let chev_size = 13.0 * s;
+        let chev_cx = if rtl {
+            rect.x + 16.0 * s
         } else {
-            (rect.x + 10.0 * s, chev_rect.x - 4.0 * s)
+            rect.right() - 16.0 * s
+        };
+        let chev_cy = rect.center_y();
+        self.chevron_icon(
+            chev_cx,
+            chev_cy,
+            chev_size,
+            open,
+            if open {
+                col(accent, 1.0)
+            } else {
+                self.colors.muted
+            },
+            1.8 * s,
+        );
+
+        let (mut text_left, mut text_right) = if rtl {
+            (
+                chev_cx + chev_size * 0.5 + 10.0 * s,
+                rect.right() - 12.0 * s,
+            )
+        } else {
+            (rect.x + 12.0 * s, chev_cx - chev_size * 0.5 - 10.0 * s)
         };
         if let Some(swatches) = swatches {
-            let sw_w = 7.0 * s;
-            let sw_h = 18.0 * s;
-            let sw_total = sw_w * 4.0;
-            let sw_x = if rtl {
-                rect.right() - 10.0 * s - sw_total
+            let chip_h = 20.0 * s;
+            let chip_w = swatch_chip_width(chip_h);
+            let chip_x = if rtl {
+                rect.right() - 10.0 * s - chip_w
             } else {
                 rect.x + 10.0 * s
             };
-            let sw_y = rect.y + (rect.h - sw_h) * 0.5;
-            for (i, color) in swatches.iter().enumerate() {
-                self.quad(sw_x + i as f32 * sw_w, sw_y, sw_w, sw_h, rgba(color, 1.0));
-            }
-            self.push_quad(
-                Quad::rect(sw_x, sw_y, sw_total, sw_h, [0.0; 4])
-                    .rounded(4.0 * s)
-                    .bordered(1.0 * s, self.colors.control_border),
-            );
+            self.swatch_chip(chip_x, rect.center_y(), chip_h, swatches);
             if rtl {
-                text_right = sw_x - 8.0 * s;
+                text_right = chip_x - 10.0 * s;
             } else {
-                text_left = sw_x + sw_total + 8.0 * s;
+                text_left = chip_x + chip_w + 10.0 * s;
             }
         }
-        let text_w = (text_right - text_left).max(0.0);
-        let display = if sub.is_empty() {
-            label.to_string()
+        let max_w = (text_right - text_left).max(0.0);
+        let text_clip = Rect::new(text_left, rect.y, max_w, rect.h)
+            .intersect(&clip)
+            .map(|r| r.tuple())
+            .or(Some(clip.tuple()));
+        let label_size = 11.5 * s;
+        let sub_size = 10.0 * s;
+        let ty = rect.y + (rect.h - label_size * 1.35) * 0.5;
+        let sub_ty = rect.y + (rect.h - sub_size * 1.35) * 0.5;
+        let label_w = self.measure_w(label, FontFamily::Ui, label_size);
+        let sep = 8.0 * s;
+        if !sub.is_empty() {
+            let remaining = max_w - label_w - sep;
+            if remaining > 18.0 * s {
+                let shown_sub = self.elide(sub, FontFamily::Ui, sub_size, remaining);
+                let w = self.measure_w(&shown_sub, FontFamily::Ui, sub_size);
+                if rtl {
+                    self.text(
+                        text_right - label_w - sep - w,
+                        sub_ty,
+                        sub_size,
+                        self.colors.muted,
+                        FontFamily::Ui,
+                        &shown_sub,
+                        false,
+                        text_clip,
+                    );
+                } else {
+                    self.text(
+                        text_left + label_w + sep,
+                        sub_ty,
+                        sub_size,
+                        self.colors.muted,
+                        FontFamily::Ui,
+                        &shown_sub,
+                        false,
+                        text_clip,
+                    );
+                }
+            }
+        }
+        if label_w <= max_w {
+            let lx = if rtl { text_right - label_w } else { text_left };
+            self.text(
+                lx,
+                ty,
+                label_size,
+                col(self.colors.fg, 1.0),
+                FontFamily::Ui,
+                label,
+                false,
+                text_clip,
+            );
         } else {
-            format!("{label}  ·  {sub}")
-        };
-        let shown = self.elide(&display, FontFamily::Ui, 11.5 * s, text_w);
-        let text_clip = Rect::new(text_left, rect.y, text_w.max(0.0), rect.h).intersect(&clip);
-        self.text_aligned(
-            Rect::new(text_left, rect.y, text_w, rect.h),
-            &shown,
-            11.5 * s,
-            col(self.colors.fg, 1.0),
-            FontFamily::Ui,
-            false,
-            if rtl { Align::End } else { Align::Start },
-            text_clip.map(|r| r.tuple()).or(Some(clip.tuple())),
-        );
-        self.text_aligned(
-            chev_rect,
-            if open { "▴" } else { "▾" },
-            10.0 * s,
-            self.colors.muted,
-            FontFamily::Ui,
-            false,
-            Align::Center,
-            Some(clip.tuple()),
-        );
+            let shown = self.elide(label, FontFamily::Ui, label_size, max_w);
+            let sw = self.measure_w(&shown, FontFamily::Ui, label_size);
+            let lx = if rtl { text_right - sw } else { text_left };
+            self.text(
+                lx,
+                ty,
+                label_size,
+                col(self.colors.fg, 1.0),
+                FontFamily::Ui,
+                &shown,
+                false,
+                text_clip,
+            );
+        }
         self.register(rect, action, Some(clip));
     }
 
@@ -3578,7 +3808,7 @@ impl<'a> FrameBuilder<'a> {
         let menu_bg = mix_rgb(self.colors.panel_bg, [0, 0, 0], 0.18);
         self.push_quad(
             Quad::rect(menu.x, menu.y, menu.w, menu.h, col(menu_bg, 1.0))
-                .rounded(10.0 * s)
+                .rounded(12.0 * s)
                 .bordered(1.0 * s, self.colors.control_border),
         );
         // Swallow clicks on the menu padding so they cannot reach the
@@ -3597,13 +3827,15 @@ impl<'a> FrameBuilder<'a> {
             let selected_item = item.id == selected;
             let hovered = self.hovered(&rect);
             if selected_item {
-                self.rounded(
+                self.bordered(
                     rect.x,
                     rect.y,
                     rect.w,
                     rect.h,
-                    7.0 * s,
+                    8.0 * s,
                     self.colors.accent_bg,
+                    1.0 * s,
+                    col(self.colors.accent, 0.28),
                 );
             } else if hovered {
                 self.rounded(
@@ -3611,7 +3843,7 @@ impl<'a> FrameBuilder<'a> {
                     rect.y,
                     rect.w,
                     rect.h,
-                    7.0 * s,
+                    8.0 * s,
                     self.colors.control_bg_hover,
                 );
             }
@@ -3632,22 +3864,18 @@ impl<'a> FrameBuilder<'a> {
                 (rect.x + 8.0 * s, check_rect.x - 4.0 * s)
             };
             if let Some(swatches) = &item.swatches {
-                let sw_w = 7.0 * s;
-                let sw_h = 16.0 * s;
-                let sw_total = sw_w * 4.0;
-                let sw_x = if rtl {
-                    rect.right() - 8.0 * s - sw_total
+                let chip_h = 18.0 * s;
+                let chip_w = swatch_chip_width(chip_h);
+                let chip_x = if rtl {
+                    rect.right() - 8.0 * s - chip_w
                 } else {
                     rect.x + 8.0 * s
                 };
-                let sw_y = rect.y + (rect.h - sw_h) * 0.5;
-                for (i, color) in swatches.iter().enumerate() {
-                    self.quad(sw_x + i as f32 * sw_w, sw_y, sw_w, sw_h, rgba(color, 1.0));
-                }
+                self.swatch_chip(chip_x, rect.center_y(), chip_h, swatches);
                 if rtl {
-                    text_right = sw_x - 8.0 * s;
+                    text_right = chip_x - 8.0 * s;
                 } else {
-                    text_left = sw_x + sw_total + 8.0 * s;
+                    text_left = chip_x + chip_w + 8.0 * s;
                 }
             }
             let text_w = (text_right - text_left).max(0.0);
@@ -3672,15 +3900,12 @@ impl<'a> FrameBuilder<'a> {
                 Some(clip_tuple),
             );
             if selected_item {
-                self.text_aligned(
-                    check_rect,
-                    "✓",
-                    11.0 * s,
+                self.check_icon(
+                    check_rect.center_x(),
+                    check_rect.center_y(),
+                    10.0 * s,
                     col(self.colors.accent, 1.0),
-                    FontFamily::Ui,
-                    true,
-                    Align::Center,
-                    Some(clip_tuple),
+                    1.6 * s,
                 );
             }
             let action = match kind {
@@ -3704,11 +3929,7 @@ impl<'a> FrameBuilder<'a> {
         let c = self.colors;
         let msg = self.msg();
         let rtl = self.layout.rtl;
-        let accent_fg = if c.accent.iter().map(|v| *v as u32).sum::<u32>() > 3 * 165 {
-            col([12, 18, 26], 1.0)
-        } else {
-            [1.0, 1.0, 1.0, 1.0]
-        };
+        let accent_fg = accent_foreground(c.accent);
         self.quad_clip = None;
         self.quad(full.x, full.y, full.w, full.h, [0.0, 0.0, 0.0, 0.42]);
         self.register(
@@ -3874,6 +4095,7 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let active = self.config.preset == id;
         let hovered = self.hovered(&rect);
+        let accent = self.colors.accent;
         let bg = if active {
             self.colors.accent_bg
         } else if hovered {
@@ -3882,16 +4104,81 @@ impl<'a> FrameBuilder<'a> {
             self.colors.control_bg
         };
         let border = if active {
-            col(self.colors.accent, 0.72)
+            col(accent, 0.75)
+        } else if hovered {
+            col(accent, 0.30)
         } else {
             self.colors.control_border
         };
-        self.bordered(rect.x, rect.y, rect.w, rect.h, 9.0 * s, bg, 1.0 * s, border);
+        self.bordered(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            10.0 * s,
+            bg,
+            1.0 * s,
+            border,
+        );
+
+        // Mini surface preview: transparent glass, frosted matte or solid.
+        let preview = Rect::new(
+            rect.x + 10.0 * s,
+            rect.y + 8.0 * s,
+            (rect.w - 20.0 * s).max(1.0),
+            20.0 * s,
+        );
+        let (fill_a, border_a) = match id {
+            "glass" => (0.10, 0.34),
+            "matte" => (0.30, 0.42),
+            _ => (0.86, 0.86),
+        };
+        self.bordered(
+            preview.x,
+            preview.y,
+            preview.w,
+            preview.h,
+            5.0 * s,
+            col(accent, fill_a),
+            1.0 * s,
+            col(accent, border_a),
+        );
+        if id == "glass" {
+            let sheen_w = (preview.w * 0.32).max(4.0 * s);
+            self.rounded(
+                preview.x + 5.0 * s,
+                preview.y + 4.0 * s,
+                sheen_w,
+                2.0 * s,
+                1.0 * s,
+                col(self.colors.fg, 0.42),
+            );
+        }
+        if active {
+            let badge_r = 6.5 * s;
+            let bx = rect.x + rect.w - 10.0 * s - badge_r;
+            let by = rect.y + 8.0 * s + badge_r;
+            self.rounded(
+                bx,
+                by,
+                badge_r * 2.0,
+                badge_r * 2.0,
+                badge_r,
+                col(accent, 1.0),
+            );
+            self.check_icon(
+                bx + badge_r,
+                by + badge_r,
+                badge_r * 1.05,
+                accent_foreground(accent),
+                1.6 * s,
+            );
+        }
         if let Some(text_clip) = rect.intersect(&clip) {
             let label = look_label(lang, id, msg);
             let label_rect = Rect::new(
                 rect.x + 4.0 * s,
-                rect.y + 7.0 * s,
+                rect.y + 30.0 * s,
                 rect.w - 8.0 * s,
                 14.0 * s,
             );
@@ -3899,7 +4186,11 @@ impl<'a> FrameBuilder<'a> {
                 label_rect,
                 &label,
                 10.5 * s,
-                col(self.colors.fg, 1.0),
+                if active {
+                    col(accent, 1.0)
+                } else {
+                    col(self.colors.fg, 1.0)
+                },
                 FontFamily::Ui,
                 active,
                 Align::Center,
@@ -3907,7 +4198,7 @@ impl<'a> FrameBuilder<'a> {
             );
             let pct_rect = Rect::new(
                 rect.x + 4.0 * s,
-                rect.y + 22.0 * s,
+                rect.y + 45.0 * s,
                 rect.w - 8.0 * s,
                 12.0 * s,
             );
@@ -3945,6 +4236,27 @@ impl<'a> FrameBuilder<'a> {
         let label_w = self.measure_w(label, FontFamily::Ui, size);
         let val_w = self.measure_w(value_text, FontFamily::Ui, size);
         let ly = *y + 1.0 * s;
+        let pill_h = size * 1.35 + 6.0 * s;
+        let pill_w = val_w + 14.0 * s;
+        let pill_y = ly - 3.0 * s;
+        let pill_x = if rtl {
+            inner_x
+        } else {
+            inner_x + inner_w - pill_w
+        };
+        self.rounded(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            7.0 * s,
+            self.colors.control_bg,
+        );
+        let val_x = if rtl {
+            inner_x + 7.0 * s
+        } else {
+            inner_x + inner_w - val_w - 7.0 * s
+        };
         if rtl {
             self.text(
                 label_x - label_w,
@@ -3957,7 +4269,7 @@ impl<'a> FrameBuilder<'a> {
                 Some(clip.tuple()),
             );
             self.text(
-                inner_x,
+                val_x,
                 ly,
                 size,
                 self.colors.muted,
@@ -3978,7 +4290,7 @@ impl<'a> FrameBuilder<'a> {
                 Some(clip.tuple()),
             );
             self.text(
-                inner_x + inner_w - val_w,
+                val_x,
                 ly,
                 size,
                 self.colors.muted,
@@ -3994,6 +4306,7 @@ impl<'a> FrameBuilder<'a> {
         let (min, max) = kind.range();
         let t = ((value - min) / (max - min)).clamp(0.0, 1.0);
         let full_track = Rect::new(inner_x, track_y - 8.0 * s, inner_w, 20.0 * s);
+        let hovered = self.hovered(&full_track);
         self.rounded(
             track.x,
             track.y,
@@ -4009,7 +4322,7 @@ impl<'a> FrameBuilder<'a> {
             fill_w.min(track.w),
             track.h,
             2.0 * s,
-            col(self.colors.accent, 0.95),
+            col(self.colors.accent, if hovered { 1.0 } else { 0.92 }),
         );
         let knob_size = 12.0 * s;
         let knob_x = (track.x + track.w * t - knob_size * 0.5).clamp(
@@ -4017,6 +4330,17 @@ impl<'a> FrameBuilder<'a> {
             track.right() - knob_size * 0.5 - 2.0 * s,
         );
         let knob_y = track.center_y() - knob_size * 0.5;
+        if hovered {
+            let halo = 4.0 * s;
+            self.rounded(
+                knob_x - halo,
+                knob_y - halo,
+                knob_size + halo * 2.0,
+                knob_size + halo * 2.0,
+                knob_size * 0.5 + halo,
+                col(self.colors.accent, 0.22),
+            );
+        }
         self.rounded(
             knob_x,
             knob_y,
@@ -4144,6 +4468,19 @@ mod tests {
         let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
         assert_eq!(clamped.y, tiny.y + 4.0);
         assert_eq!(clamped.x, button.x);
+    }
+
+    #[test]
+    fn accent_foreground_picks_contrasting_text() {
+        // Bright accents use dark ink, deep accents use white.
+        assert_eq!(accent_foreground_rgb([0x94, 0xb9, 0xf8]), [12, 18, 26]);
+        assert_eq!(accent_foreground_rgb([0xff, 0xdc, 0x78]), [12, 18, 26]);
+        assert_eq!(accent_foreground_rgb([0x5a, 0x3c, 0xa0]), [255, 255, 255]);
+        assert_eq!(accent_foreground_rgb([0x00, 0x00, 0x00]), [255, 255, 255]);
+        // The swatch chip keeps its 1.6:1 aspect at any scale while staying
+        // wide enough for four stripes and their gaps.
+        assert!((swatch_chip_width(20.0) - 32.0).abs() < 1e-4);
+        assert!(swatch_chip_width(40.0) > swatch_chip_width(20.0));
     }
 
     #[test]

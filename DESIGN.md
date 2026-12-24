@@ -111,7 +111,16 @@ resulting change is persisted with the debounced config writer.
   button, split-right/split-down buttons and settings toggle. `Layout::topbar_h` is their sum and both the
   terminal and the settings panel start below it.
 - **Settings overlays.** The panel body scrolls at 96 px per wheel notch
-  (scaled by DPI), or 1:1 with pixel deltas, under a fixed header. Theme and
+  (scaled by DPI), or 1:1 with pixel deltas, under a fixed header. Controls
+  share one button language: cards carry an accent tick beside their bold
+  heading, segmented mode/shell switches and the header tabs sit in a recessed
+  pill track with the active item filled in the accent colour and contrasting
+  ink, and select buttons (theme, font, Starship) pair a framed four-stripe
+  theme chip with a two-tone label, line-drawn chevron, and accent-tinted
+  hover/open states. Surface look cards add a miniature glass/matte/solid
+  preview and an accent check badge on the active card; sliders show the value
+  in a small pill with a hover halo on the knob; Reset to defaults is an
+  outlined button with a drawn reset arrow. Theme and
   Starship selectors are dropdowns whose menus are
   hit-tested above the body (reverse registration order, with a no-op hit box
   over the menu background), the shell selector checks for an executable
