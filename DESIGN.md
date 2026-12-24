@@ -120,7 +120,9 @@ resulting change is persisted with the debounced config writer.
   hover/open states. Surface look cards add a miniature glass/matte/solid
   preview and an accent check badge on the active card; sliders show the value
   in a small pill with a hover halo on the knob; Reset to defaults is an
-  outlined button with a drawn reset arrow. Theme and
+  outlined button with a drawn reset arrow. The header close button uses a
+  centered line-drawn X, and a left click anywhere outside the open panel
+  dismisses Settings. Theme and
   Starship selectors are dropdowns whose menus are
   hit-tested above the body (reverse registration order, with a no-op hit box
   over the menu background), the shell selector checks for an executable

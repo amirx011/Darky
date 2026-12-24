@@ -3114,7 +3114,7 @@ impl<'a> FrameBuilder<'a> {
             } else {
                 inner_x + inner_w - close_sz
             },
-            panel.y + 9.0 * s,
+            panel.y + 14.0 * s + title_size * 1.35 * 0.5 - close_sz * 0.5,
             close_sz,
             close_sz,
         );
@@ -3137,15 +3137,27 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_border
             },
         );
-        self.text_aligned(
-            close_rect,
-            "×",
-            14.0 * s,
-            if close_hover { fg } else { muted },
-            FontFamily::Ui,
-            false,
-            Align::Center,
-            None,
+        // Draw the X from centered strokes so it stays optically balanced.
+        let close_half = 5.0 * s;
+        let close_cx = close_rect.center_x();
+        let close_cy = close_rect.center_y();
+        let close_color = if close_hover { fg } else { muted };
+        let close_width = 1.7 * s;
+        self.line(
+            close_cx - close_half,
+            close_cy - close_half,
+            close_cx + close_half,
+            close_cy + close_half,
+            close_width,
+            close_color,
+        );
+        self.line(
+            close_cx - close_half,
+            close_cy + close_half,
+            close_cx + close_half,
+            close_cy - close_half,
+            close_width,
+            close_color,
         );
         if close_hover {
             let label = msg.close_settings;

@@ -108,6 +108,17 @@ fn settings_scroll_target(current: f32, delta_lines: f32, scale: f32, max: f32) 
     (current - delta_lines * SETTINGS_WHEEL_STEP * scale).clamp(0.0, max.max(0.0))
 }
 
+/// A left click outside the open settings panel dismisses it.
+fn settings_outside_click(
+    open: bool,
+    left_button: bool,
+    panel: Option<Rect>,
+    x: f32,
+    y: f32,
+) -> bool {
+    open && left_button && panel.is_some_and(|rect| !rect.contains(x, y))
+}
+
 /// Scroll the settings panel by a raw pixel drag (pointer or touchpad).
 /// Positive `delta_y` moves the finger down and therefore scrolls content up.
 fn settings_scroll_by_pixels(current: f32, delta_y: f32, max: f32) -> f32 {
@@ -3033,6 +3044,16 @@ impl App {
                     }
                     return;
                 }
+                if settings_outside_click(
+                    self.ui.settings_open,
+                    button == Some(MouseButton::Left),
+                    self.ui.panel_rect,
+                    x,
+                    y,
+                ) {
+                    self.close_settings();
+                    return;
+                }
                 self.ui.theme_menu_open = false;
                 self.ui.starship_menu_open = false;
                 self.ui.font_menu_open = false;
@@ -5878,6 +5899,16 @@ mod tests {
         assert_eq!(settings_scroll_target(10.0, -5.0, 1.0, 120.0), 120.0);
         assert_eq!(settings_scroll_target(10.0, 5.0, 1.0, 120.0), 0.0);
         assert_eq!(settings_scroll_target(10.0, 1.0, 1.0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn click_outside_settings_panel_dismisses_only_left_clicks() {
+        let panel = Some(Rect::new(640.0, 74.0, 340.0, 546.0));
+        assert!(settings_outside_click(true, true, panel, 10.0, 10.0));
+        assert!(!settings_outside_click(true, true, panel, 700.0, 200.0));
+        assert!(!settings_outside_click(true, false, panel, 10.0, 10.0));
+        assert!(!settings_outside_click(false, true, panel, 10.0, 10.0));
+        assert!(!settings_outside_click(true, true, None, 10.0, 10.0));
     }
 
     #[test]
