@@ -243,6 +243,20 @@ impl UiState {
         self.max_dropdown_scroll = 0.0;
     }
 
+    /// Dismiss the top-most Escape-closable surface. An open settings
+    /// dropdown takes priority over the settings panel itself.
+    pub fn escape(&mut self) -> bool {
+        if self.dropdown_open() {
+            self.close_dropdowns();
+            return true;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            return true;
+        }
+        false
+    }
+
     pub fn hit_at(&self, x: f32, y: f32) -> Option<&HitBox> {
         self.hits
             .iter()
@@ -5140,5 +5154,20 @@ mod tests {
             (wide_wide - wide_narrow * 2.0).abs() < 0.01,
             "wide underline {wide_wide} should be twice narrow {wide_narrow}"
         );
+    }
+    #[test]
+    fn escape_closes_dropdown_before_settings_panel() {
+        let mut ui = UiState {
+            settings_open: true,
+            theme_menu_open: true,
+            ..Default::default()
+        };
+        assert!(ui.escape());
+        assert!(!ui.dropdown_open());
+        assert!(ui.settings_open, "first Escape only closes the dropdown");
+
+        assert!(ui.escape());
+        assert!(!ui.settings_open);
+        assert!(!ui.escape(), "nothing left to dismiss");
     }
 }

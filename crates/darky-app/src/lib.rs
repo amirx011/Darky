@@ -2778,13 +2778,11 @@ impl App {
         if self.ui.shell_installing.is_some() {
             return;
         }
-        if self.ui.theme_menu_open || self.ui.starship_menu_open || self.ui.font_menu_open {
+        if self.ui.dropdown_open() {
             if event.state == ElementState::Pressed
                 && matches!(event.logical_key, Key::Named(NamedKey::Escape))
             {
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
-                self.ui.font_menu_open = false;
+                self.ui.escape();
                 self.request_redraw();
             }
             return;
@@ -2809,6 +2807,14 @@ impl App {
             if event.state == ElementState::Pressed {
                 self.handle_search_key(&event);
             }
+            return;
+        }
+        if event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && self.ui.settings_open
+        {
+            self.ui.escape();
+            self.request_redraw();
             return;
         }
         if event.state == ElementState::Pressed && self.handle_shortcut(&event, event_loop) {
