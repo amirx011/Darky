@@ -111,6 +111,9 @@ pub struct Terminal {
     /// Total lines ever pushed to the scrollback (used to pin the viewport
     /// and inline graphics placements while output keeps arriving).
     pub scrolled_lines: u64,
+    /// Incremented whenever `CSI 3 J` clears saved scrollback so the UI can
+    /// invalidate absolute-row state such as selections.
+    pub scrollback_clears: u64,
     /// Pixel size of one cell and of the text area, set by the UI.
     pub cell_px: (u32, u32),
     pub screen_px: (u32, u32),
@@ -197,6 +200,7 @@ impl Terminal {
             scroll_offset: 0,
             saved_scroll_offset: 0,
             scrolled_lines: 0,
+            scrollback_clears: 0,
             cell_px: (0, 0),
             screen_px: (0, 0),
             parser: Parser::default(),
@@ -1305,6 +1309,7 @@ impl Terminal {
                 self.scrollback.lines.clear();
                 self.scrolled_lines = 0;
                 self.scroll_offset = 0;
+                self.scrollback_clears = self.scrollback_clears.wrapping_add(1);
             }
             _ => {}
         }

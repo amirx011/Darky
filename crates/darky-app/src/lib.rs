@@ -1364,10 +1364,17 @@ impl App {
             };
             match event {
                 PtyEvent::Data { data } => {
-                    let term = &mut self.tabs[index].terminal;
-                    let (offset_before, pushed_before) = (term.scroll_offset, term.scrolled_lines);
-                    term.feed(&data);
-                    restore_scroll_after_feed(term, offset_before, pushed_before);
+                    let tab = &mut self.tabs[index];
+                    let clears_before = tab.terminal.scrollback_clears;
+                    let (offset_before, pushed_before) =
+                        (tab.terminal.scroll_offset, tab.terminal.scrolled_lines);
+                    tab.terminal.feed(&data);
+                    restore_scroll_after_feed(&mut tab.terminal, offset_before, pushed_before);
+                    clear_selection_on_scrollback_clear(
+                        &tab.terminal,
+                        clears_before,
+                        &mut tab.selection,
+                    );
                     self.process_tab_effects(index);
                 }
                 PtyEvent::Exit { code } => {
@@ -4902,6 +4909,16 @@ fn selection_text_for(term: &Terminal, selection: Option<Selection>) -> Option<S
     }
 }
 
+fn clear_selection_on_scrollback_clear(
+    term: &Terminal,
+    clears_before: u64,
+    selection: &mut Option<Selection>,
+) {
+    if term.scrollback_clears != clears_before {
+        *selection = None;
+    }
+}
+
 fn restore_scroll_after_feed(term: &mut Terminal, offset_before: usize, pushed_before: u64) {
     if offset_before == 0 {
         return;
@@ -6224,5 +6241,24 @@ mod tests {
         assert_eq!(selection_text_for(&term, Some(punct)).as_deref(), Some(","));
         let tail = word_selection_at(&term, 0, 5).expect("tail");
         assert_eq!(selection_text_for(&term, Some(tail)).as_deref(), Some("x"));
+    }
+    #[test]
+    fn csi3j_scrollback_clear_invalidates_selection() {
+        let mut term = Terminal::new(10, 3, 20);
+        term.feed(b"a\r\nb\r\nc\r\nd\r\ne");
+        assert!(term.scrolled_lines > 0);
+        let mut selection = Some(Selection {
+            anchor: (0, 1),
+            head: (2, 4),
+        });
+        let before = term.scrollback_clears;
+        term.feed(b"more");
+        assert_eq!(term.scrollback_clears, before);
+        assert!(selection.is_some());
+        term.feed(b"\x1b[3J");
+        assert_ne!(term.scrollback_clears, before);
+        clear_selection_on_scrollback_clear(&term, before, &mut selection);
+        assert!(selection.is_none());
+        assert_eq!(term.scrollback_len(), 0);
     }
 }
