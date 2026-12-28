@@ -3946,7 +3946,7 @@ impl ApplicationHandler for App {
             size.width.max(1),
             size.height.max(1),
         );
-        let mut renderer = Renderer::new(&device, &queue, config.format);
+        let mut renderer = Renderer::new(&device, &queue, config.format, config.alpha_mode);
         renderer.mono_family = effective_mono(&self.config);
 
         self.window_id = Some(window_id);

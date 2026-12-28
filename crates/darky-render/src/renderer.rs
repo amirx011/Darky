@@ -40,6 +40,7 @@ pub struct Renderer {
     sampler: Sampler,
 
     surface_is_srgb: bool,
+    surface_post_multiplied: bool,
 
     // glyphon
     font_system: FontSystem,
@@ -470,10 +471,15 @@ fn build_text_areas<'a>(
 }
 
 impl Renderer {
-    pub fn new(device: &Device, queue: &Queue, surface_format: TextureFormat) -> Self {
+    pub fn new(
+        device: &Device,
+        queue: &Queue,
+        surface_format: TextureFormat,
+        alpha_mode: CompositeAlphaMode,
+    ) -> Self {
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("darky globals"),
-            size: 16,
+            size: 32,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -750,6 +756,7 @@ impl Renderer {
 
         Self {
             surface_is_srgb: surface_format.is_srgb(),
+            surface_post_multiplied: alpha_mode == CompositeAlphaMode::PostMultiplied,
             globals_buffer,
             globals_bind_group,
             quad_layout: globals_layout.clone(),
@@ -1019,7 +1026,13 @@ impl Renderer {
         // The composite shader only needs the screen size and corner radius;
         // window opacity is already carried by the alpha of every quad.
         let _ = effective_opacity;
-        let globals = globals_uniform(width, height, effective_radius, !self.surface_is_srgb);
+        let globals = globals_uniform(
+            width,
+            height,
+            effective_radius,
+            !self.surface_is_srgb,
+            self.surface_post_multiplied,
+        );
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::cast_slice(&globals));
 
         // Derive physical pixel rects for the full screen.
@@ -1445,12 +1458,22 @@ pub fn configure_surface(
     (config, transparent)
 }
 
-fn globals_uniform(width: u32, height: u32, radius: f32, encode_srgb: bool) -> [f32; 4] {
+fn globals_uniform(
+    width: u32,
+    height: u32,
+    radius: f32,
+    encode_srgb: bool,
+    post_multiplied: bool,
+) -> [f32; 8] {
     [
         width as f32,
         height as f32,
         radius,
         if encode_srgb { 1.0 } else { 0.0 },
+        if post_multiplied { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+        0.0,
     ]
 }
 
@@ -1496,11 +1519,17 @@ mod tests {
 
     #[test]
     fn globals_uniform_matches_shader_layout() {
-        let globals = globals_uniform(980, 620, 12.0, false);
-        assert_eq!(globals, [980.0, 620.0, 12.0, 0.0]);
+        let globals = globals_uniform(980, 620, 12.0, false, false);
+        assert_eq!(globals, [980.0, 620.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(globals[2] > 0.0);
-        assert_eq!(globals_uniform(980, 620, 12.0, true)[3], 1.0);
-        assert_eq!(std::mem::size_of::<[f32; 4]>(), 16);
+        let encode = globals_uniform(980, 620, 12.0, true, false);
+        assert_eq!(encode[3], 1.0);
+        assert_eq!(encode[4], 0.0);
+        let post = globals_uniform(980, 620, 12.0, false, true);
+        assert_eq!(post[3], 0.0);
+        assert_eq!(post[4], 1.0);
+        // WGSL uniform layout pads this struct to 32 bytes.
+        assert_eq!(std::mem::size_of::<[f32; 8]>(), 32);
     }
 
     #[test]

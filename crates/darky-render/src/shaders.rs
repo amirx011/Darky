@@ -4,7 +4,8 @@ pub const QUAD_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
     radius: f32,
-    _pad: f32,
+    encode_srgb: f32,
+    post_multiplied: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -105,7 +106,8 @@ pub const IMAGE_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
     radius: f32,
-    _pad: f32,
+    encode_srgb: f32,
+    post_multiplied: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -168,7 +170,8 @@ pub const COMPOSITE_WGSL: &str = r#"
 struct Globals {
     screen: vec2<f32>,
     radius: f32,
-    _pad: f32,
+    encode_srgb: f32,
+    post_multiplied: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -216,14 +219,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var rgb = c.rgb;
     // If the window surface is not an sRGB format, encode the linear
     // offscreen result ourselves so colours are not displayed too dark.
-    if (globals._pad > 0.5) {
+    if (globals.encode_srgb > 0.5) {
         let a = max(c.a, 0.00001);
         let straight = clamp(rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
         let hi = 1.055 * pow(straight, vec3<f32>(1.0 / 2.4)) - 0.055;
         let lo = straight * 12.92;
         rgb = select(lo, hi, straight > vec3<f32>(0.0031308)) * a;
     }
-    return vec4<f32>(rgb * mask, c.a * mask);
+    let out_a = c.a * mask;
+    // PreMultiplied surfaces expect rgb already multiplied by alpha; a
+    // PostMultiplied surface expects straight colour, so undo the
+    // premultiplication (including the rounded-corner coverage mask).
+    if (globals.post_multiplied > 0.5) {
+        let a = max(c.a, 0.00001);
+        return vec4<f32>(rgb / a, out_a);
+    }
+    return vec4<f32>(rgb * mask, out_a);
 }
 "#;
 
@@ -243,8 +254,12 @@ mod tests {
             let block = globals_block(shader);
             let screen = block.find("screen: vec2<f32>").expect("screen");
             let radius = block.find("radius: f32").expect("radius");
-            let pad = block.find("_pad: f32").expect("pad");
-            assert!(screen < radius && radius < pad, "{block}");
+            let encode = block.find("encode_srgb: f32").expect("encode_srgb");
+            let post = block.find("post_multiplied: f32").expect("post_multiplied");
+            assert!(
+                screen < radius && radius < encode && encode < post,
+                "{block}"
+            );
             assert!(!block.contains("opacity"), "{block}");
         }
     }
@@ -263,7 +278,17 @@ mod tests {
         assert!(IMAGE_WGSL.contains("clip: vec4<f32>"));
         assert!(IMAGE_WGSL.contains("discard"));
         assert!(COMPOSITE_WGSL.contains("globals.radius > 0.0"));
-        assert!(COMPOSITE_WGSL.contains("globals._pad > 0.5"));
+        assert!(COMPOSITE_WGSL.contains("globals.encode_srgb > 0.5"));
+        assert!(COMPOSITE_WGSL.contains("globals.post_multiplied > 0.5"));
         assert!(QUAD_WGSL.contains("in.clip"));
+    }
+
+    #[test]
+    fn composite_unpremultiplies_for_post_multiplied_surfaces() {
+        assert!(COMPOSITE_WGSL.contains("if (globals.post_multiplied > 0.5)"));
+        assert!(COMPOSITE_WGSL.contains("let a = max(c.a, 0.00001);"));
+        assert!(COMPOSITE_WGSL.contains("return vec4<f32>(rgb / a, out_a);"));
+        // Premultiplied output still applies the mask to rgb.
+        assert!(COMPOSITE_WGSL.contains("return vec4<f32>(rgb * mask, out_a);"));
     }
 }
