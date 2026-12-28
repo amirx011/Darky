@@ -203,7 +203,12 @@ fn linear_color(color: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn quad_instance(quad: Quad) -> QuadInstance {
+fn quad_instance(quad: Quad) -> Option<QuadInstance> {
+    // Skip empty quads: snapping them to a one-pixel minimum made zero-width
+    // dividers and collapsed panels visible.
+    if !(quad.w > 0.0) || !(quad.h > 0.0) {
+        return None;
+    }
     // Axis-aligned rectangles snap to whole pixels so neighbours never leave seams.
     let snapped = quad.rotation == 0.0 && quad.radius <= 0.0 && quad.border <= 0.0;
     let (x, y, w, h) = if snapped {
@@ -215,14 +220,22 @@ fn quad_instance(quad: Quad) -> QuadInstance {
     } else {
         (quad.x, quad.y, quad.w, quad.h)
     };
-    QuadInstance {
+    Some(QuadInstance {
         pos: [x, y],
         size: [w, h],
         color: linear_color(quad.color),
         params: [quad.radius, quad.border, quad.rotation, 0.0],
         border_color: linear_color(quad.border_color),
         clip: quad.clip,
-    }
+    })
+}
+
+fn quad_instances(quads: &[Quad]) -> Vec<QuadInstance> {
+    quads.iter().copied().filter_map(quad_instance).collect()
+}
+
+fn clamp_extent(value: u32, max_dimension: u32) -> u32 {
+    value.clamp(1, max_dimension.max(1))
 }
 
 /// Snap a physical-pixel text metric so hinting and glyph positions stay on
@@ -817,8 +830,8 @@ impl Renderer {
 
     fn ensure_offscreen(&mut self, device: &Device, width: u32, height: u32) {
         let limit = device.limits().max_texture_dimension_2d.max(1);
-        let width = width.clamp(1, limit);
-        let height = height.clamp(1, limit);
+        let width = clamp_extent(width, limit);
+        let height = clamp_extent(height, limit);
         if let Some(off) = &self.offscreen {
             if off.width == width && off.height == height {
                 return;
@@ -1012,8 +1025,9 @@ impl Renderer {
         corner_radius: f32,
         transparent: bool,
     ) {
-        let width = width.max(1);
-        let height = height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let width = clamp_extent(width, max_dim);
+        let height = clamp_extent(height, max_dim);
         self.ensure_offscreen(device, width, height);
         self.upload_images(device, queue, images);
 
@@ -1029,6 +1043,7 @@ impl Renderer {
         let globals = globals_uniform(
             width,
             height,
+            max_dim,
             effective_radius,
             !self.surface_is_srgb,
             self.surface_post_multiplied,
@@ -1169,24 +1184,21 @@ impl Renderer {
         };
 
         // Reuse the persistent instance buffers; only upload when non-empty.
-        let quad_count = scene.quads.len() as u32;
+        let term_quad_instances = quad_instances(&scene.quads);
+        let quad_count = term_quad_instances.len() as u32;
         if quad_count > 0 {
-            let quad_instances: Vec<QuadInstance> =
-                scene.quads.iter().copied().map(quad_instance).collect();
             self.quad_buffer
-                .write(device, queue, bytemuck::cast_slice(&quad_instances));
+                .write(device, queue, bytemuck::cast_slice(&term_quad_instances));
         }
-        let ui_quad_count = scene.ui_quads.len() as u32;
+        let ui_quad_instances = quad_instances(&scene.ui_quads);
+        let ui_quad_count = ui_quad_instances.len() as u32;
         if ui_quad_count > 0 {
-            let ui_quad_instances: Vec<QuadInstance> =
-                scene.ui_quads.iter().copied().map(quad_instance).collect();
             self.ui_quad_buffer
                 .write(device, queue, bytemuck::cast_slice(&ui_quad_instances));
         }
-        let overlay_count = scene.overlays.len() as u32;
+        let overlay_instances = quad_instances(&scene.overlays);
+        let overlay_count = overlay_instances.len() as u32;
         if overlay_count > 0 {
-            let overlay_instances: Vec<QuadInstance> =
-                scene.overlays.iter().copied().map(quad_instance).collect();
             self.overlay_buffer
                 .write(device, queue, bytemuck::cast_slice(&overlay_instances));
         }
@@ -1461,13 +1473,14 @@ pub fn configure_surface(
 fn globals_uniform(
     width: u32,
     height: u32,
+    max_dimension: u32,
     radius: f32,
     encode_srgb: bool,
     post_multiplied: bool,
 ) -> [f32; 8] {
     [
-        width as f32,
-        height as f32,
+        clamp_extent(width, max_dimension) as f32,
+        clamp_extent(height, max_dimension) as f32,
         radius,
         if encode_srgb { 1.0 } else { 0.0 },
         if post_multiplied { 1.0 } else { 0.0 },
@@ -1519,13 +1532,13 @@ mod tests {
 
     #[test]
     fn globals_uniform_matches_shader_layout() {
-        let globals = globals_uniform(980, 620, 12.0, false, false);
+        let globals = globals_uniform(980, 620, 8192, 12.0, false, false);
         assert_eq!(globals, [980.0, 620.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(globals[2] > 0.0);
-        let encode = globals_uniform(980, 620, 12.0, true, false);
+        let encode = globals_uniform(980, 620, 8192, 12.0, true, false);
         assert_eq!(encode[3], 1.0);
         assert_eq!(encode[4], 0.0);
-        let post = globals_uniform(980, 620, 12.0, false, true);
+        let post = globals_uniform(980, 620, 8192, 12.0, false, true);
         assert_eq!(post[3], 0.0);
         assert_eq!(post[4], 1.0);
         // WGSL uniform layout pads this struct to 32 bytes.
@@ -1538,7 +1551,7 @@ mod tests {
         let quad = Quad::rect(1.2, 2.3, 10.0, 1.5, [1.0; 4])
             .rounded(0.75)
             .rotated(angle);
-        let instance = quad_instance(quad);
+        let instance = quad_instance(quad).expect("visible quad");
         assert_eq!(instance.pos, [1.2, 2.3]);
         assert_eq!(instance.size, [10.0, 1.5]);
         assert_eq!(instance.params[2], angle);
@@ -1595,5 +1608,30 @@ mod tests {
         );
         let entry = shaped.get(&keys[0]).expect("shaped entry");
         assert_eq!(entry.buffer.layout_runs().count(), 1);
+    }
+    #[test]
+    fn zero_sized_quads_are_skipped() {
+        let hidden = [
+            Quad::rect(10.0, 10.0, 0.0, 4.0, [1.0; 4]),
+            Quad::rect(10.0, 10.0, 4.0, 0.0, [1.0; 4]),
+            Quad::rect(10.0, 10.0, -2.0, 4.0, [1.0; 4]),
+        ];
+        for quad in hidden {
+            assert!(quad_instance(quad).is_none());
+        }
+        let visible = Quad::rect(10.0, 10.0, 0.25, 0.25, [1.0; 4]);
+        assert!(quad_instance(visible).is_some());
+        assert_eq!(quad_instances(&hidden).len(), 0);
+    }
+
+    #[test]
+    fn globals_and_viewport_dimensions_are_clamped() {
+        let limit = 16384;
+        assert_eq!(clamp_extent(0, limit), 1);
+        assert_eq!(clamp_extent(1920, limit), 1920);
+        assert_eq!(clamp_extent(100_000, limit), limit);
+        let globals = globals_uniform(100_000, 0, limit, 8.0, false, false);
+        assert_eq!(globals[0], limit as f32);
+        assert_eq!(globals[1], 1.0);
     }
 }
