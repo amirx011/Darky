@@ -468,12 +468,21 @@ impl DropState {
 }
 
 fn new_tab_size(
-    active: Option<(usize, usize)>,
-    last_cols: usize,
-    last_rows: usize,
+    term_area: Rect,
+    pad: f32,
+    cell_px: (u32, u32),
+    fallback: (usize, usize),
 ) -> (usize, usize) {
-    let (cols, rows) = active.unwrap_or((last_cols, last_rows));
-    (cols.max(2), rows.max(2))
+    if term_area.w > 1.0 && term_area.h > 1.0 && pad.is_finite() {
+        let cell_w = cell_px.0.max(1) as f32;
+        let cell_h = cell_px.1.max(1) as f32;
+        let usable_w = (term_area.w - 2.0 * pad).max(cell_w);
+        let usable_h = (term_area.h - 2.0 * pad).max(cell_h);
+        let cols = (usable_w / cell_w).floor() as usize;
+        let rows = (usable_h / cell_h).floor() as usize;
+        return (cols.max(2), rows.max(2));
+    }
+    (fallback.0.max(2), fallback.1.max(2))
 }
 
 fn split_pane_size(cols: usize, rows: usize, axis: SplitAxis) -> (usize, usize) {
@@ -937,11 +946,10 @@ impl App {
 
     fn add_tab(&mut self) {
         let (cols, rows) = new_tab_size(
-            self.tabs
-                .get(self.active)
-                .map(|tab| (tab.terminal.cols, tab.terminal.rows)),
-            self.last_cols,
-            self.last_rows,
+            self.last_term_area,
+            self.last_pad,
+            self.last_cell_px,
+            (self.last_cols, self.last_rows),
         );
         let group = self.next_group_id;
         self.next_group_id += 1;
@@ -4005,6 +4013,7 @@ impl ApplicationHandler for App {
                 self.last_rows = (((term.h - 2.0 * pad).max(cell_h)) / cell_h)
                     .floor()
                     .max(1.0) as usize;
+                self.last_term_area = term;
                 self.last_cell_px = (
                     layout.cell_w.round().max(1.0) as u32,
                     layout.cell_h.round().max(1.0) as u32,
@@ -6041,12 +6050,22 @@ mod tests {
     }
 
     #[test]
-    fn split_and_new_tab_use_active_pane_dimensions() {
+    fn split_and_new_tab_sizes_use_full_terminal_area() {
         assert_eq!(split_pane_size(80, 24, SplitAxis::Columns), (40, 24));
         assert_eq!(split_pane_size(80, 24, SplitAxis::Rows), (80, 12));
-        assert_eq!(new_tab_size(Some((30, 10)), 100, 50), (30, 10));
-        assert_eq!(new_tab_size(None, 100, 50), (100, 50));
-        assert_eq!(new_tab_size(Some((1, 0)), 100, 50), (2, 2));
+        // A new tab ignores the active split pane (30x10) and sizes itself to
+        // the full terminal viewport instead.
+        let area = Rect::new(0.0, 74.0, 800.0, 526.0);
+        assert_eq!(new_tab_size(area, 8.0, (10, 20), (30, 10)), (78, 25));
+        // Missing layout information falls back to the last known grid size.
+        assert_eq!(
+            new_tab_size(Rect::new(0.0, 0.0, 1.0, 1.0), 0.0, (8, 16), (100, 50)),
+            (100, 50)
+        );
+        assert_eq!(
+            new_tab_size(Rect::new(0.0, 0.0, 5.0, 5.0), 0.0, (8, 16), (1, 0)),
+            (2, 2)
+        );
     }
 
     #[test]
