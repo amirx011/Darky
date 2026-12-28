@@ -1,0 +1,54 @@
+//! Regression tests for VT/CSI conformance, keyboard encoding and inline
+//! graphics edge cases.
+
+use darky_term::Terminal;
+
+#[test]
+fn move_cursor_rel_does_not_snap_outside_scroll_region() {
+    // 10x6 screen with a scroll region rows 2..=4 (1-based).
+    let mut t = Terminal::new(10, 6, 100);
+    t.feed(b"\x1b[2;4r");
+    // Put the cursor on the status row below the scroll region (row 5,
+    // zero-based). DSR queries the stored cursor position.
+    t.feed(b"\x1b[6;5H");
+    assert_eq!(t.cursor_position(), (4, 5));
+    // Horizontal movement must not change the row.
+    t.feed(b"\x1b[C");
+    assert_eq!(t.cursor_position(), (5, 5));
+    t.feed(b"\x1b[D");
+    assert_eq!(t.cursor_position(), (4, 5));
+    // Movement further down stays on the screen, not clamped to row 4.
+    t.feed(b"\x1b[B");
+    assert_eq!(t.cursor_position(), (4, 5));
+    // Moving up from below the region should not snap in when it does not
+    // cross the top edge; from row 5 moving up 1 enters row 4 (bottom).
+    t.feed(b"\x1b[A");
+    assert_eq!(t.cursor_position(), (4, 4));
+
+    // Cursor above the region moving horizontally stays above it.
+    t.feed(b"\x1b[1;1H");
+    assert_eq!(t.cursor_position(), (0, 0));
+    t.feed(b"\x1b[C");
+    assert_eq!(t.cursor_position(), (1, 0));
+    // Moving up from above the region is allowed to row 0.
+    t.feed(b"\x1b[A");
+    assert_eq!(t.cursor_position(), (1, 0));
+}
+
+#[test]
+fn move_cursor_rel_respects_declrm_margins_without_snapping() {
+    let mut t = Terminal::new(10, 3, 100);
+    t.feed(b"\x1b[?69h\x1b[3;6s");
+    // Left margin is column 2, right exclusive 6.
+    t.feed(b"\x1b[1;1H");
+    assert_eq!(t.cursor_position(), (0, 0));
+    t.feed(b"\x1b[C");
+    assert_eq!(t.cursor_position(), (1, 0));
+    // Moving right inside the margin clamps at column 5.
+    t.feed(b"\x1b[4C");
+    assert_eq!(t.cursor_position(), (5, 0));
+    // Starting outside the left margin and moving left stays outside.
+    t.feed(b"\x1b[1;1H");
+    t.feed(b"\x1b[D");
+    assert_eq!(t.cursor_position(), (0, 0));
+}

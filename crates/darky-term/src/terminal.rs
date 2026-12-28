@@ -1136,16 +1136,28 @@ impl Terminal {
         let top = self.active_screen().scroll_top;
         let bottom = self.active_screen().scroll_bottom.min(rows - 1);
         let (left_m, right_m) = self.horizontal_margins();
-        let nx = if self.slrm_enabled {
-            (x as i32 + dx).clamp(left_m as i32, right_m.saturating_sub(1) as i32) as usize
-        } else {
-            (x as i32 + dx).clamp(0, cols.saturating_sub(1) as i32) as usize
-        };
+        let right = right_m.saturating_sub(1);
+        let mut nx = (x as i32 + dx).clamp(0, cols.saturating_sub(1) as i32) as usize;
+        if self.slrm_enabled {
+            // Clamp to a margin only when the cursor moved toward that
+            // margin from inside (or on) the margin region. A cursor that
+            // starts outside the margins is allowed to move horizontally
+            // without being snapped into the margin box.
+            if dx < 0 && x >= left_m && nx < left_m {
+                nx = left_m;
+            }
+            if dx > 0 && x < right_m && nx > right {
+                nx = right;
+            }
+        }
         let mut ny = (y as i32 + dy).clamp(0, rows.saturating_sub(1) as i32) as usize;
-        if ny < top {
+        // Vertical margins have the same rule: horizontal-only movement never
+        // snaps a cursor into the scroll region, and a cursor already outside
+        // the region is not pulled back into it while moving away.
+        if dy < 0 && y >= top && ny < top {
             ny = top;
         }
-        if ny > bottom {
+        if dy > 0 && y <= bottom && ny > bottom {
             ny = bottom;
         }
         let s = self.active_screen_mut();
