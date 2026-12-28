@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://amirx011.github.io/Root-Store/#apps"><img src="https://amirx011.github.io/Root-Store/badge.svg" alt="Download on Root Store" /></a>
   <img src="https://img.shields.io/github/actions/workflow/status/amirx011/Darky/tests.yml?branch=main&label=tests" alt="Tests" />
   <img src="https://img.shields.io/github/v/release/amirx011/Darky" alt="Release" />
   <img src="https://img.shields.io/badge/platform-Linux-2e6bd6" alt="Platform: Linux" />
