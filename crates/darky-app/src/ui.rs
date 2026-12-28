@@ -2248,8 +2248,14 @@ impl<'a> FrameBuilder<'a> {
         if !focused {
             return;
         }
-        // IME preedit sits on top of the cursor cell until committed.
-        if !self.ui.preedit.is_empty() {
+        // IME preedit sits on top of the cursor cell until committed. It is
+        // only meaningful at the live viewport (not when scrolled back) and is
+        // drawn on the UI layer so it cannot collide with terminal glyphs.
+        if scroll == 0 && !self.ui.preedit.is_empty() {
+            let previous_ui_layer = self.ui_layer;
+            let previous_overlay_layer = self.overlay_layer;
+            self.ui_layer = true;
+            self.overlay_layer = false;
             let cx = ox + cursor.0 as f32 * cell_w;
             let cy = oy + cursor.1 as f32 * cell_h;
             let w = (self.ui.preedit.chars().count() as f32 * cell_w)
@@ -2274,6 +2280,8 @@ impl<'a> FrameBuilder<'a> {
                 false,
                 Some(var_clip.tuple()),
             );
+            self.ui_layer = previous_ui_layer;
+            self.overlay_layer = previous_overlay_layer;
         }
 
         // Cursor.
@@ -2302,7 +2310,7 @@ impl<'a> FrameBuilder<'a> {
                     }
                     CursorShape::Underline => {
                         let h = (2.0 * self.s()).max(2.0);
-                        self.quad(cx, cy + cell_h - h, cell_w, h, cursor_col);
+                        self.quad(cx, cy + cell_h - h, cursor_w, h, cursor_col);
                     }
                 }
             }
@@ -4972,6 +4980,11 @@ mod tests {
         assert_eq!(fits[1].1.right(), fits[0].1.x - 4.0);
     }
     fn build_terminal_scene(term: &Terminal) -> Scene {
+        let mut ui = UiState::default();
+        build_terminal_scene_with(term, &mut ui, false)
+    }
+
+    fn build_terminal_scene_with(term: &Terminal, ui: &mut UiState, blink_on: bool) -> Scene {
         let presets = darky_render::presets();
         let config = Config::defaults(&presets);
         let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
@@ -4979,7 +4992,6 @@ mod tests {
         let mut renderer = HeadlessMeasure;
         let mut scene = Scene::new();
         let mut cache = MeasureCache::default();
-        let mut ui = UiState::default();
         let layout = compute_layout(
             &mut renderer,
             800.0,
@@ -5020,15 +5032,25 @@ mod tests {
             &config,
             &presets,
             theme,
-            &mut ui,
+            ui,
             &tabs,
             0,
             &panes,
-            false,
+            blink_on,
             overlays,
         );
         builder.build();
         scene
+    }
+
+    fn scene_has_text(items: &[darky_render::TextItem], needle: &str) -> bool {
+        items.iter().any(|item| {
+            item.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+                == needle
+        })
     }
 
     #[test]
@@ -5057,6 +5079,66 @@ mod tests {
             rtl_items.len(),
             1,
             "expected one RTL run, got {rtl_items:?}"
+        );
+    }
+    #[test]
+    fn ime_preedit_uses_ui_layer_and_hides_when_scrolled() {
+        let term = Terminal::new(30, 4, 100);
+        let mut ui = UiState::default();
+        let baseline = build_terminal_scene_with(&term, &mut ui, false);
+        ui.preedit = "PREEDIT".to_string();
+        let with_preedit = build_terminal_scene_with(&term, &mut ui, false);
+        assert!(scene_has_text(&with_preedit.ui_texts, "PREEDIT"));
+        assert!(!scene_has_text(&with_preedit.texts, "PREEDIT"));
+        assert_eq!(with_preedit.quads.len(), baseline.quads.len());
+        assert_eq!(with_preedit.ui_quads.len(), baseline.ui_quads.len() + 2);
+        assert_eq!(with_preedit.ui_texts.len(), baseline.ui_texts.len() + 1);
+
+        let mut scrolled = Terminal::new(20, 2, 100);
+        scrolled.feed(b"one\r\ntwo\r\nthree\r\nfour");
+        assert!(scrolled.scrollback_len() > 0);
+        scrolled.scroll_offset = 1;
+        let mut ui = UiState::default();
+        let baseline = build_terminal_scene_with(&scrolled, &mut ui, false);
+        ui.preedit = "HIDDEN".to_string();
+        let with_preedit = build_terminal_scene_with(&scrolled, &mut ui, false);
+        assert!(!scene_has_text(&with_preedit.ui_texts, "HIDDEN"));
+        assert!(!scene_has_text(&with_preedit.texts, "HIDDEN"));
+        assert_eq!(with_preedit.ui_quads.len(), baseline.ui_quads.len());
+        assert_eq!(with_preedit.ui_texts.len(), baseline.ui_texts.len());
+    }
+
+    #[test]
+    fn underline_cursor_spans_wide_cells() {
+        fn underline_width(term: &Terminal) -> f32 {
+            let mut ui = UiState::default();
+            let scene = build_terminal_scene_with(term, &mut ui, true);
+            let matches: Vec<&Quad> = scene
+                .quads
+                .iter()
+                .filter(|q| (q.h - 2.0).abs() < 0.01 && (q.color[3] - 0.9).abs() < 0.01)
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected one underline cursor quad: {matches:?}"
+            );
+            matches[0].w
+        }
+        let mut narrow = Terminal::new(10, 3, 100);
+        narrow.feed(b"A\x1b[1D");
+        narrow.cursor_shape = CursorShape::Underline;
+        let wide_narrow = underline_width(&narrow);
+
+        let mut wide = Terminal::new(10, 3, 100);
+        wide.feed("界".as_bytes());
+        wide.feed(b"\x1b[2D");
+        wide.cursor_shape = CursorShape::Underline;
+        assert_eq!(wide.cursor_position(), (0, 0));
+        let wide_wide = underline_width(&wide);
+        assert!(
+            (wide_wide - wide_narrow * 2.0).abs() < 0.01,
+            "wide underline {wide_wide} should be twice narrow {wide_narrow}"
         );
     }
 }
