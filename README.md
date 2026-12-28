@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://amirx011.github.io/Root-Store/#app-darky"><img src="https://amirx011.github.io/Root-Store/badge.svg" alt="Download on roothub" /></a>
+  <a href="https://amirx011.github.io/root-hub/#app-darky"><img src="https://amirx011.github.io/root-hub/badge.svg" alt="Download on roothub" /></a>
 </p>
 
 <p align="center">
