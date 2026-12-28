@@ -2530,9 +2530,7 @@ impl App {
                 event_loop.exit();
             }
             HitAction::SettingsTab(tab) => {
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
-                self.ui.font_menu_open = false;
+                self.ui.close_dropdowns();
                 if self.ui.settings_tab != tab {
                     self.ui.settings_tab = tab;
                     self.ui.settings_scroll = 0.0;
@@ -2540,21 +2538,21 @@ impl App {
                 self.request_redraw();
             }
             HitAction::ThemeMenuToggle => {
-                self.ui.theme_menu_open = !self.ui.theme_menu_open;
-                self.ui.starship_menu_open = false;
-                self.ui.font_menu_open = false;
+                let open = !self.ui.theme_menu_open;
+                self.ui.close_dropdowns();
+                self.ui.theme_menu_open = open;
                 self.request_redraw();
             }
             HitAction::StarshipMenuToggle => {
-                self.ui.starship_menu_open = !self.ui.starship_menu_open;
-                self.ui.theme_menu_open = false;
-                self.ui.font_menu_open = false;
+                let open = !self.ui.starship_menu_open;
+                self.ui.close_dropdowns();
+                self.ui.starship_menu_open = open;
                 self.request_redraw();
             }
             HitAction::FontMenuToggle => {
-                self.ui.font_menu_open = !self.ui.font_menu_open;
-                self.ui.theme_menu_open = false;
-                self.ui.starship_menu_open = false;
+                let open = !self.ui.font_menu_open;
+                self.ui.close_dropdowns();
+                self.ui.font_menu_open = open;
                 self.request_redraw();
             }
             HitAction::FontPick(id) => {
@@ -3410,6 +3408,20 @@ impl App {
                 self.zoom_font(1.0);
             } else if lines < 0.0 {
                 self.zoom_font(-1.0);
+            }
+            return;
+        }
+        if self.ui.settings_open && self.ui.dropdown_open() {
+            let next = settings_scroll_from_delta(
+                self.ui.dropdown_scroll,
+                delta,
+                self.ui_scale(),
+                self.ui.max_dropdown_scroll,
+                source,
+            );
+            if (next - self.ui.dropdown_scroll).abs() > 0.01 {
+                self.ui.dropdown_scroll = next;
+                self.request_redraw();
             }
             return;
         }

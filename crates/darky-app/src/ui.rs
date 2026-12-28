@@ -200,6 +200,9 @@ pub struct UiState {
     pub theme_menu_open: bool,
     pub starship_menu_open: bool,
     pub font_menu_open: bool,
+    /// Scroll offset and maximum scroll for the currently open dropdown.
+    pub dropdown_scroll: f32,
+    pub max_dropdown_scroll: f32,
     /// Shell waiting for the user's install permission.
     pub shell_pending: Option<String>,
     /// Shell currently being installed in the background.
@@ -236,6 +239,8 @@ impl UiState {
         self.theme_menu_open = false;
         self.starship_menu_open = false;
         self.font_menu_open = false;
+        self.dropdown_scroll = 0.0;
+        self.max_dropdown_scroll = 0.0;
     }
 
     pub fn hit_at(&self, x: f32, y: f32) -> Option<&HitBox> {
@@ -719,14 +724,20 @@ struct SettingsAnchors {
     font: Option<Rect>,
 }
 
-/// Place a dropdown menu below its button, flipping above when the body is
-/// too short, and keep it inside the scrollable body rect.
-fn dropdown_menu_rect(button: Rect, item_count: usize, body: Rect, s: f32) -> Rect {
+fn dropdown_full_height(item_count: usize, s: f32) -> f32 {
     let pad = 4.0 * s;
     let item_h = 30.0 * s;
-    let menu_h = item_count as f32 * item_h + pad * 2.0;
+    item_count as f32 * item_h + pad * 2.0
+}
+
+/// Place a dropdown menu below its button, flipping above when the body is
+/// too short, and clamp its height to the scrollable body rect so it can
+/// scroll internally instead of being clipped with unreachable items.
+fn dropdown_menu_rect(button: Rect, item_count: usize, body: Rect, s: f32) -> Rect {
+    let menu_h = dropdown_full_height(item_count, s);
     let gap = 4.0 * s;
     let bounds = body.inset(0.0, 4.0 * s);
+    let menu_h = menu_h.min(bounds.h.max(1.0));
     let below = button.bottom() + gap;
     let above = button.y - gap - menu_h;
     let top = if below + menu_h <= bounds.bottom() {
@@ -737,6 +748,17 @@ fn dropdown_menu_rect(button: Rect, item_count: usize, body: Rect, s: f32) -> Re
         (bounds.bottom() - menu_h).max(bounds.y)
     };
     Rect::new(button.x, top, button.w, menu_h)
+}
+
+fn dropdown_item_rect(menu: Rect, index: usize, scroll: f32, s: f32) -> Rect {
+    let pad = 4.0 * s;
+    let item_h = 30.0 * s;
+    Rect::new(
+        menu.x + pad,
+        menu.y + pad + index as f32 * item_h - scroll,
+        (menu.w - pad * 2.0).max(1.0),
+        item_h,
+    )
 }
 
 pub struct FrameOverlays<'a> {
@@ -3854,7 +3876,12 @@ impl<'a> FrameBuilder<'a> {
         let s = self.s();
         let rtl = self.layout.rtl;
         let menu = dropdown_menu_rect(button, items.len(), body, s);
-        self.quad_clip = Some(body);
+        let full_h = dropdown_full_height(items.len(), s);
+        let max_scroll = (full_h - menu.h).max(0.0);
+        self.ui.max_dropdown_scroll = max_scroll;
+        self.ui.dropdown_scroll = self.ui.dropdown_scroll.clamp(0.0, max_scroll);
+        let scroll = self.ui.dropdown_scroll;
+        self.quad_clip = Some(menu);
         let menu_bg = mix_rgb(self.colors.panel_bg, [0, 0, 0], 0.18);
         self.push_quad(
             Quad::rect(menu.x, menu.y, menu.w, menu.h, col(menu_bg, 1.0))
@@ -3863,19 +3890,18 @@ impl<'a> FrameBuilder<'a> {
         );
         // Swallow clicks on the menu padding so they cannot reach the
         // controls painted underneath the dropdown.
-        self.register(menu, HitAction::Noop, Some(body));
-        let pad = 4.0 * s;
-        let item_h = 30.0 * s;
-        let clip_tuple = body.tuple();
+        self.register(menu, HitAction::Noop, Some(menu));
+        let clip_tuple = menu.tuple();
         for (idx, item) in items.iter().enumerate() {
-            let rect = Rect::new(
-                menu.x + pad,
-                menu.y + pad + idx as f32 * item_h,
-                (menu.w - pad * 2.0).max(1.0),
-                item_h,
-            );
+            let rect = dropdown_item_rect(menu, idx, scroll, s);
+            if rect.bottom() <= menu.y || rect.y >= menu.bottom() {
+                continue;
+            }
             let selected_item = item.id == selected;
-            let hovered = self.hovered(&rect);
+            let hovered = self
+                .ui
+                .hover
+                .is_some_and(|(x, y)| menu.contains(x, y) && rect.contains(x, y));
             if selected_item {
                 self.bordered(
                     rect.x,
@@ -3963,7 +3989,7 @@ impl<'a> FrameBuilder<'a> {
                 DropdownKind::Starship => HitAction::StarshipPick(item.id.clone()),
                 DropdownKind::Font => HitAction::FontPick(item.id.clone()),
             };
-            self.register(rect, action, Some(body));
+            self.register(rect, action, Some(menu));
         }
         self.quad_clip = None;
     }
@@ -4499,13 +4525,14 @@ mod tests {
 
     #[test]
     fn dropdown_menu_fits_inside_body() {
-        use super::dropdown_menu_rect;
+        use super::{dropdown_full_height, dropdown_menu_rect};
         let body = Rect::new(0.0, 100.0, 340.0, 400.0);
         let button = Rect::new(20.0, 130.0, 300.0, 34.0);
         let menu = dropdown_menu_rect(button, 8, body, 1.0);
         assert_eq!(menu.x, button.x);
         assert_eq!(menu.w, button.w);
         assert_eq!(menu.h, 8.0 * 30.0 + 8.0);
+        assert_eq!(menu.h, dropdown_full_height(8, 1.0));
         assert!(menu.y >= body.y && menu.bottom() <= body.bottom());
         assert!(menu.y >= button.bottom());
         // Near the bottom edge the menu flips above the button.
@@ -4513,11 +4540,56 @@ mod tests {
         let flipped = dropdown_menu_rect(low_button, 4, body, 1.0);
         assert!(flipped.bottom() <= low_button.y);
         assert!(flipped.y >= body.y);
-        // A tiny body still keeps the menu inside its clipped bounds.
+        // A tiny body clamps the menu height so it stays inside its bounds.
         let tiny = Rect::new(0.0, 100.0, 340.0, 120.0);
         let clamped = dropdown_menu_rect(button, 8, tiny, 1.0);
         assert_eq!(clamped.y, tiny.y + 4.0);
         assert_eq!(clamped.x, button.x);
+        assert_eq!(clamped.h, 112.0);
+        assert!(clamped.bottom() <= tiny.bottom());
+    }
+
+    #[test]
+    fn dropdown_scroll_reveals_last_item_in_small_viewport() {
+        use super::{dropdown_full_height, dropdown_item_rect, dropdown_menu_rect};
+        // 400px window leaves a roughly 230px settings body.
+        let body = Rect::new(20.0, 130.0, 310.0, 230.0);
+        let button = Rect::new(40.0, 180.0, 270.0, 40.0);
+        let menu = dropdown_menu_rect(button, 12, body, 1.0);
+        let full = dropdown_full_height(12, 1.0);
+        let max_scroll = (full - menu.h).max(0.0);
+        assert!(menu.bottom() <= body.bottom());
+        assert!(max_scroll > 0.0);
+        // At max scroll the 12th (index 11) item is fully inside the menu.
+        let last = dropdown_item_rect(menu, 11, max_scroll, 1.0);
+        assert!(last.y >= menu.y, "{last:?} vs {menu:?}");
+        assert!(
+            last.bottom() <= menu.bottom() + 0.01,
+            "{last:?} vs {menu:?}"
+        );
+        // At the top the first item is visible instead.
+        let first = dropdown_item_rect(menu, 0, 0.0, 1.0);
+        assert!(first.y >= menu.y);
+        assert!(first.bottom() <= menu.bottom());
+    }
+
+    #[test]
+    fn palette_footer_clears_eighth_item() {
+        use super::palette_total_height;
+        let s = 1.0;
+        let row_h = 32.0 * s;
+        let h = palette_total_height(12, row_h, s);
+        let footer_y = h - 20.0 * s;
+        // Row 8 (0-based index 7) starts after the divider and 6s padding.
+        let row_7_bottom = 50.0 * s + 6.0 * s + 8.0 * row_h;
+        assert!(row_7_bottom <= footer_y, "{row_7_bottom} > {footer_y}");
+        // Also stays clear at other UI scales.
+        let s = 1.5;
+        let row_h = 32.0 * s;
+        let h = palette_total_height(10, row_h, s);
+        let footer_y = h - 20.0 * s;
+        let row_7_bottom = 56.0 * s + 8.0 * row_h;
+        assert!(row_7_bottom <= footer_y);
     }
 
     #[test]
@@ -4710,11 +4782,9 @@ mod tests {
             overlays,
         );
         let has_text = |items: &[TextItem], needle: &str| {
-            items.iter().any(|item| {
-                item.spans
-                    .iter()
-                    .any(|span| span.text.contains(needle))
-            })
+            items
+                .iter()
+                .any(|item| item.spans.iter().any(|span| span.text.contains(needle)))
         };
         assert!(
             has_text(&scene.overlay_texts, "needle"),
@@ -4747,24 +4817,4 @@ mod tests {
         assert!(!ui.dropdown_open());
         assert!(!ui.theme_menu_open && !ui.starship_menu_open && !ui.font_menu_open);
     }
-
-    #[test]
-    fn palette_footer_clears_eighth_item() {
-        use super::palette_total_height;
-        let s = 1.0;
-        let row_h = 32.0 * s;
-        let h = palette_total_height(12, row_h, s);
-        let footer_y = h - 20.0 * s;
-        // Row 8 (0-based index 7) starts after the divider and 6s padding.
-        let row_7_bottom = 50.0 * s + 6.0 * s + 8.0 * row_h;
-        assert!(row_7_bottom <= footer_y, "{row_7_bottom} > {footer_y}");
-        // Also stays clear at other UI scales.
-        let s = 1.5;
-        let row_h = 32.0 * s;
-        let h = palette_total_height(10, row_h, s);
-        let footer_y = h - 20.0 * s;
-        let row_7_bottom = 56.0 * s + 8.0 * row_h;
-        assert!(row_7_bottom <= footer_y);
-    }
-
 }
