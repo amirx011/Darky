@@ -4,6 +4,16 @@
 use darky_term::terminal::{KB_ALL_KEYS, KB_DISAMBIGUATE, KEY_MOD_SHIFT};
 use darky_term::{KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal};
 
+fn row_text(term: &Terminal, row: usize) -> String {
+    term.lines()[row]
+        .cells
+        .iter()
+        .map(|c| c.text())
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
 #[test]
 fn move_cursor_rel_does_not_snap_outside_scroll_region() {
     // 10x6 screen with a scroll region rows 2..=4 (1-based).
@@ -128,5 +138,33 @@ fn kitty_disambiguate_only_sends_shifted_text_not_csi_u() {
     t.feed(b"\x1b[>9u");
     assert_ne!(t.keyboard_protocol_flags() & KB_ALL_KEYS, 0);
     assert_eq!(t.encode_key(&shifted_a), b"\x1b[97;2u");
+}
+
+
+#[test]
+fn resize_keeps_scrollback_lines_trimmed() {
+    let mut t = Terminal::new(20, 2, 100);
+    t.feed(b"first line\r\nsecond line\r\nthird");
+    assert!(t.scrollback_len() >= 1);
+    let before: Vec<usize> = t
+        .searchable_lines()
+        .into_iter()
+        .take(t.scrollback_len())
+        .map(|(_, line)| line.cells.len())
+        .collect();
+    assert!(before.iter().all(|len| *len < 20));
+    t.resize(10, 2);
+    t.resize(60, 2);
+    let after: Vec<usize> = t
+        .searchable_lines()
+        .into_iter()
+        .take(t.scrollback_len())
+        .map(|(_, line)| line.cells.len())
+        .collect();
+    assert!(
+        after.iter().all(|len| *len <= 10),
+        "scrollback expanded on resize: {after:?}"
+    );
+    assert_eq!(row_text(&t, 1), "third");
 }
 

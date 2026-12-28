@@ -323,7 +323,17 @@ impl Terminal {
         self.left_margin = 0;
         self.right_margin = cols;
         for line in &mut self.scrollback.lines {
-            line.resize(cols, &pen);
+            // Keep history lines trimmed to their content: expanding every
+            // scrollback row to `cols` would multiply memory by the window
+            // width on every grow, and deltas far outside the terminal width
+            // must not produce wide allocations. Shrinking still clamps the
+            // existing content so nothing draws beyond the grid.
+            if line.cells.len() > cols {
+                line.resize(cols, &pen);
+            }
+            while line.cells.last() == Some(&Cell::default()) {
+                line.cells.pop();
+            }
         }
         self.primary.resize(cols, rows, &pen);
         self.alt.resize(cols, rows, &pen);
