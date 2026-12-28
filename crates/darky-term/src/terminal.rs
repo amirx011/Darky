@@ -2952,6 +2952,10 @@ fn parse_extended_color(groups: &[Vec<u16>], index: usize, _fg: bool) -> Option<
             }
             _ => {}
         }
+        // A colon-separated colour group is complete in itself; malformed
+        // subparameters must not fall through and reinterpret following
+        // semicolon groups as its arguments.
+        return None;
     }
     // Semicolon form: 38;5;n or 38;2;r;g;b
     let mode = groups.get(index + 1)?.first().copied()?;

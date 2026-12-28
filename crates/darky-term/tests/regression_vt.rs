@@ -2,7 +2,7 @@
 //! graphics edge cases.
 
 use darky_term::terminal::{KB_ALL_KEYS, KB_DISAMBIGUATE, KEY_MOD_SHIFT};
-use darky_term::{KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal};
+use darky_term::{Color, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal};
 
 fn row_text(term: &Terminal, row: usize) -> String {
     term.lines()[row]
@@ -166,5 +166,24 @@ fn resize_keeps_scrollback_lines_trimmed() {
         "scrollback expanded on resize: {after:?}"
     );
     assert_eq!(row_text(&t, 1), "third");
+}
+
+
+#[test]
+fn malformed_colon_sgr_does_not_fall_through_to_semicolon_form() {
+    let mut t = Terminal::new(10, 2, 10);
+    // Malformed colon colour `38:2`, then attributes 5, 1, 4. Fall-through
+    // used to reinterpret it as `38;5;1`, swallowing bold/underline.
+    t.feed(b"\x1b[38:2;5;1;4mX");
+    let cell = &t.lines()[0].cells[0];
+    assert_eq!(cell.fg, Color::Default);
+    assert!(cell.attrs.bold);
+    assert!(cell.attrs.blink);
+    assert_eq!(cell.attrs.underline, darky_term::UnderlineStyle::Single);
+}
+
+fn png_1x1_rgba() -> String {
+    // 1x1 RGBA raw payload.
+    STANDARD.encode([0u8, 0, 0, 255])
 }
 
