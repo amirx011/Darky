@@ -228,11 +228,42 @@ pub struct UiState {
 }
 
 impl UiState {
+    pub fn dropdown_open(&self) -> bool {
+        self.theme_menu_open || self.starship_menu_open || self.font_menu_open
+    }
+
+    pub fn close_dropdowns(&mut self) {
+        self.theme_menu_open = false;
+        self.starship_menu_open = false;
+        self.font_menu_open = false;
+    }
+
     pub fn hit_at(&self, x: f32, y: f32) -> Option<&HitBox> {
         self.hits
             .iter()
             .rev()
             .find(|hit| hit.rect.contains(x, y) && hit.clip.is_none_or(|clip| clip.contains(x, y)))
+    }
+}
+
+/// Minimal text-measurement interface used by layout and scene building.
+/// `Renderer` implements it with the real glyph shaper; tests can supply a
+/// deterministic headless measurer without creating a GPU device.
+pub trait TextMeasure {
+    fn family_name(&self, family: FontFamily) -> String;
+    fn measure_text(&mut self, text: &str, family: FontFamily, font_size: f32) -> f32;
+}
+
+impl TextMeasure for Renderer {
+    fn family_name(&self, family: FontFamily) -> String {
+        match family {
+            FontFamily::Mono => self.mono_family.clone(),
+            FontFamily::Ui => self.ui_family.clone(),
+        }
+    }
+
+    fn measure_text(&mut self, text: &str, family: FontFamily, font_size: f32) -> f32 {
+        Renderer::measure_text(self, text, family, font_size)
     }
 }
 
@@ -246,14 +277,14 @@ const MAX_MEASURE_CACHE: usize = 4096;
 impl MeasureCache {
     pub fn width(
         &mut self,
-        renderer: &mut Renderer,
+        renderer: &mut dyn TextMeasure,
         text: &str,
         family: FontFamily,
         size: f32,
     ) -> f32 {
         let (fam, font_name) = match family {
-            FontFamily::Mono => (1u8, renderer.mono_family.clone()),
-            FontFamily::Ui => (0u8, renderer.ui_family.clone()),
+            FontFamily::Mono => (1u8, renderer.family_name(family)),
+            FontFamily::Ui => (0u8, renderer.family_name(family)),
         };
         let key = (
             text.to_string(),
@@ -400,7 +431,7 @@ fn snapped_cell_width(probe: f32, font_px: f32) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 pub fn compute_layout(
-    renderer: &mut Renderer,
+    renderer: &mut dyn TextMeasure,
     width: f32,
     height: f32,
     scale: f32,
@@ -712,7 +743,7 @@ pub struct FrameOverlays<'a> {
 }
 
 pub struct FrameBuilder<'a> {
-    pub renderer: &'a mut Renderer,
+    pub renderer: &'a mut dyn TextMeasure,
     pub scene: &'a mut Scene,
     pub measure: &'a mut MeasureCache,
     pub layout: Layout,
@@ -738,7 +769,7 @@ pub struct FrameBuilder<'a> {
 impl<'a> FrameBuilder<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        renderer: &'a mut Renderer,
+        renderer: &'a mut dyn TextMeasure,
         scene: &'a mut Scene,
         measure: &'a mut MeasureCache,
         layout: Layout,
@@ -994,6 +1025,9 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.search.is_some() {
             self.draw_search_bar();
         }
+        // Modals, command palette, tooltips and toasts live on the top-most
+        // overlay layer so UI text and dropdowns cannot bleed over them.
+        self.overlay_layer = true;
         if self.overlays.palette.is_some() {
             self.draw_palette();
         }
@@ -1001,12 +1035,11 @@ impl<'a> FrameBuilder<'a> {
             self.draw_paste_modal();
         }
         if self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some() {
-            self.overlay_layer = true;
             self.draw_shell_modal(full);
-            self.overlay_layer = false;
         }
         self.draw_tooltip();
         self.draw_toast();
+        self.overlay_layer = false;
         self.ui_layer = false;
         // Rounded window outline.
         let border_w = 1.0 * self.s();
@@ -4574,4 +4607,140 @@ mod tests {
             CursorShape::Block
         ));
     }
+    struct HeadlessMeasure;
+
+    impl TextMeasure for HeadlessMeasure {
+        fn family_name(&self, family: FontFamily) -> String {
+            match family {
+                FontFamily::Mono => "monospace".to_string(),
+                FontFamily::Ui => "ui".to_string(),
+            }
+        }
+
+        fn measure_text(&mut self, text: &str, _family: FontFamily, font_size: f32) -> f32 {
+            text.chars().count() as f32 * font_size * 0.55
+        }
+    }
+
+    fn build_test_scene(
+        width: f32,
+        height: f32,
+        lang: Lang,
+        config: &Config,
+        presets: &PresetFile,
+        theme: &ThemeDef,
+        ui: &mut UiState,
+        overlays: FrameOverlays<'_>,
+    ) -> Scene {
+        let mut renderer = HeadlessMeasure;
+        let mut scene = Scene::new();
+        let mut cache = MeasureCache::default();
+        let layout = compute_layout(
+            &mut renderer,
+            width,
+            height,
+            1.0,
+            config,
+            ui.settings_open,
+            matches!(lang, Lang::Fa),
+            Insets::default(),
+        );
+        let titles: [&str; 1] = ["shell"];
+        let tabs = [TabInfo {
+            title: titles[0],
+            cwd: "/",
+        }];
+        let builder = FrameBuilder::new(
+            &mut renderer,
+            &mut scene,
+            &mut cache,
+            layout,
+            lang,
+            config,
+            presets,
+            theme,
+            ui,
+            &tabs,
+            0,
+            &[],
+            false,
+            overlays,
+        );
+        builder.build();
+        scene
+    }
+
+    #[test]
+    fn palette_and_toast_render_on_overlay_layer() {
+        let presets = darky_render::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
+            .expect("theme");
+        let mut ui = UiState {
+            settings_open: true,
+            toast: Some(("toast-message".to_string(), false)),
+            ..Default::default()
+        };
+        let palette_items = vec!["needle-command".to_string()];
+        let overlays = FrameOverlays {
+            search: None,
+            palette: Some(PaletteOverlay {
+                query: "needle".to_string(),
+                items: palette_items,
+                selected: 0,
+            }),
+            paste_confirm: false,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+        };
+        let scene = build_test_scene(
+            800.0,
+            600.0,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays,
+        );
+        let has_text = |items: &[TextItem], needle: &str| {
+            items.iter().any(|item| {
+                item.spans
+                    .iter()
+                    .any(|span| span.text.contains(needle))
+            })
+        };
+        assert!(
+            has_text(&scene.overlay_texts, "needle"),
+            "palette query must be on the overlay text layer"
+        );
+        assert!(
+            !has_text(&scene.ui_texts, "needle"),
+            "palette query must not leak into ui_texts"
+        );
+        assert!(
+            has_text(&scene.overlay_texts, "toast-message"),
+            "toast must be on the overlay text layer"
+        );
+        assert!(
+            !has_text(&scene.ui_texts, "toast-message"),
+            "toast must not leak into ui_texts"
+        );
+    }
+
+    #[test]
+    fn close_dropdowns_clears_all_open_menus() {
+        let mut ui = UiState {
+            theme_menu_open: true,
+            starship_menu_open: true,
+            font_menu_open: true,
+            ..Default::default()
+        };
+        assert!(ui.dropdown_open());
+        ui.close_dropdowns();
+        assert!(!ui.dropdown_open());
+        assert!(!ui.theme_menu_open && !ui.starship_menu_open && !ui.font_menu_open);
+    }
+
 }

@@ -1573,6 +1573,7 @@ impl App {
             .get(self.active)
             .is_some_and(|tab| tab.terminal.bracketed_paste);
         if self.config.confirm_paste && is_unsafe_paste(&text, bracketed) {
+            self.ui.close_dropdowns();
             self.pending_paste = Some(text);
             self.request_redraw();
             return;
@@ -1931,6 +1932,7 @@ impl App {
     }
 
     fn open_palette(&mut self) {
+        self.ui.close_dropdowns();
         self.palette_open = true;
         self.search_open = false;
         self.pending_paste = None;
