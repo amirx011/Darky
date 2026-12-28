@@ -1161,6 +1161,15 @@ pub fn theme_blackbox(pal: &Palette, _opacity: &str) {
 }
 
 // ─── Tilix ───────────────────────────────────────────────────────
+const TILIX_SELECTED_PROFILE_MISSING: &str =
+    "Tilix: selected profile not found — choose the scheme manually.";
+
+/// Keep the internal profile UUID out of installer logs; only report the
+/// palette name that was applied.
+fn tilix_profile_applied_message(palette_name: &str) -> String {
+    format!("Tilix: {palette_name} applied to the active profile.")
+}
+
 pub fn theme_tilix(pal: &Palette, _opacity: &str) {
     let home = app::home();
     let mut dirs = vec![home.join(".config/tilix/schemes")];
@@ -1226,9 +1235,7 @@ pub fn theme_tilix(pal: &Palette, _opacity: &str) {
         )
         .is_empty()
     {
-        app::warn(&format!(
-            "Tilix: profile {uuid} not found — choose the scheme manually."
-        ));
+        app::warn(TILIX_SELECTED_PROFILE_MISSING);
         return;
     }
 
@@ -1279,7 +1286,7 @@ pub fn theme_tilix(pal: &Palette, _opacity: &str) {
         .replace('\'', "")
         .to_ascii_lowercase();
     if background == format!("#{}", pal.bg.to_ascii_lowercase()) {
-        app::success(&format!("Tilix: {} applied to profile {uuid}.", pal.name));
+        app::success(&tilix_profile_applied_message(pal.name));
     } else {
         app::warn("Tilix: scheme written but the profile colours could not be set.");
     }
@@ -2178,5 +2185,17 @@ mod tests {
         assert_eq!(opacity_value("2.0"), "0.88");
         assert_eq!(opacity_value("nan"), "0.88");
         assert_eq!(opacity_value(""), "0.88");
+    }
+
+    #[test]
+    fn tilix_profile_messages_omit_profile_uuid() {
+        let applied = tilix_profile_applied_message("Blue");
+        assert_eq!(applied, "Tilix: Blue applied to the active profile.");
+        assert!(!applied.contains("11111111"));
+        assert!(!TILIX_SELECTED_PROFILE_MISSING.contains("11111111"));
+        assert_eq!(
+            TILIX_SELECTED_PROFILE_MISSING,
+            "Tilix: selected profile not found — choose the scheme manually."
+        );
     }
 }

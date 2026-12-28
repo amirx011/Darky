@@ -144,6 +144,19 @@ fn sudo_tee_append(path: &str, value: &str) -> bool {
 
 // ─── Shell selection ──────────────────────────
 
+const NIXOS_USERNAME_HINT: &str = "  (replace <username> with your login username)";
+
+/// Static NixOS snippets use a placeholder instead of the current account
+/// name so installer logs never contain local user identifiers.
+fn nixos_shell_snippet(shell: &str) -> Option<&'static str> {
+    match shell {
+        "zsh" => Some("  users.users.<username>.shell = pkgs.zsh;"),
+        "fish" => Some("  users.users.<username>.shell = pkgs.fish;"),
+        "bash" => Some("  users.users.<username>.shell = pkgs.bash;"),
+        _ => None,
+    }
+}
+
 /// `set_login_shell`: chsh, or the configuration.nix equivalent on NixOS.
 fn set_login_shell(state: &mut ShellState, shell: &str) -> bool {
     if state.manager == "nix" {
@@ -156,17 +169,22 @@ fn set_login_shell(state: &mut ShellState, shell: &str) -> bool {
             return true;
         }
         state.nix_shell_hinted = true;
-        let account = user();
         match shell {
             "zsh" => {
                 app::info("NixOS: set the login shell in configuration.nix:");
                 app::info("  programs.zsh.enable = true;");
-                app::info(&format!("  users.users.{account}.shell = pkgs.zsh;"));
+                if let Some(snippet) = nixos_shell_snippet("zsh") {
+                    app::info(snippet);
+                    app::info(NIXOS_USERNAME_HINT);
+                }
             }
             "fish" => {
                 app::info("NixOS: set the login shell in configuration.nix:");
                 app::info("  programs.fish.enable = true;");
-                app::info(&format!("  users.users.{account}.shell = pkgs.fish;"));
+                if let Some(snippet) = nixos_shell_snippet("fish") {
+                    app::info(snippet);
+                    app::info(NIXOS_USERNAME_HINT);
+                }
             }
             _ => app::info("NixOS: bash is already the default login shell."),
         }
@@ -1758,10 +1776,10 @@ pub fn remove_shell(manager: &str) -> bool {
                     match old_name.as_str() {
                         "zsh" | "fish" | "bash" => {
                             app::info("NixOS: set the login shell back in configuration.nix:");
-                            app::info(&format!(
-                                "  users.users.{}.shell = pkgs.{old_name};",
-                                user()
-                            ));
+                            if let Some(snippet) = nixos_shell_snippet(&old_name) {
+                                app::info(snippet);
+                                app::info(NIXOS_USERNAME_HINT);
+                            }
                         }
                         _ => {
                             app::info("NixOS: set your login shell back in configuration.nix.");
@@ -1799,4 +1817,22 @@ pub fn remove_shell(manager: &str) -> bool {
     let _ = fs::remove_file(&bridge);
     app::success("Shell bridge removed.");
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nixos_shell_snippets_use_placeholder_instead_of_account() {
+        for shell in ["zsh", "fish", "bash"] {
+            let snippet = nixos_shell_snippet(shell).expect("known shell snippet");
+            assert_eq!(
+                snippet,
+                format!("  users.users.<username>.shell = pkgs.{shell};")
+            );
+        }
+        assert!(NIXOS_USERNAME_HINT.contains("<username>"));
+        assert!(nixos_shell_snippet("sh").is_none());
+    }
 }
