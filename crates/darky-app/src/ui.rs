@@ -663,6 +663,76 @@ fn is_rtl_char(ch: char) -> bool {
         | 0x1E800..=0x1EFFF)
 }
 
+/// Pick a contiguous window of tabs around `active` that fits in `region_w`.
+fn visible_tab_window(widths: &[f32], gap: f32, region_w: f32, active: usize) -> (usize, usize) {
+    let n = widths.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let active = active.min(n - 1);
+    let total: f32 = widths.iter().sum::<f32>() + gap * n.saturating_sub(1) as f32;
+    if total <= region_w + 0.5 {
+        return (0, n);
+    }
+    let mut start = active;
+    let mut end = active + 1;
+    let mut used = widths[active].min(region_w);
+    loop {
+        let mut added = false;
+        if end < n {
+            let w = widths[end].min(region_w);
+            if used + gap + w <= region_w + 0.5 {
+                used += gap + w;
+                end += 1;
+                added = true;
+            }
+        }
+        if start > 0 {
+            let w = widths[start - 1].min(region_w);
+            if used + gap + w <= region_w + 0.5 {
+                used += gap + w;
+                start -= 1;
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    (start, end)
+}
+
+/// Lay visible tabs out inside `region`, left-to-right or right-to-left.
+fn layout_tab_rects(
+    widths: &[f32],
+    gap: f32,
+    region: Rect,
+    ty: f32,
+    tab_h: f32,
+    rtl: bool,
+    active: usize,
+) -> Vec<(usize, Rect)> {
+    let widths: Vec<f32> = widths.iter().map(|w| w.min(region.w).max(0.0)).collect();
+    let (first, last) = visible_tab_window(&widths, gap, region.w, active);
+    let mut out = Vec::with_capacity(last.saturating_sub(first));
+    let mut pos = if rtl { region.right() } else { region.x };
+    for (i, w) in widths.iter().enumerate().take(last).skip(first) {
+        let x = if rtl {
+            pos -= *w;
+            pos
+        } else {
+            let x = pos;
+            pos += *w + gap;
+            x
+        };
+        if rtl {
+            pos -= gap;
+        }
+        out.push((i, Rect::new(x, ty, *w, tab_h)));
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SearchMatch {
     pub abs_row: u64,
@@ -1503,14 +1573,15 @@ impl<'a> FrameBuilder<'a> {
 
         let tab_h = 30.0 * s;
         let ty = region.y + (region.h - tab_h) * 0.5;
-        let mut x = region.x;
+        let widths: Vec<f32> = (0..n)
+            .map(|i| tab_w.unwrap_or(natural[i]).min(max_w))
+            .collect();
+        let rtl = self.layout.rtl;
+        let displayed = layout_tab_rects(&widths, gap, region, ty, tab_h, rtl, self.active);
         let mut hover_tab = None;
-        for i in 0..n {
-            let w = tab_w.unwrap_or(natural[i]).min(max_w);
-            if x + w > region.right() + 0.5 {
-                break;
-            }
-            let rect = Rect::new(x, ty, w, tab_h);
+        for (i, rect) in &displayed {
+            let i = *i;
+            let rect = *rect;
             let active = i == self.active;
             let hovered = self.hovered(&rect);
             if hovered {
@@ -1533,7 +1604,12 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.muted
             };
             // Folder icon.
-            let fx = rect.x + pad_l;
+            let folder_w = 13.0 * s;
+            let fx = if rtl {
+                rect.right() - pad_l - folder_w
+            } else {
+                rect.x + pad_l
+            };
             let fy = rect.center_y() - 5.0 * s;
             let folder = if active {
                 col(self.colors.accent, 0.95)
@@ -1541,36 +1617,54 @@ impl<'a> FrameBuilder<'a> {
                 col(self.colors.fg, 0.62)
             };
             self.rounded(fx + 5.0 * s, fy, 6.0 * s, 3.0 * s, 1.0 * s, folder);
-            self.rounded(fx, fy + 2.0 * s, 13.0 * s, 8.0 * s, 2.0 * s, folder);
-            // Title.
-            let tx = fx + icon_w + icon_gap;
-            let title_avail = (rect.right() - close_w - pad_r - 2.0 * s - tx).max(0.0);
-            let clip = Rect::new(tx - 1.0, rect.y, title_avail + 2.0, rect.h);
-            let _ = title_avail;
+            self.rounded(fx, fy + 2.0 * s, folder_w, 8.0 * s, 2.0 * s, folder);
+            // Close button.
+            let close_rect = if rtl {
+                Rect::new(
+                    rect.x + pad_r,
+                    rect.center_y() - close_w * 0.5,
+                    close_w,
+                    close_w,
+                )
+            } else {
+                Rect::new(
+                    rect.right() - pad_r - close_w,
+                    rect.center_y() - close_w * 0.5,
+                    close_w,
+                    close_w,
+                )
+            };
+            // Title between the close button and the folder icon.
+            let (tx, title_right) = if rtl {
+                let left = close_rect.right() + 4.0 * s;
+                let right = fx - icon_gap;
+                (left, right)
+            } else {
+                let left = fx + icon_w + icon_gap;
+                let right = close_rect.x - 2.0 * s;
+                (left, right)
+            };
+            let title_avail = (title_right - tx).max(0.0);
             let fallback = self.msg().default_tab;
             let title = if self.tabs[i].title.is_empty() {
                 fallback
             } else {
                 self.tabs[i].title
             };
-            let text_y = rect.y + (tab_h - title_size * 1.35) * 0.5;
-            self.text(
-                tx,
-                text_y,
-                title_size,
-                fg,
-                FontFamily::Ui,
-                title,
-                active,
-                Some(clip.tuple()),
-            );
-            // Close button.
-            let close_rect = Rect::new(
-                rect.right() - pad_r - close_w,
-                rect.center_y() - close_w * 0.5,
-                close_w,
-                close_w,
-            );
+            if title_avail > 1.0 || title.is_empty() {
+                let clip = Rect::new(tx - 1.0, rect.y, title_avail + 2.0, rect.h);
+                let text_y = rect.y + (tab_h - title_size * 1.35) * 0.5;
+                self.text(
+                    tx,
+                    text_y,
+                    title_size,
+                    fg,
+                    FontFamily::Ui,
+                    title,
+                    active,
+                    Some(clip.tuple()),
+                );
+            }
             let close_hover = self.hovered(&close_rect);
             if close_hover {
                 self.rounded(
@@ -1603,7 +1697,6 @@ impl<'a> FrameBuilder<'a> {
             }
             self.register(rect, HitAction::SelectTab(i), Some(region));
             self.register(close_rect, HitAction::CloseTab(i), Some(region));
-            x += w + gap;
         }
         self.ui.hover_tab = hover_tab;
         if let Some(i) = hover_tab {
@@ -1615,12 +1708,11 @@ impl<'a> FrameBuilder<'a> {
                     .as_ref()
                     .is_some_and(|(label, _)| *label == self.msg().close_tab);
                 if !path.is_empty() && !close_under {
-                    // Compute rect position again.
-                    let mut tx = region.x;
-                    for natural_w in natural.iter().take(i) {
-                        let w = tab_w.unwrap_or(*natural_w).min(max_w);
-                        tx += w + gap;
-                    }
+                    let tx = displayed
+                        .iter()
+                        .find(|(idx, _)| *idx == i)
+                        .map(|(_, rect)| rect.x)
+                        .unwrap_or(region.x);
                     let tw = self.measure_w(path, FontFamily::Ui, 11.0 * s);
                     let max_tw = 420.0 * s;
                     let label = if tw > max_tw {
@@ -4816,5 +4908,46 @@ mod tests {
         ui.close_dropdowns();
         assert!(!ui.dropdown_open());
         assert!(!ui.theme_menu_open && !ui.starship_menu_open && !ui.font_menu_open);
+    }
+    #[test]
+    fn overflowing_tabs_keep_active_tab_visible_in_ltr_and_rtl() {
+        use super::layout_tab_rects;
+        let widths = vec![100.0f32; 12];
+        let region = Rect::new(10.0, 0.0, 400.0, 36.0);
+        for active in [0usize, 5, 11] {
+            let ltr = layout_tab_rects(&widths, 4.0, region, 3.0, 30.0, false, active);
+            assert!(
+                ltr.iter().any(|(i, _)| *i == active),
+                "active {active} hidden in LTR"
+            );
+            assert!(ltr.len() < widths.len(), "overflow should window tabs");
+            for (_, rect) in &ltr {
+                assert!(rect.x >= region.x - 0.01 && rect.right() <= region.right() + 0.01);
+            }
+            let rtl = layout_tab_rects(&widths, 4.0, region, 3.0, 30.0, true, active);
+            assert!(
+                rtl.iter().any(|(i, _)| *i == active),
+                "active {active} hidden in RTL"
+            );
+            assert!(
+                rtl.len() < widths.len(),
+                "overflow should window tabs in RTL"
+            );
+            for (_, rect) in &rtl {
+                assert!(rect.x >= region.x - 0.01 && rect.right() <= region.right() + 0.01);
+            }
+            // Logical tab order flows right-to-left in RTL.
+            for pair in rtl.windows(2) {
+                assert!(
+                    pair[0].1.x > pair[1].1.x,
+                    "RTL order should descend in x: {rtl:?}"
+                );
+            }
+        }
+        // When all tabs fit, RTL places tab 0 at the right edge.
+        let fits = layout_tab_rects(&[90.0, 90.0], 4.0, region, 3.0, 30.0, true, 0);
+        assert_eq!(fits[0].0, 0);
+        assert_eq!(fits[0].1.right(), region.right());
+        assert_eq!(fits[1].1.right(), fits[0].1.x - 4.0);
     }
 }
