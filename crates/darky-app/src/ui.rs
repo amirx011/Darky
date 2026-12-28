@@ -932,6 +932,31 @@ impl<'a> FrameBuilder<'a> {
         self.measure.width(self.renderer, text, family, size)
     }
 
+    /// Keep the end of a long single-line input visible, marking the hidden
+    /// prefix with a leading ellipsis.
+    fn fit_input_tail(&mut self, text: &str, family: FontFamily, size: f32, max_w: f32) -> String {
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        if self.measure_w(text, family, size) <= max_w {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut start = chars.len();
+        while start > 0 {
+            let candidate = format!("…{}", chars[start - 1..].iter().collect::<String>());
+            if self.measure_w(&candidate, family, size) > max_w {
+                break;
+            }
+            start -= 1;
+        }
+        if start == chars.len() {
+            "…".to_string()
+        } else {
+            format!("…{}", chars[start..].iter().collect::<String>())
+        }
+    }
+
     fn elide(&mut self, text: &str, family: FontFamily, size: f32, max_w: f32) -> String {
         if max_w <= 0.0 {
             return String::new();
@@ -2553,7 +2578,7 @@ impl<'a> FrameBuilder<'a> {
         let small = font * 0.88;
         let text_color = col(self.colors.fg, 0.96);
         let msg = self.msg();
-        let shown = if query.is_empty() {
+        let raw_shown = if query.is_empty() {
             msg.search_placeholder.to_string()
         } else {
             query.clone()
@@ -2592,10 +2617,19 @@ impl<'a> FrameBuilder<'a> {
         }
         let regex_rect = Rect::new(right - regex_w, y + 4.0 * s, regex_w, btn_h);
         let case_rect = Rect::new(regex_rect.x - 3.0 * s - case_w, y + 4.0 * s, case_w, btn_h);
-        let input_right = (case_rect.x - 6.0 * s).max(x + pad);
-        let input_clip = Some((x + pad, y, input_right, y + h));
+        let input_left = x + pad;
+        let input_right = (case_rect.x - 6.0 * s).max(input_left);
+        let input_max_w = (input_right - input_left).max(0.0);
+        let shown = self.fit_input_tail(&raw_shown, FontFamily::Ui, font, input_max_w);
+        let shown_w = self.measure_w(&shown, FontFamily::Ui, font);
+        let text_x = if self.layout.rtl {
+            (input_right - shown_w).max(input_left)
+        } else {
+            input_left
+        };
+        let input_clip = Some((input_left, y, input_right, y + h));
         self.text(
-            x + pad,
+            text_x,
             y + (h - font * 1.35) * 0.5,
             font,
             color,
@@ -5169,5 +5203,98 @@ mod tests {
         assert!(ui.escape());
         assert!(!ui.settings_open);
         assert!(!ui.escape(), "nothing left to dismiss");
+    }
+    #[test]
+    fn search_bar_right_aligns_rtl_and_scrolls_overflowing_query() {
+        let presets = darky_render::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
+            .expect("theme");
+        let long = "0123456789abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut ui = UiState::default();
+        let overlays = FrameOverlays {
+            search: Some(SearchOverlay {
+                query: long.to_string(),
+                case_sensitive: false,
+                regex: false,
+                count: 0,
+                current: 0,
+            }),
+            palette: None,
+            paste_confirm: false,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+        };
+        let scene = build_test_scene(
+            400.0,
+            400.0,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays,
+        );
+        let query_item = scene
+            .ui_texts
+            .iter()
+            .find(|item| item.spans.iter().any(|span| span.text.starts_with('…')))
+            .expect("overflowing query should be truncated with a leading ellipsis");
+        let shown = &query_item.spans[0].text;
+        assert!(long.ends_with(shown.trim_start_matches('…')), "{shown}");
+        assert!(shown.chars().count() < long.chars().count());
+        let width = shown.chars().count() as f32 * query_item.font_size * 0.55;
+        assert!(query_item.x + width <= 400.0);
+
+        let rtl_query = "جستجو";
+        let mut ui = UiState::default();
+        let overlays = FrameOverlays {
+            search: Some(SearchOverlay {
+                query: rtl_query.to_string(),
+                case_sensitive: false,
+                regex: false,
+                count: 0,
+                current: 0,
+            }),
+            palette: None,
+            paste_confirm: false,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+        };
+        let scene = build_test_scene(
+            800.0,
+            600.0,
+            Lang::Fa,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays,
+        );
+        let item = scene
+            .ui_texts
+            .iter()
+            .find(|item| item.spans.iter().any(|span| span.text == rtl_query))
+            .expect("RTL query text");
+        let width = rtl_query.chars().count() as f32 * item.font_size * 0.55;
+        // The text ends at the input area's right edge, left of the toggles.
+        assert!(item.x > 0.0);
+        let right = item.x + width;
+        let toggle_left = scene
+            .ui_texts
+            .iter()
+            .find(|item| item.spans.iter().any(|span| span.text == "Aa"))
+            .map(|item| item.x)
+            .expect("case toggle");
+        assert!(
+            right <= toggle_left,
+            "right {right} vs toggles {toggle_left}"
+        );
+        assert!(
+            (toggle_left - right).abs() <= 20.0,
+            "query should hug the input's right edge"
+        );
     }
 }
