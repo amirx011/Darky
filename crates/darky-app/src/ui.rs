@@ -4892,6 +4892,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_test_scene(
         width: f32,
         height: f32,

@@ -206,7 +206,7 @@ fn linear_color(color: [f32; 4]) -> [f32; 4] {
 fn quad_instance(quad: Quad) -> Option<QuadInstance> {
     // Skip empty quads: snapping them to a one-pixel minimum made zero-width
     // dividers and collapsed panels visible.
-    if !(quad.w > 0.0) || !(quad.h > 0.0) {
+    if !quad.w.is_finite() || !quad.h.is_finite() || quad.w <= 0.0 || quad.h <= 0.0 {
         return None;
     }
     // Axis-aligned rectangles snap to whole pixels so neighbours never leave seams.
