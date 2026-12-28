@@ -82,14 +82,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d = sdf_round_box(p, half, radius);
     let aa = 0.75;
     let coverage = clamp(0.5 - d / aa, 0.0, 1.0);
-    var color = in.color;
     let border = in.params.y;
     if (border > 0.0) {
-        let inner = clamp(-d / border, 0.0, 1.0);
-        color = mix(in.border_color, in.color, smoothstep(0.0, 1.0, inner));
+        // Anti-alias the inner border edge instead of ramping across the
+        // whole border width, and mix in premultiplied alpha space so
+        // transparent fills/borders do not pick up dark fringes.
+        let border_mask = clamp(0.5 + (d + border) / aa, 0.0, 1.0);
+        let fill = vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+        let border_pm = vec4<f32>(
+            in.border_color.rgb * in.border_color.a,
+            in.border_color.a,
+        );
+        let mixed = mix(border_pm, fill, border_mask);
+        return vec4<f32>(mixed.rgb * coverage, mixed.a * coverage);
     }
-    let a = color.a * coverage;
-    return vec4<f32>(color.rgb * a, a);
+    let a = in.color.a * coverage;
+    return vec4<f32>(in.color.rgb * a, a);
 }
 "#;
 
@@ -239,6 +247,15 @@ mod tests {
             assert!(screen < radius && radius < pad, "{block}");
             assert!(!block.contains("opacity"), "{block}");
         }
+    }
+
+    #[test]
+    fn quad_border_uses_antialiased_inner_edge_and_premultiplied_mix() {
+        assert!(!QUAD_WGSL.contains("smoothstep"));
+        assert!(QUAD_WGSL.contains("let border_mask = clamp(0.5 + (d + border) / aa, 0.0, 1.0);"));
+        assert!(QUAD_WGSL.contains("in.color.rgb * in.color.a"));
+        assert!(QUAD_WGSL.contains("in.border_color.rgb * in.border_color.a"));
+        assert!(QUAD_WGSL.contains("mix(border_pm, fill, border_mask)"));
     }
 
     #[test]
