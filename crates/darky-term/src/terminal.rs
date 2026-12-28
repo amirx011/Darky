@@ -2607,6 +2607,24 @@ impl Terminal {
                 || special
                 || input.event_type != KeyEventType::Press)
         {
+            // Disambiguate-only mode must keep sending plain text for shifted
+            // printable keys; CSI-u is for genuinely ambiguous combinations.
+            // Otherwise typing capitals or symbols breaks in shells like fish.
+            if (flags & KB_DISAMBIGUATE) != 0
+                && (flags & KB_ALL_KEYS) == 0
+                && input.event_type == KeyEventType::Press
+                && !special
+                && input.mods & !(KEY_MOD_SHIFT | KEY_MOD_CAPS_LOCK | KEY_MOD_NUM_LOCK) == 0
+            {
+                if let Some(text) = &input.text {
+                    if !text.is_empty()
+                        && text.chars().all(|ch| !ch.is_control())
+                        && !text.chars().all(char::is_whitespace)
+                    {
+                        return text.as_bytes().to_vec();
+                    }
+                }
+            }
             // Under disambiguate-only mode the plain Enter, Tab and
             // Backspace keys keep their legacy encoding; only modified
             // presses or the "report all keys" flag use CSI-u. This matters

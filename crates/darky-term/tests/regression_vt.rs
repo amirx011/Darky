@@ -1,7 +1,8 @@
 //! Regression tests for VT/CSI conformance, keyboard encoding and inline
 //! graphics edge cases.
 
-use darky_term::{MouseEncoding, MouseMode, Terminal};
+use darky_term::terminal::{KB_ALL_KEYS, KB_DISAMBIGUATE, KEY_MOD_SHIFT};
+use darky_term::{KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal};
 
 #[test]
 fn move_cursor_rel_does_not_snap_outside_scroll_region() {
@@ -102,5 +103,30 @@ fn cup_cha_and_decstbm_ignore_slrm_margins_without_origin_mode() {
     assert_eq!(t.cursor_position(), (2, 1));
     t.feed(b"\x1b[1G");
     assert_eq!(t.cursor_position(), (2, 1));
+}
+
+
+#[test]
+fn kitty_disambiguate_only_sends_shifted_text_not_csi_u() {
+    let mut t = Terminal::new(20, 4, 100);
+    t.feed(b"\x1b[>1u");
+    assert_eq!(
+        t.keyboard_protocol_flags() & KB_DISAMBIGUATE,
+        KB_DISAMBIGUATE
+    );
+    let shifted_a = KeyInput {
+        code: 'a' as u32,
+        shifted: Some('A' as u32),
+        text: Some("A".to_string()),
+        mods: KEY_MOD_SHIFT,
+        event_type: KeyEventType::Press,
+        ..Default::default()
+    };
+    assert_eq!(t.encode_key(&shifted_a), b"A");
+
+    // Report-all-keys still uses CSI-u.
+    t.feed(b"\x1b[>9u");
+    assert_ne!(t.keyboard_protocol_flags() & KB_ALL_KEYS, 0);
+    assert_eq!(t.encode_key(&shifted_a), b"\x1b[97;2u");
 }
 
