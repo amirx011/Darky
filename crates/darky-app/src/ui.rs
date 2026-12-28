@@ -2151,12 +2151,6 @@ impl<'a> FrameBuilder<'a> {
                 }
                 let ch = cell.ch;
                 let is_blank = ch == ' ' && cell.extra.is_none();
-                if is_blank {
-                    flush_run(
-                        self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
-                    );
-                    continue;
-                }
                 let mut text_color = col(fg_rgb, 1.0);
                 // Block cursor inverts the glyph on the cursor cell.
                 let cursor_here = block_cursor_cell(
@@ -2173,6 +2167,33 @@ impl<'a> FrameBuilder<'a> {
                 }
                 let bold = attrs.bold;
                 let italic = attrs.italic;
+                if is_blank {
+                    // Keep spaces inside a contiguous RTL phrase in the same
+                    // text run so cosmic-text applies BiDi shaping across the
+                    // whole phrase instead of reversing each word separately.
+                    let joins_rtl_phrase = run.as_ref().is_some_and(|prev| {
+                        prev.kind == RunKind::Rtl
+                            && prev.color == text_color
+                            && prev.bold == bold
+                            && prev.italic == italic
+                    }) && line
+                        .cells
+                        .iter()
+                        .skip(col_i + 1)
+                        .find(|next| !(next.ch == ' ' && next.extra.is_none()))
+                        .is_some_and(|next| !next.is_spacer() && is_rtl_char(next.ch));
+                    if joins_rtl_phrase {
+                        if let Some(prev) = &mut run {
+                            prev.text.push(' ');
+                            prev.end = col_i + span;
+                        }
+                        continue;
+                    }
+                    flush_run(
+                        self.scene, &mut run, row_y, ox, cell_w, font_px, cell_h, var_clip,
+                    );
+                    continue;
+                }
                 let mut glyph = String::new();
                 glyph.push(ch);
                 if let Some(extra) = &cell.extra {
@@ -4949,5 +4970,93 @@ mod tests {
         assert_eq!(fits[0].0, 0);
         assert_eq!(fits[0].1.right(), region.right());
         assert_eq!(fits[1].1.right(), fits[0].1.x - 4.0);
+    }
+    fn build_terminal_scene(term: &Terminal) -> Scene {
+        let presets = darky_render::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
+            .expect("theme");
+        let mut renderer = HeadlessMeasure;
+        let mut scene = Scene::new();
+        let mut cache = MeasureCache::default();
+        let mut ui = UiState::default();
+        let layout = compute_layout(
+            &mut renderer,
+            800.0,
+            600.0,
+            1.0,
+            &config,
+            false,
+            false,
+            Insets::default(),
+        );
+        let tabs = [TabInfo {
+            title: "shell",
+            cwd: "/",
+        }];
+        let panes = [PaneView {
+            tab_id: 0,
+            group: 0,
+            cwd: "/",
+            term,
+            rect: layout.term,
+            selection: None,
+            focused: true,
+        }];
+        let overlays = FrameOverlays {
+            search: None,
+            palette: None,
+            paste_confirm: false,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+        };
+        let builder = FrameBuilder::new(
+            &mut renderer,
+            &mut scene,
+            &mut cache,
+            layout,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            &tabs,
+            0,
+            &panes,
+            false,
+            overlays,
+        );
+        builder.build();
+        scene
+    }
+
+    #[test]
+    fn rtl_phrase_with_spaces_stays_in_single_text_run() {
+        let mut term = Terminal::new(40, 4, 100);
+        term.feed("سلام دنیا".as_bytes());
+        let scene = build_terminal_scene(&term);
+        let rtl_items: Vec<String> = scene
+            .texts
+            .iter()
+            .filter_map(|item| {
+                let text: String = item
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<Vec<_>>()
+                    .concat();
+                text.chars().any(is_rtl_char).then_some(text)
+            })
+            .collect();
+        assert!(
+            rtl_items.iter().any(|text| text.contains("سلام دنیا")),
+            "Persian phrase split across runs: {rtl_items:?}"
+        );
+        assert_eq!(
+            rtl_items.len(),
+            1,
+            "expected one RTL run, got {rtl_items:?}"
+        );
     }
 }
