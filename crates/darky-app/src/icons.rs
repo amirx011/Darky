@@ -34,6 +34,8 @@ struct SourceIcon {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    /// Optional pre-rendered hover asset (Aurorae `hover-center`).
+    hover_pixels: Option<Vec<u8>>,
     monochrome: bool,
 }
 
@@ -48,8 +50,12 @@ pub struct WindowIconSources {
 impl WindowIconSources {
     pub fn load() -> Self {
         let ctx = ThemeContext::from_env();
-        if ctx.override_theme.is_none() && (ctx.is_kde() || ctx.kde_decoration().is_some()) {
-            return Self::load_kde(&ctx);
+        Self::load_with(&ctx)
+    }
+
+    fn load_with(ctx: &ThemeContext) -> Self {
+        if ctx.should_use_kde_decoration() {
+            return Self::load_kde(ctx);
         }
         let dirs = ctx.base_dirs();
         let chain = theme_chain(&dirs, &ctx.active_theme());
@@ -90,7 +96,7 @@ impl WindowIconSources {
                 .iter()
                 .map(|name| theme_dir.join(name))
                 .find(|path| path.is_file())
-                .and_then(|path| load_icon(&path))
+                .and_then(|path| load_aurorae_icon(&path))
         };
         let min = load(&["minimize.svg", "minimize.png"]);
         let max = load(&["maximize.svg", "maximize.png"]);
@@ -145,7 +151,17 @@ impl WindowIconSources {
 
 impl SourceIcon {
     fn image(&self, id: u32, tint: [u8; 3], force_tint: bool, generation: u64) -> Image {
-        let pixels = if force_tint || self.monochrome {
+        let pixels = if force_tint {
+            if let Some(hover) = &self.hover_pixels {
+                hover.clone()
+            } else {
+                let mut pixels = Vec::with_capacity(self.pixels.len());
+                for px in self.pixels.as_chunks::<4>().0 {
+                    pixels.extend_from_slice(&[tint[0], tint[1], tint[2], px[3]]);
+                }
+                pixels
+            }
+        } else if self.monochrome {
             let mut pixels = Vec::with_capacity(self.pixels.len());
             for px in self.pixels.as_chunks::<4>().0 {
                 pixels.extend_from_slice(&[tint[0], tint[1], tint[2], px[3]]);
@@ -170,6 +186,7 @@ struct ThemeContext {
     home: PathBuf,
     data_dirs: Vec<PathBuf>,
     override_theme: Option<String>,
+    kde: bool,
 }
 
 impl ThemeContext {
@@ -192,22 +209,30 @@ impl ThemeContext {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let kde = desktop.contains("kde")
+            || desktop.contains("plasma")
+            || std::env::var("KDE_FULL_SESSION").is_ok_and(|v| v.eq_ignore_ascii_case("true"));
         Self {
             config_home,
             data_home,
             home,
             data_dirs,
             override_theme,
+            kde,
         }
     }
 
     fn is_kde(&self) -> bool {
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        desktop.contains("kde")
-            || desktop.contains("plasma")
-            || std::env::var("KDE_FULL_SESSION").is_ok_and(|v| v.eq_ignore_ascii_case("true"))
+        self.kde
+    }
+
+    /// Only consult `kwinrc` when KWin is actually the running desktop and the
+    /// user did not request an explicit icon theme.
+    fn should_use_kde_decoration(&self) -> bool {
+        self.override_theme.is_none() && self.is_kde()
     }
 
     fn kde_decoration(&self) -> Option<KdeDecoration> {
@@ -577,6 +602,55 @@ fn load_icon(path: &Path) -> Option<SourceIcon> {
         width,
         height,
         pixels,
+        hover_pixels: None,
+        monochrome,
+    })
+}
+
+const AURORAE_SPRITE_IDS: &[&str] = &[
+    "active-center",
+    "hover-center",
+    "pressed-center",
+    "inactive-center",
+    "deactivated-center",
+];
+
+fn load_aurorae_icon(path: &Path) -> Option<SourceIcon> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    if ext != "svg" {
+        return load_icon(path);
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = resolve_current_color(&text);
+    let options = resvg::usvg::Options {
+        resources_dir: path.parent().map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(&text, &options).ok()?;
+    let is_sprite = AURORAE_SPRITE_IDS
+        .iter()
+        .any(|id| tree.node_by_id(id).is_some());
+    if !is_sprite {
+        // Plain single-icon SVG (not an Aurorae sprite sheet).
+        return load_icon(path);
+    }
+    // Sprite sheets contain all button states side by side. Render only the
+    // active and hover nodes instead of squashing the whole sheet.
+    let active = tree.node_by_id("active-center")?;
+    let (width, height, pixels) = rasterize_svg_node(active, ICON_SIZE)?;
+    let hover_pixels = tree
+        .node_by_id("hover-center")
+        .and_then(|node| rasterize_svg_node(node, ICON_SIZE))
+        .map(|(_, _, pixels)| pixels);
+    if width == 0 || height == 0 || pixels.len() != (width * height * 4) as usize {
+        return None;
+    }
+    let monochrome = detect_monochrome(&pixels);
+    Some(SourceIcon {
+        width,
+        height,
+        pixels,
+        hover_pixels,
         monochrome,
     })
 }
@@ -639,33 +713,46 @@ fn rasterize_svg(
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
     let transform = resvg::tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let mut pixels = Vec::with_capacity((size as usize).saturating_mul(size as usize * 4));
+    Some((size, size, pixmap_to_rgba(&pixmap)))
+}
+
+fn rasterize_svg_node(node: &resvg::usvg::Node, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let bbox = node.abs_layer_bounding_box()?;
+    let w = bbox.width();
+    let h = bbox.height();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let scale = (size as f32 / w.max(h)).max(0.0001);
+    let tx = (size as f32 - w * scale) * 0.5;
+    let ty = (size as f32 - h * scale) * 0.5;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let transform = resvg::tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, tx, ty);
+    resvg::render_node(node, transform, &mut pixmap.as_mut())?;
+    Some((size, size, pixmap_to_rgba(&pixmap)))
+}
+
+fn pixmap_to_rgba(pixmap: &resvg::tiny_skia::Pixmap) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(pixmap.pixels().len() * 4);
     for pixel in pixmap.pixels() {
         let color = pixel.demultiply();
         pixels.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
     }
-    Some((size, size, pixels))
+    pixels
 }
 
 fn detect_monochrome(pixels: &[u8]) -> bool {
-    let mut min = [255u8; 3];
-    let mut max = [0u8; 3];
-    let mut visible = 0usize;
     for px in pixels.as_chunks::<4>().0 {
         if px[3] < 32 {
             continue;
         }
-        visible += 1;
-        for channel in 0..3 {
-            min[channel] = min[channel].min(px[channel]);
-            max[channel] = max[channel].max(px[channel]);
+        let max = px[0].max(px[1]).max(px[2]);
+        let min = px[0].min(px[1]).min(px[2]);
+        if max - min > 32 {
+            return false;
         }
     }
-    visible == 0
-        || min
-            .iter()
-            .zip(max.iter())
-            .all(|(lo, hi)| i16::from(*hi) - i16::from(*lo) <= 32)
+    true
 }
 
 #[cfg(test)]
@@ -739,6 +826,7 @@ mod tests {
             width: w,
             height: h,
             pixels,
+            hover_pixels: None,
             monochrome: true,
         };
         let normal = source.image(WIN_MIN_ID, [10, 20, 30], false, 1);
@@ -811,9 +899,100 @@ mod tests {
             width: 2,
             height: 1,
             pixels,
+            hover_pixels: None,
             monochrome: false,
         };
         let image = source.image(WIN_CLOSE_ID, [1, 2, 3], false, 1);
         assert_eq!(&image.pixels[..4], &[255, 0, 0, 255]);
+    }
+    #[test]
+    fn renders_only_active_and_hover_aurorae_sprite_nodes() {
+        let root = temp_dir("aurorae-sprite");
+        let sprite = r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24" viewBox="0 0 48 24">
+  <g id="active-center" transform="translate(0,0)"><rect x="2" y="2" width="20" height="20" fill="#ff0000"/></g>
+  <g id="hover-center" transform="translate(24,0)"><rect x="2" y="2" width="20" height="20" fill="#0000ff"/></g>
+  <g id="inactive-center" transform="translate(0,0)"><rect x="2" y="2" width="20" height="20" fill="#00ff00"/></g>
+</svg>"##;
+        std::fs::write(root.join("minimize.svg"), sprite).unwrap();
+        let sources = WindowIconSources::load_aurorae(&root).expect("aurorae sprite");
+        let min = sources.min.expect("minimize");
+        assert!(!min.monochrome);
+        assert_eq!((min.width, min.height), (ICON_SIZE, ICON_SIZE));
+        assert!(min.hover_pixels.is_some());
+        let normal = min.image(WIN_MIN_ID, [0, 0, 0], false, 1);
+        let hover = min.image(WIN_MIN_HOVER_ID, [0, 0, 0], true, 1);
+        let opaque: Vec<&[u8]> = normal
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 200)
+            .map(|px| &px[..])
+            .collect();
+        assert!(!opaque.is_empty());
+        assert!(opaque
+            .iter()
+            .all(|px| px[0] > 200 && px[1] < 50 && px[2] < 50));
+        let hover_opaque: Vec<&[u8]> = hover
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 200)
+            .map(|px| &px[..])
+            .collect();
+        assert!(!hover_opaque.is_empty());
+        assert!(hover_opaque
+            .iter()
+            .all(|px| px[2] > 200 && px[0] < 50 && px[1] < 50));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn detects_monochrome_per_pixel_chroma() {
+        // Each channel globally stays within 20 levels, but every pixel is
+        // strongly coloured (orange-ish), so the icon is not monochrome.
+        let colored = vec![
+            120, 80, 0, 255, //
+            100, 100, 0, 255,
+        ];
+        assert!(!detect_monochrome(&colored));
+        let gray = vec![
+            40, 40, 40, 255, //
+            50, 48, 46, 255,
+        ];
+        assert!(detect_monochrome(&gray));
+        let transparent = vec![255, 0, 0, 0, 0, 0, 0, 0];
+        assert!(detect_monochrome(&transparent));
+    }
+
+    #[test]
+    fn ignores_kwinrc_outside_kde() {
+        let root = temp_dir("non-kde");
+        let config = root.join("config");
+        let data = root.join("data");
+        std::fs::create_dir_all(&config).unwrap();
+        let theme_dir = data.join("aurorae/themes/Materia");
+        std::fs::create_dir_all(&theme_dir).unwrap();
+        std::fs::write(
+            config.join("kwinrc"),
+            "[org.kde.kdecoration3]\nlibrary=org.kde.aurorae\ntheme=Materia\n",
+        )
+        .unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><g id="active-center"><path fill="#ffffff" d="M 5,10 L 5,12 L 11,12 L 11,10 Z"/></g></svg>"##;
+        std::fs::write(theme_dir.join("minimize.svg"), svg).unwrap();
+        let mut ctx = ThemeContext {
+            config_home: config,
+            data_home: data,
+            home: root.clone(),
+            data_dirs: Vec::new(),
+            override_theme: None,
+            kde: false,
+        };
+        assert!(ctx.kde_decoration().is_some());
+        assert!(!ctx.should_use_kde_decoration());
+        ctx.kde = true;
+        assert!(ctx.should_use_kde_decoration());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
