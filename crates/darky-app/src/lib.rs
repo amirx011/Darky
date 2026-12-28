@@ -4770,22 +4770,46 @@ fn word_selection_in_line(line: &Line, abs: usize, col: usize) -> Selection {
             head: (abs, col),
         };
     }
-    let mut start = col;
-    while start > 0
-        && line
-            .cells
-            .get(start - 1)
+    let is_word_head = |index: usize| {
+        line.cells
+            .get(index)
             .is_some_and(|c| !c.is_spacer() && is_word_char(c.ch))
-    {
-        start -= 1;
+    };
+    let mut start = col;
+    while start > 0 {
+        let mut previous = start - 1;
+        if line
+            .cells
+            .get(previous)
+            .is_some_and(darky_term::Cell::is_spacer)
+        {
+            if previous == 0 {
+                break;
+            }
+            previous -= 1;
+        }
+        if !is_word_head(previous) {
+            break;
+        }
+        start = previous;
     }
     let mut end = col;
-    while line
-        .cells
-        .get(end + 1)
-        .is_some_and(|c| !c.is_spacer() && is_word_char(c.ch))
-    {
-        end += 1;
+    loop {
+        let next = end + 1;
+        let Some(cell) = line.cells.get(next) else {
+            break;
+        };
+        if cell.is_spacer() {
+            let after = next + 1;
+            if !is_word_head(after) {
+                break;
+            }
+            end = after;
+        } else if is_word_head(next) {
+            end = next;
+        } else {
+            break;
+        }
     }
     Selection {
         anchor: (abs, start),
@@ -6179,5 +6203,26 @@ mod tests {
         assert!(!url_scheme_allowed("javascript:alert(1)"));
         assert!(!url_scheme_allowed("https:/"));
         assert!(!url_scheme_allowed(""));
+    }
+    #[test]
+    fn word_selection_traverses_wide_character_spacers() {
+        let mut term = Terminal::new(12, 2, 10);
+        term.feed("前中,x".as_bytes());
+        // Clicking the spacer of a wide character selects the surrounding word
+        // and crosses the spacer of the following wide character.
+        let word = word_selection_at(&term, 0, 3).expect("word");
+        assert_eq!(word.anchor, (0, 0));
+        assert_eq!(word.head, (0, 2));
+        assert_eq!(
+            selection_text_for(&term, Some(word)).as_deref(),
+            Some("前中")
+        );
+        // Punctuation still terminates the word.
+        let punct = word_selection_at(&term, 0, 4).expect("punct");
+        assert_eq!(punct.anchor, (0, 4));
+        assert_eq!(punct.head, (0, 4));
+        assert_eq!(selection_text_for(&term, Some(punct)).as_deref(), Some(","));
+        let tail = word_selection_at(&term, 0, 5).expect("tail");
+        assert_eq!(selection_text_for(&term, Some(tail)).as_deref(), Some("x"));
     }
 }
