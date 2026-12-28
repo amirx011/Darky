@@ -259,7 +259,10 @@ fn private_modes_and_terminal_state() {
     assert_eq!(t.mouse_encoding, MouseEncoding::Urxvt);
     t.feed(b"\x1b[?1005h");
     assert_eq!(t.mouse_encoding, MouseEncoding::Utf8);
+    // Resetting 1000 while 1003 is active must leave Move mode enabled.
     t.feed(b"\x1b[?1000l\x1b[?1006h");
+    assert_eq!(t.mouse_mode, MouseMode::Move);
+    t.feed(b"\x1b[?1003l");
     assert_eq!(t.mouse_mode, MouseMode::Off);
     t.feed(b"\x1b[?2026h");
     assert!(t.synchronized_output);

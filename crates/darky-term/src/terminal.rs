@@ -2132,29 +2132,47 @@ impl Terminal {
                     self.leave_alt_screen(false);
                 }
             }
-            1000 => self.mouse_mode = if on { MouseMode::Click } else { MouseMode::Off },
-            1002 => self.mouse_mode = if on { MouseMode::Drag } else { MouseMode::Off },
-            1003 => self.mouse_mode = if on { MouseMode::Move } else { MouseMode::Off },
+            1000 => {
+                if on {
+                    self.mouse_mode = MouseMode::Click;
+                } else if self.mouse_mode == MouseMode::Click {
+                    self.mouse_mode = MouseMode::Off;
+                }
+            }
+            1002 => {
+                if on {
+                    self.mouse_mode = MouseMode::Drag;
+                } else if self.mouse_mode == MouseMode::Drag {
+                    self.mouse_mode = MouseMode::Off;
+                }
+            }
+            1003 => {
+                if on {
+                    self.mouse_mode = MouseMode::Move;
+                } else if self.mouse_mode == MouseMode::Move {
+                    self.mouse_mode = MouseMode::Off;
+                }
+            },
             1004 => self.focus_reporting = on,
             1005 => {
-                self.mouse_encoding = if on {
-                    MouseEncoding::Utf8
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.mouse_encoding = MouseEncoding::Utf8;
+                } else if self.mouse_encoding == MouseEncoding::Utf8 {
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1006 => {
-                self.mouse_encoding = if on {
-                    MouseEncoding::Sgr
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.mouse_encoding = MouseEncoding::Sgr;
+                } else if self.mouse_encoding == MouseEncoding::Sgr {
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1015 => {
-                self.mouse_encoding = if on {
-                    MouseEncoding::Urxvt
-                } else {
-                    MouseEncoding::X10
+                if on {
+                    self.mouse_encoding = MouseEncoding::Urxvt;
+                } else if self.mouse_encoding == MouseEncoding::Urxvt {
+                    self.mouse_encoding = MouseEncoding::X10;
                 }
             }
             1047 => {

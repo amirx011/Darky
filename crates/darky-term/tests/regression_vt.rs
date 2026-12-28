@@ -1,7 +1,7 @@
 //! Regression tests for VT/CSI conformance, keyboard encoding and inline
 //! graphics edge cases.
 
-use darky_term::Terminal;
+use darky_term::{MouseEncoding, MouseMode, Terminal};
 
 #[test]
 fn move_cursor_rel_does_not_snap_outside_scroll_region() {
@@ -52,3 +52,29 @@ fn move_cursor_rel_respects_declrm_margins_without_snapping() {
     t.feed(b"\x1b[D");
     assert_eq!(t.cursor_position(), (0, 0));
 }
+
+#[test]
+fn mouse_mode_and_encoding_resets_are_isolated() {
+    let mut t = Terminal::new(10, 3, 100);
+    t.feed(b"\x1b[?1000h\x1b[?1006h");
+    assert_eq!(t.mouse_mode, MouseMode::Click);
+    assert_eq!(t.mouse_encoding, MouseEncoding::Sgr);
+    // Resetting an inactive mode must not clear the active one.
+    t.feed(b"\x1b[?1002l");
+    assert_eq!(t.mouse_mode, MouseMode::Click);
+    assert_eq!(t.mouse_encoding, MouseEncoding::Sgr);
+    t.feed(b"\x1b[?1000h\x1b[?1002h");
+    assert_eq!(t.mouse_mode, MouseMode::Drag);
+    t.feed(b"\x1b[?1000l");
+    assert_eq!(t.mouse_mode, MouseMode::Drag);
+    t.feed(b"\x1b[?1002l");
+    assert_eq!(t.mouse_mode, MouseMode::Off);
+
+    t.feed(b"\x1b[?1015h");
+    assert_eq!(t.mouse_encoding, MouseEncoding::Urxvt);
+    t.feed(b"\x1b[?1006l");
+    assert_eq!(t.mouse_encoding, MouseEncoding::Urxvt);
+    t.feed(b"\x1b[?1015l");
+    assert_eq!(t.mouse_encoding, MouseEncoding::X10);
+}
+
