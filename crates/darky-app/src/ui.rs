@@ -2813,42 +2813,52 @@ impl<'a> FrameBuilder<'a> {
         );
         let pad = 18.0 * s;
         let clip = Some((x + pad, y, x + w - pad, y + h));
+        let rtl = self.layout.rtl;
+        let align = if rtl { Align::End } else { Align::Start };
         let msg = self.msg();
-        self.text(
-            x + pad,
-            y + 16.0 * s,
-            15.0 * s,
+        let title_size = 15.0 * s;
+        self.text_aligned(
+            Rect::new(x + pad, y + 16.0 * s, w - 2.0 * pad, title_size * 1.35),
+            msg.paste_title,
+            title_size,
             col(self.colors.fg, 0.98),
             FontFamily::Ui,
-            msg.paste_title,
             true,
+            align,
             clip,
         );
-        self.text(
-            x + pad,
-            y + 44.0 * s,
-            12.5 * s,
-            self.colors.muted,
-            FontFamily::Ui,
+        let body_size = 12.5 * s;
+        self.text_aligned(
+            Rect::new(x + pad, y + 44.0 * s, w - 2.0 * pad, body_size * 1.35),
             msg.paste_line1,
-            false,
-            clip,
-        );
-        self.text(
-            x + pad,
-            y + 62.0 * s,
-            12.5 * s,
+            body_size,
             self.colors.muted,
             FontFamily::Ui,
-            msg.paste_line2,
             false,
+            align,
             clip,
         );
-        let btn_w = (w - 2.0 * pad - 10.0 * s) * 0.5;
+        self.text_aligned(
+            Rect::new(x + pad, y + 62.0 * s, w - 2.0 * pad, body_size * 1.35),
+            msg.paste_line2,
+            body_size,
+            self.colors.muted,
+            FontFamily::Ui,
+            false,
+            align,
+            clip,
+        );
+        let gap = 10.0 * s;
+        let btn_w = (w - 2.0 * pad - gap) * 0.5;
         let btn_h = 34.0 * s;
         let btn_y = y + h - btn_h - 16.0 * s;
-        let paste_rect = Rect::new(x + pad, btn_y, btn_w, btn_h);
-        let cancel_rect = Rect::new(x + pad + btn_w + 10.0 * s, btn_y, btn_w, btn_h);
+        let (paste_x, cancel_x) = if rtl {
+            (x + pad + btn_w + gap, x + pad)
+        } else {
+            (x + pad, x + pad + btn_w + gap)
+        };
+        let paste_rect = Rect::new(paste_x, btn_y, btn_w, btn_h);
+        let cancel_rect = Rect::new(cancel_x, btn_y, btn_w, btn_h);
         let hover_paste = self.hovered(&paste_rect);
         self.rounded(
             paste_rect.x,
@@ -2862,15 +2872,23 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_bg
             },
         );
-        self.text(
-            paste_rect.x + 14.0 * s,
-            paste_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
-            13.0 * s,
+        let label_size = 13.0 * s;
+        let label_inset = 4.0 * s;
+        let paste_clip = Some((
+            paste_rect.x + label_inset,
+            paste_rect.y,
+            paste_rect.right() - label_inset,
+            paste_rect.bottom(),
+        ));
+        self.text_aligned(
+            paste_rect,
+            msg.paste_confirm,
+            label_size,
             col(self.colors.fg, 0.98),
             FontFamily::Ui,
-            msg.paste_confirm,
             false,
-            clip,
+            Align::Center,
+            paste_clip,
         );
         self.register(paste_rect, HitAction::PasteConfirm, None);
         let hover_cancel = self.hovered(&cancel_rect);
@@ -2886,15 +2904,21 @@ impl<'a> FrameBuilder<'a> {
                 self.colors.control_bg
             },
         );
-        self.text(
-            cancel_rect.x + 14.0 * s,
-            cancel_rect.y + (btn_h - 13.0 * s * 1.35) * 0.5,
-            13.0 * s,
+        let cancel_clip = Some((
+            cancel_rect.x + label_inset,
+            cancel_rect.y,
+            cancel_rect.right() - label_inset,
+            cancel_rect.bottom(),
+        ));
+        self.text_aligned(
+            cancel_rect,
+            msg.paste_cancel,
+            label_size,
             col(self.colors.fg, 0.96),
             FontFamily::Ui,
-            msg.paste_cancel,
             false,
-            clip,
+            Align::Center,
+            cancel_clip,
         );
         self.register(cancel_rect, HitAction::PasteCancel, None);
     }
@@ -5296,5 +5320,78 @@ mod tests {
             (toggle_left - right).abs() <= 20.0,
             "query should hug the input's right edge"
         );
+    }
+    #[test]
+    fn paste_modal_mirrors_in_rtl_and_clips_centered_button_labels() {
+        let presets = darky_render::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
+            .expect("theme");
+        for (lang, rtl) in [(Lang::En, false), (Lang::Fa, true)] {
+            let mut ui = UiState::default();
+            let overlays = FrameOverlays {
+                search: None,
+                palette: None,
+                paste_confirm: true,
+                search_matches: &[],
+                search_current: None,
+                split_handles: &[],
+            };
+            let scene = build_test_scene(
+                800.0, 600.0, lang, &config, &presets, theme, &mut ui, overlays,
+            );
+            let confirm_rect = ui
+                .hits
+                .iter()
+                .find(|hit| matches!(hit.action, HitAction::PasteConfirm))
+                .map(|hit| hit.rect)
+                .expect("paste button");
+            let cancel_rect = ui
+                .hits
+                .iter()
+                .find(|hit| matches!(hit.action, HitAction::PasteCancel))
+                .map(|hit| hit.rect)
+                .expect("cancel button");
+            if rtl {
+                assert!(confirm_rect.x > cancel_rect.x, "RTL pastes on the right");
+            } else {
+                assert!(confirm_rect.x < cancel_rect.x, "LTR pastes on the left");
+            }
+            let msg = messages(lang);
+            for (label, rect) in [
+                (msg.paste_confirm, confirm_rect),
+                (msg.paste_cancel, cancel_rect),
+            ] {
+                let item = scene
+                    .overlay_texts
+                    .iter()
+                    .find(|item| item.spans.iter().any(|span| span.text == label))
+                    .expect("button label");
+                let width = label.chars().count() as f32 * item.font_size * 0.55;
+                let center = item.x + width * 0.5;
+                assert!(
+                    (center - rect.center_x()).abs() < 0.5,
+                    "label {label:?} centered: {center} vs {}",
+                    rect.center_x()
+                );
+                let clip = item
+                    .clip
+                    .expect("button label must be clipped to its button");
+                assert!(clip.0 >= rect.x && clip.2 <= rect.right());
+                assert!(clip.1 >= rect.y && clip.3 <= rect.bottom());
+            }
+            let title = scene
+                .overlay_texts
+                .iter()
+                .find(|item| item.spans.iter().any(|span| span.text == msg.paste_title))
+                .expect("title");
+            let title_w = msg.paste_title.chars().count() as f32 * title.font_size * 0.55;
+            if rtl {
+                assert!(title.x > 400.0, "RTL title should sit on the right side");
+                assert!(title.x + title_w <= 700.0);
+            } else {
+                assert!(title.x < 300.0, "LTR title should sit on the left side");
+            }
+        }
     }
 }
