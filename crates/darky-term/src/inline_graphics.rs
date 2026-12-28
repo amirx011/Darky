@@ -171,7 +171,7 @@ impl InlineGraphics {
             }
             control.push((k.trim().to_string(), v.trim().to_string()));
         }
-        let quiet = control
+        let mut quiet = control
             .iter()
             .find(|(k, _)| k == "q")
             .and_then(|(_, v)| v.parse::<u8>().ok())
@@ -251,6 +251,9 @@ impl InlineGraphics {
         let payload = state.payload;
 
         let get = |key: &str| -> Option<&str> { control_value(&control, key) };
+        // The quiet flag may only have been given on the first chunk, so read
+        // it from the merged control block before replying.
+        quiet = get("q").and_then(|v| v.parse::<u8>().ok()).unwrap_or(quiet);
         let action = get("a").unwrap_or("t");
         let format = get("f").and_then(|v| v.parse::<u32>().ok()).unwrap_or(32);
         let transmit = get("t").unwrap_or("d");
@@ -438,13 +441,53 @@ impl InlineGraphics {
                         }
                     }
                     "c" | "C" => {
-                        // Same cell in absolute-line coordinates, so scrolling
-                        // between placement and deletion does not matter.
+                        // Delete any placement whose bounding box contains the
+                        // cursor cell. Placements live on absolute lines so
+                        // scrolling between placement and deletion does not
+                        // change which cell is hit.
+                        let cw = cell_px.0.max(1) as u64;
+                        let ch = cell_px.1.max(1) as u64;
                         self.placements.retain(|p| {
-                            !(p.alt_screen == alt_screen
-                                && p.abs_row == abs_row
-                                && p.cell_x == cursor.0)
+                            if p.alt_screen != alt_screen {
+                                return true;
+                            }
+                            let (w, h) = self
+                                .images
+                                .get(&p.image_id)
+                                .map(|img| (img.width as u64, img.height as u64))
+                                .unwrap_or((0, 0));
+                            let cols = if p.cols > 0 {
+                                p.cols as u64
+                            } else {
+                                w.div_ceil(cw).max(1)
+                            };
+                            let rows = if p.rows > 0 {
+                                p.rows as u64
+                            } else {
+                                h.div_ceil(ch).max(1)
+                            };
+                            let col = cursor.0 as u64;
+                            let row = abs_row;
+                            let inside = col >= p.cell_x as u64
+                                && col < p.cell_x as u64 + cols
+                                && row >= p.abs_row
+                                && row < p.abs_row.saturating_add(rows);
+                            !inside
                         });
+                        if what == "C" {
+                            let referenced: std::collections::HashSet<u32> =
+                                self.placements.iter().map(|p| p.image_id).collect();
+                            let mut removed = 0usize;
+                            self.images.retain(|id, img| {
+                                if referenced.contains(id) {
+                                    true
+                                } else {
+                                    removed += img.pixels.len();
+                                    false
+                                }
+                            });
+                            self.total_bytes = self.total_bytes.saturating_sub(removed);
+                        }
                     }
                     _ => {}
                 }

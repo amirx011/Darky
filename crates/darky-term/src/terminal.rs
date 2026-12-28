@@ -2154,7 +2154,7 @@ impl Terminal {
                 } else if self.mouse_mode == MouseMode::Move {
                     self.mouse_mode = MouseMode::Off;
                 }
-            },
+            }
             1004 => self.focus_reporting = on,
             1005 => {
                 if on {

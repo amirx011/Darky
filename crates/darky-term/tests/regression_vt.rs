@@ -1,8 +1,12 @@
 //! Regression tests for VT/CSI conformance, keyboard encoding and inline
 //! graphics edge cases.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use darky_term::terminal::{KB_ALL_KEYS, KB_DISAMBIGUATE, KEY_MOD_SHIFT};
-use darky_term::{Color, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal};
+use darky_term::{
+    Color, InlineGraphics, KeyEventType, KeyInput, MouseEncoding, MouseMode, Terminal,
+};
 
 fn row_text(term: &Terminal, row: usize) -> String {
     term.lines()[row]
@@ -89,7 +93,6 @@ fn mouse_mode_and_encoding_resets_are_isolated() {
     assert_eq!(t.mouse_encoding, MouseEncoding::X10);
 }
 
-
 #[test]
 fn cup_cha_and_decstbm_ignore_slrm_margins_without_origin_mode() {
     let mut t = Terminal::new(10, 5, 100);
@@ -115,7 +118,6 @@ fn cup_cha_and_decstbm_ignore_slrm_margins_without_origin_mode() {
     assert_eq!(t.cursor_position(), (2, 1));
 }
 
-
 #[test]
 fn kitty_disambiguate_only_sends_shifted_text_not_csi_u() {
     let mut t = Terminal::new(20, 4, 100);
@@ -139,7 +141,6 @@ fn kitty_disambiguate_only_sends_shifted_text_not_csi_u() {
     assert_ne!(t.keyboard_protocol_flags() & KB_ALL_KEYS, 0);
     assert_eq!(t.encode_key(&shifted_a), b"\x1b[97;2u");
 }
-
 
 #[test]
 fn resize_keeps_scrollback_lines_trimmed() {
@@ -168,7 +169,6 @@ fn resize_keeps_scrollback_lines_trimmed() {
     assert_eq!(row_text(&t, 1), "third");
 }
 
-
 #[test]
 fn malformed_colon_sgr_does_not_fall_through_to_semicolon_form() {
     let mut t = Terminal::new(10, 2, 10);
@@ -187,3 +187,43 @@ fn png_1x1_rgba() -> String {
     STANDARD.encode([0u8, 0, 0, 255])
 }
 
+#[test]
+fn inline_graphics_quiet_is_read_after_chunk_merge() {
+    let mut graphics = InlineGraphics::new();
+    let payload = png_1x1_rgba();
+    let (first, second) = payload.split_at(payload.len() / 2);
+    let chunk1 = format!("Gf=32,s=1,v=1,i=7,q=1,m=1;{first}");
+    let chunk2 = format!("Gm=0;{second}");
+    assert!(graphics
+        .handle_apc(chunk1.as_bytes(), (0, 0), 0, (10, 10), false)
+        .is_none());
+    assert!(graphics
+        .handle_apc(chunk2.as_bytes(), (0, 0), 0, (10, 10), false)
+        .is_none());
+    assert!(
+        graphics.responses.is_empty(),
+        "q=1 from first chunk should suppress the final OK reply: {:?}",
+        graphics.responses
+    );
+    assert_eq!(graphics.images.len(), 1);
+}
+
+#[test]
+fn inline_graphics_cell_delete_matches_bounding_box() {
+    let mut graphics = InlineGraphics::new();
+    let payload = png_1x1_rgba();
+    let place = format!("Gf=32,s=1,v=1,i=1,a=T,c=3,r=2;{payload}");
+    graphics.handle_apc(place.as_bytes(), (1, 1), 5, (10, 10), false);
+    assert_eq!(graphics.placements.len(), 1);
+    // Cursor at (2, 2) is inside the 3x2 bounding box (rows 5..7).
+    graphics.handle_apc(b"Ga=d,d=c;", (2, 2), 6, (10, 10), false);
+    assert!(graphics.placements.is_empty());
+    assert_eq!(graphics.images.len(), 1, "lowercase d=c keeps images");
+
+    // Uppercase C also purges now-unreferenced images.
+    let place = format!("Gf=32,s=1,v=1,i=2,a=T,c=3,r=2;{payload}");
+    graphics.handle_apc(place.as_bytes(), (1, 1), 5, (10, 10), false);
+    graphics.handle_apc(b"Ga=d,d=C;", (3, 2), 6, (10, 10), false);
+    assert!(graphics.placements.is_empty());
+    assert!(graphics.images.is_empty());
+}
