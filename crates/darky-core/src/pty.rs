@@ -1,4 +1,4 @@
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, ExitStatus, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,17 @@ use std::time::{Duration, Instant};
 /// writer queue until the process runs out of memory.
 const MAX_PENDING_WRITE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The child handle is shared with the PTY reader thread so it can wait for
+/// the exit status after the PTY reaches EOF instead of racing `exit_code()`.
+type SharedChild = Arc<Mutex<Box<dyn Child + Send + Sync>>>;
+
+fn try_wait_child(child: &SharedChild) -> std::io::Result<Option<ExitStatus>> {
+    let mut guard = child
+        .lock()
+        .map_err(|_| std::io::Error::other("PTY child lock poisoned"))?;
+    guard.try_wait()
+}
+
 /// Events sent from a PTY session to the UI.
 #[derive(Clone, Debug)]
 pub enum PtyEvent {
@@ -25,7 +36,7 @@ struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Sender<Vec<u8>>,
     pending: Arc<AtomicUsize>,
-    child: Box<dyn Child + Send + Sync>,
+    child: SharedChild,
     pid: Option<u32>,
     reaped: bool,
     last_cwd: PathBuf,
@@ -171,6 +182,8 @@ impl PtyManager {
             let _ = child.wait();
             return Err(format!("could not start PTY writer: {err}"));
         }
+        let child: SharedChild = Arc::new(Mutex::new(child));
+        let reader_child = Arc::clone(&child);
         if let Err(err) = thread::Builder::new()
             .name(format!("darky-pty-{id}"))
             .spawn(move || {
@@ -178,7 +191,8 @@ impl PtyManager {
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => {
-                            on_event(PtyEvent::Exit { code: None });
+                            let code = wait_child_exit_code(&reader_child);
+                            on_event(PtyEvent::Exit { code });
                             break;
                         }
                         Ok(n) => {
@@ -197,15 +211,18 @@ impl PtyManager {
                                     message: err.to_string(),
                                 });
                             }
-                            on_event(PtyEvent::Exit { code: None });
+                            let code = wait_child_exit_code(&reader_child);
+                            on_event(PtyEvent::Exit { code });
                             break;
                         }
                     }
                 }
             })
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Err(format!("could not start PTY reader: {err}"));
         }
 
@@ -232,7 +249,7 @@ impl PtyManager {
         let session = sessions.get_mut(&id).ok_or("unknown terminal session")?;
         if let Some(pid) = session.pid {
             // Reap first so a reused PID can never leak an unrelated cwd.
-            match session.child.try_wait() {
+            match try_wait_child(&session.child) {
                 Ok(Some(_)) => {
                     session.reaped = true;
                     session.pid = None;
@@ -337,7 +354,7 @@ impl PtyManager {
     pub fn exit_code(&self, id: u32) -> Option<i32> {
         let mut sessions = self.sessions.lock().ok()?;
         let session = sessions.get_mut(&id)?;
-        let status = session.child.try_wait().ok().flatten();
+        let status = try_wait_child(&session.child).ok().flatten();
         if status.is_some() {
             session.reaped = true;
             session.pid = None;
@@ -351,73 +368,63 @@ impl PtyManager {
             Err(_) => Vec::new(),
         };
         let mut live_children = Vec::with_capacity(drained.len());
-        for mut session in drained {
+        for session in drained {
             drop(session.writer);
             drop(session.master);
-            if session.reaped || matches!(session.child.try_wait(), Ok(Some(_))) {
+            if session.reaped || matches!(try_wait_child(&session.child), Ok(Some(_))) {
                 continue;
             }
             #[cfg(unix)]
             if let Some(pid) = session.pid {
-                if pid > 1 && pid <= i32::MAX as u32 {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGHUP);
-                    }
-                }
+                signal_process(pid, libc::SIGHUP, true);
             }
             live_children.push(session.child);
         }
         let deadline = Instant::now() + Duration::from_millis(300);
         while !live_children.is_empty() && Instant::now() < deadline {
-            live_children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+            live_children.retain(|child| matches!(try_wait_child(child), Ok(None)));
             if !live_children.is_empty() {
                 thread::sleep(Duration::from_millis(15));
             }
         }
-        for mut child in live_children {
+        for child in live_children {
             // `portable_pty`'s kill() sends SIGHUP and then sleeps for up to
             // 200 ms before escalating, so use SIGKILL directly here to keep
             // the shared deadline for every session.
             #[cfg(unix)]
-            if let Some(pid) = child.process_id() {
-                if pid > 1 && pid <= i32::MAX as u32 {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                        libc::kill(pid as i32, libc::SIGKILL);
-                    }
+            {
+                let pid = child.lock().ok().and_then(|child| child.process_id());
+                if let Some(pid) = pid {
+                    signal_process(pid, libc::SIGKILL, true);
+                    signal_process(pid, libc::SIGKILL, false);
                 }
-            } else {
-                let _ = child.kill();
             }
-            #[cfg(not(unix))]
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
 
 /// Ask the child's process group to hang up, wait briefly for a clean exit,
 /// then kill it.
-fn reap_session(mut session: PtySession, grace: Duration) {
+fn reap_session(session: PtySession, grace: Duration) {
     // Close our ends first so the child sees EOF/HUP immediately instead of
     // staying blocked for the full grace period.
     drop(session.writer);
     drop(session.master);
-    if session.reaped || matches!(session.child.try_wait(), Ok(Some(_))) {
+    if session.reaped || matches!(try_wait_child(&session.child), Ok(Some(_))) {
         return;
     }
     #[cfg(unix)]
     if let Some(pid) = session.pid {
-        if pid > 1 && pid <= i32::MAX as u32 {
-            // The shell is a session leader, so its pid is its process group id.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGHUP);
-            }
-        }
+        // The shell is a session leader, so its pid is its process group id.
+        signal_process(pid, libc::SIGHUP, true);
     }
     let deadline = Instant::now() + grace;
     loop {
-        match session.child.try_wait() {
+        match try_wait_child(&session.child) {
             Ok(Some(_)) => return,
             Ok(None) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
@@ -425,8 +432,47 @@ fn reap_session(mut session: PtySession, grace: Duration) {
             _ => break,
         }
     }
-    let _ = session.child.kill();
-    let _ = session.child.wait();
+    #[cfg(unix)]
+    if let Some(pid) = session.pid {
+        // Escalate to the whole process group, matching `close_all`.
+        signal_process(pid, libc::SIGKILL, true);
+        signal_process(pid, libc::SIGKILL, false);
+    }
+    if let Ok(mut child) = session.child.lock() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Wait briefly for the child status after the PTY reader sees EOF/EIO, since
+/// the kernel can report EIO a moment before `waitpid` sees the exit status.
+fn wait_child_exit_code(child: &SharedChild) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match try_wait_child(child) {
+            Ok(Some(status)) => return Some(status.exit_code() as i32),
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process(pid: u32, signal: i32, process_group: bool) {
+    if pid > 1 && pid <= i32::MAX as u32 {
+        let target = if process_group {
+            -(pid as i32)
+        } else {
+            pid as i32
+        };
+        // SAFETY: `target` is a validated positive PID (or its process group)
+        // and `signal` is a valid signal number supplied by this module.
+        unsafe {
+            libc::kill(target, signal);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -719,5 +765,104 @@ mod tests {
             elapsed < Duration::from_millis(900),
             "close_all took {elapsed:?}; sessions were reaped sequentially"
         );
+    }
+    fn pid_exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn pty_exit_event_reports_shell_code() {
+        let manager = PtyManager::new();
+        let (tx, rx) = mpsc::channel();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("spawn shell");
+        manager.write(id, "exit 7\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut code = None;
+        while Instant::now() < deadline && code.is_none() {
+            if let Ok(PtyEvent::Exit { code: c }) = rx.recv_timeout(Duration::from_millis(200)) {
+                code = Some(c);
+            }
+        }
+        assert_eq!(
+            code,
+            Some(Some(7)),
+            "reader thread did not wait for exit status"
+        );
+        manager.close(id).unwrap();
+    }
+
+    #[test]
+    fn reap_session_kills_process_group_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("darky-pty-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child_pid_file = dir.join("child.pid");
+        let script = dir.join("group.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntrap '' HUP\nsh -c 'trap \"\" HUP; echo $$ > {}; while :; do sleep 1; done' &\nwhile :; do sleep 1; done\n",
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some(script.to_string_lossy().into_owned()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn group script");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut child_pid: Option<i32> = None;
+        while Instant::now() < deadline && child_pid.is_none() {
+            if let Ok(text) = std::fs::read_to_string(&child_pid_file) {
+                child_pid = text.trim().parse().ok();
+            }
+            if child_pid.is_none() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let child_pid = child_pid.expect("child pid file");
+        assert!(pid_exists(child_pid), "grandchild should be running");
+        let session = {
+            let mut sessions = manager.sessions.lock().unwrap();
+            sessions.remove(&id).expect("session")
+        };
+        reap_session(session, Duration::from_millis(80));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid_exists(child_pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_exists(child_pid),
+            "grandchild survived process-group kill"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
