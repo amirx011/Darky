@@ -2454,7 +2454,7 @@ impl Terminal {
                 }
                 // Shell integration markers: mark prompt rows for the UI.
                 let marker = rest.chars().next().unwrap_or(' ');
-                if matches!(marker, 'A' | 'B' | 'C' | 'D') {
+                if matches!(marker, 'A'..='D') {
                     let y = self.cursor_position().1;
                     let absolute = self.scrolled_lines + y as u64;
                     let oldest = self
