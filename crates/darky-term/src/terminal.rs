@@ -1063,12 +1063,8 @@ impl Terminal {
         let bottom = self.active_screen().scroll_bottom.min(rows - 1);
         let (mut x, mut y) = (x.min(cols - 1), y.min(rows - 1));
         let (left_m, right_m) = self.horizontal_margins();
-        if self.slrm_enabled {
-            if origin {
-                x = x.saturating_add(left_m).min(right_m.saturating_sub(1));
-            } else {
-                x = x.clamp(left_m, right_m.saturating_sub(1));
-            }
+        if self.slrm_enabled && origin {
+            x = x.saturating_add(left_m).min(right_m.saturating_sub(1));
         }
         if origin {
             y = (y + top).min(bottom);
@@ -1099,12 +1095,8 @@ impl Terminal {
         let origin = self.active_screen().origin_mode;
         let (left_m, right_m) = self.horizontal_margins();
         let mut x = col.min(cols - 1);
-        if self.slrm_enabled {
-            if origin {
-                x = x.saturating_add(left_m).min(right_m.saturating_sub(1));
-            } else {
-                x = x.clamp(left_m, right_m.saturating_sub(1));
-            }
+        if self.slrm_enabled && origin {
+            x = x.saturating_add(left_m).min(right_m.saturating_sub(1));
         }
         let s = self.active_screen_mut();
         s.cursor_x = x;
@@ -1875,7 +1867,7 @@ impl Terminal {
                         s.cursor_x = left;
                         s.cursor_y = top;
                     } else {
-                        s.cursor_x = left;
+                        s.cursor_x = 0;
                         s.cursor_y = 0;
                     }
                     s.wrap_next = false;

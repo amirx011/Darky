@@ -889,8 +889,8 @@ fn decslrm_margins_bound_editing_and_cursor() {
     // EL 2 clears only the margins, keeping columns outside them.
     t.feed(b"\x1b[1;1H\x1b[2K");
     assert_eq!(row_text(&t, 0), "01     789");
-    // Cursor left/right clamp to the margins while active.
-    t.feed(b"\x1b[1;1H\x1b[C\x1b[D\x1b[D");
+    // Cursor left/right clamp to the margins while active once inside them.
+    t.feed(b"\x1b[1;3H\x1b[C\x1b[D\x1b[D");
     assert_eq!(t.cursor_position(), (2, 0));
     t.feed(b"\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C");
     assert_eq!(t.cursor_position(), (6, 0));

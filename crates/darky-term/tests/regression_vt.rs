@@ -78,3 +78,29 @@ fn mouse_mode_and_encoding_resets_are_isolated() {
     assert_eq!(t.mouse_encoding, MouseEncoding::X10);
 }
 
+
+#[test]
+fn cup_cha_and_decstbm_ignore_slrm_margins_without_origin_mode() {
+    let mut t = Terminal::new(10, 5, 100);
+    t.feed(b"\x1b[?69h\x1b[3;6s");
+    assert_eq!(t.cursor_position(), (2, 0));
+    // CUP full width when origin mode is off.
+    t.feed(b"\x1b[1;10H");
+    assert_eq!(t.cursor_position(), (9, 0));
+    // CHA full width when origin mode is off.
+    t.feed(b"\x1b[1G");
+    assert_eq!(t.cursor_position(), (0, 0));
+    t.feed(b"\x1b[10G");
+    assert_eq!(t.cursor_position(), (9, 0));
+    // DECSTBM resets the cursor to (0, 0) without origin mode.
+    t.feed(b"\x1b[2;4r");
+    assert_eq!(t.cursor_position(), (0, 0));
+
+    // With origin mode on, CUP/CHA stay inside the margins.
+    t.feed(b"\x1b[?6h");
+    t.feed(b"\x1b[1;1H");
+    assert_eq!(t.cursor_position(), (2, 1));
+    t.feed(b"\x1b[1G");
+    assert_eq!(t.cursor_position(), (2, 1));
+}
+
