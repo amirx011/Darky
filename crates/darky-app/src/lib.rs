@@ -4590,6 +4590,15 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, keyboard_active: bool
         _ => None,
     };
     let event_text = event.text.as_ref().map(|s| s.to_string());
+    // On non-Latin layouts (for example Persian) Ctrl/Alt combinations still
+    // have to emit the conventional ASCII control byte. Fall back to the
+    // physical key for those modifier combinations when the layout character
+    // is not ASCII.
+    let ctrl_alt_fallback = if (ctrl || alt) && unmod_char.is_some_and(|ch| !ch.is_ascii()) {
+        pk.and_then(physical_base_char)
+    } else {
+        None
+    };
 
     let mut code = None;
     let mut shifted = None;
@@ -4604,7 +4613,7 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, keyboard_active: bool
         // Control characters in key_without_modifiers must not shadow the
         // named-key recovery above, so extended keyboard encoding uses the real functional
         // key code (e.g. 13 for Enter, not 10).
-        if let Some(ch) = unmod_char.filter(|ch| !ch.is_control()) {
+        if let Some(ch) = ctrl_alt_fallback.or_else(|| unmod_char.filter(|ch| !ch.is_control())) {
             let lower = ch.to_lowercase().next().unwrap_or(ch);
             code = Some(lower as u32);
             if shift {
@@ -4675,7 +4684,9 @@ fn build_key_input(event: &KeyEvent, mods: ModifiersState, keyboard_active: bool
                 }
             }
         }
-        if ctrl {
+        if let Some(ch) = ctrl_alt_fallback {
+            legacy_text = Some(ch.to_string());
+        } else if ctrl {
             if let Some(ch) = unmod_char {
                 if ch.is_ascii_alphabetic() {
                     legacy_text = Some(ch.to_ascii_lowercase().to_string());
@@ -6079,6 +6090,44 @@ mod tests {
         assert!(!gesture_starts_selection(Some(MouseButton::Middle)));
         assert!(!gesture_starts_selection(None));
         assert!(gesture_starts_selection(Some(MouseButton::Left)));
+    }
+
+    #[test]
+    fn ctrl_and_alt_use_physical_key_on_persian_layout() {
+        use winit::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, PhysicalKey};
+
+        let ev = |code: KeyCode, ch: &str| KeyEvent {
+            physical_key: PhysicalKey::Code(code),
+            logical_key: Key::Character(ch.into()),
+            text: Some(ch.into()),
+            location: KeyLocation::Standard,
+            state: ElementState::Pressed,
+            repeat: false,
+            text_with_all_modifiers: None,
+            key_without_modifiers: Key::Character(ch.into()),
+        };
+        let ctrl = ModifiersState::CONTROL;
+        let alt = ModifiersState::ALT;
+
+        let input = build_key_input(&ev(KeyCode::KeyC, "ز"), ctrl, false);
+        let mut term = Terminal::new(20, 4, 10);
+        assert_eq!(term.encode_key(&input), b"\x03");
+
+        let input = build_key_input(&ev(KeyCode::KeyD, "ی"), ctrl, false);
+        assert_eq!(term.encode_key(&input), b"\x04");
+
+        let input = build_key_input(&ev(KeyCode::KeyZ, "ظ"), ctrl, false);
+        assert_eq!(term.encode_key(&input), b"\x1a");
+
+        let input = build_key_input(&ev(KeyCode::KeyB, "ب"), alt, false);
+        assert_eq!(term.encode_key(&input), b"\x1bb");
+
+        // Kitty disambiguate mode must encode the physical ASCII key, not the
+        // Persian code point.
+        term.feed(b"\x1b[>1u");
+        let input = build_key_input(&ev(KeyCode::KeyC, "ز"), ctrl, true);
+        assert_eq!(input.code, 'c' as u32);
+        assert_eq!(term.encode_key(&input), b"\x1b[99;5u");
     }
 
     #[test]
