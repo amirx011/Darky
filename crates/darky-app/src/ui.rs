@@ -698,6 +698,12 @@ pub struct PaletteOverlay {
     pub selected: usize,
 }
 
+fn palette_total_height(item_count: usize, row_h: f32, s: f32) -> f32 {
+    let max_rows = item_count.clamp(1, 8);
+    let footer = if item_count > 8 { 26.0 * s } else { 0.0 };
+    52.0 * s + max_rows as f32 * row_h + 10.0 * s + footer
+}
+
 #[derive(Clone, Debug)]
 struct DropdownItem {
     id: String,
@@ -2489,8 +2495,7 @@ impl<'a> FrameBuilder<'a> {
         self.quad(area.x, area.y, area.w, area.h, [0.0, 0.0, 0.0, 0.35]);
         let w = (560.0 * s).min((self.layout.width - 32.0 * s).max(200.0));
         let row_h = 32.0 * s;
-        let max_rows = items.len().clamp(1, 8);
-        let h = 52.0 * s + max_rows as f32 * row_h + 10.0 * s;
+        let h = palette_total_height(items.len(), row_h, s);
         let x = (self.layout.width - w) * 0.5;
         let y = (self.layout.height * 0.18).max(24.0 * s);
         self.bordered(
@@ -4741,6 +4746,25 @@ mod tests {
         ui.close_dropdowns();
         assert!(!ui.dropdown_open());
         assert!(!ui.theme_menu_open && !ui.starship_menu_open && !ui.font_menu_open);
+    }
+
+    #[test]
+    fn palette_footer_clears_eighth_item() {
+        use super::palette_total_height;
+        let s = 1.0;
+        let row_h = 32.0 * s;
+        let h = palette_total_height(12, row_h, s);
+        let footer_y = h - 20.0 * s;
+        // Row 8 (0-based index 7) starts after the divider and 6s padding.
+        let row_7_bottom = 50.0 * s + 6.0 * s + 8.0 * row_h;
+        assert!(row_7_bottom <= footer_y, "{row_7_bottom} > {footer_y}");
+        // Also stays clear at other UI scales.
+        let s = 1.5;
+        let row_h = 32.0 * s;
+        let h = palette_total_height(10, row_h, s);
+        let footer_y = h - 20.0 * s;
+        let row_7_bottom = 56.0 * s + 8.0 * row_h;
+        assert!(row_7_bottom <= footer_y);
     }
 
 }
