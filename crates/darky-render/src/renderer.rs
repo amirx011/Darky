@@ -395,7 +395,11 @@ fn shape_items(
             let metrics = Metrics::new(font_size, line_height);
             let mut buffer = Buffer::new(font_system, metrics);
             buffer.set_hinting(Hinting::Enabled);
-            buffer.set_wrap(Wrap::None);
+            buffer.set_wrap(if item.width.is_some() {
+                Wrap::WordOrGlyph
+            } else {
+                Wrap::None
+            });
             if let Some(w) = item.width {
                 buffer.set_size(Some(w), None);
             } else {
@@ -1509,5 +1513,58 @@ mod tests {
         assert_eq!(instance.pos, [1.2, 2.3]);
         assert_eq!(instance.size, [10.0, 1.5]);
         assert_eq!(instance.params[2], angle);
+    }
+    #[test]
+    fn width_wrapped_text_uses_word_or_glyph_wrapping() {
+        let mut font_system = FontSystem::new();
+        let mut shaped = HashMap::new();
+        let item = TextItem {
+            x: 0.0,
+            y: 0.0,
+            font_size: 14.0,
+            line_height: 18.0,
+            family: FontFamily::Ui,
+            spans: vec![crate::scene::TextSpan::new(
+                "hello world wrapping test text",
+                [1.0; 4],
+            )],
+            width: Some(40.0),
+            clip: None,
+        };
+        let keys = shape_items(
+            &mut font_system,
+            &mut shaped,
+            1,
+            &[item],
+            "monospace",
+            "sans-serif",
+            true,
+            true,
+        );
+        let entry = shaped.get(&keys[0]).expect("shaped entry");
+        let lines = entry.buffer.layout_runs().count();
+        assert!(
+            lines > 1,
+            "width-limited text should wrap, got {lines} line(s)"
+        );
+
+        // Without a width the same text stays on a single line.
+        let mut shaped = HashMap::new();
+        let item = TextItem {
+            width: None,
+            ..TextItem::single(0.0, 0.0, 14.0, [1.0; 4], FontFamily::Ui, "hello world")
+        };
+        let keys = shape_items(
+            &mut font_system,
+            &mut shaped,
+            1,
+            &[item],
+            "monospace",
+            "sans-serif",
+            true,
+            true,
+        );
+        let entry = shaped.get(&keys[0]).expect("shaped entry");
+        assert_eq!(entry.buffer.layout_runs().count(), 1);
     }
 }
