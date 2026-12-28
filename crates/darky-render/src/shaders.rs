@@ -94,7 +94,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             in.border_color.rgb * in.border_color.a,
             in.border_color.a,
         );
-        let mixed = mix(border_pm, fill, border_mask);
+        let mixed = mix(fill, border_pm, border_mask);
         return vec4<f32>(mixed.rgb * coverage, mixed.a * coverage);
     }
     let a = in.color.a * coverage;
@@ -270,7 +270,26 @@ mod tests {
         assert!(QUAD_WGSL.contains("let border_mask = clamp(0.5 + (d + border) / aa, 0.0, 1.0);"));
         assert!(QUAD_WGSL.contains("in.color.rgb * in.color.a"));
         assert!(QUAD_WGSL.contains("in.border_color.rgb * in.border_color.a"));
-        assert!(QUAD_WGSL.contains("mix(border_pm, fill, border_mask)"));
+        assert!(QUAD_WGSL.contains("mix(fill, border_pm, border_mask)"));
+        assert!(!QUAD_WGSL.contains("mix(border_pm, fill, border_mask)"));
+    }
+
+    #[test]
+    fn quad_border_sdf_math_keeps_interior_fill_and_paints_border_band() {
+        fn border_mix(d: f32, border: f32, fill: [f32; 4], border_pm: [f32; 4]) -> [f32; 4] {
+            let aa = 0.75;
+            let border_mask = (0.5 + (d + border) / aa).clamp(0.0, 1.0);
+            let mut out = [0.0; 4];
+            for i in 0..4 {
+                out[i] = fill[i] * (1.0 - border_mask) + border_pm[i] * border_mask;
+            }
+            out
+        }
+        let fill = [0.1, 0.2, 0.3, 0.4];
+        let border_pm = [0.5, 0.6, 0.7, 0.8];
+        let border = 1.0;
+        assert_eq!(border_mix(-20.0, border, fill, border_pm), fill);
+        assert_eq!(border_mix(-0.2, border, fill, border_pm), border_pm);
     }
 
     #[test]

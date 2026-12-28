@@ -51,6 +51,7 @@ pub struct Renderer {
     text_renderer: TextRenderer,
     ui_text_renderer: TextRenderer,
     overlay_text_renderer: TextRenderer,
+    top_overlay_text_renderer: TextRenderer,
 
     offscreen: Option<Offscreen>,
     images: HashMap<u64, GpuImage>,
@@ -62,6 +63,7 @@ pub struct Renderer {
     quad_buffer: GrowBuffer,
     ui_quad_buffer: GrowBuffer,
     overlay_buffer: GrowBuffer,
+    top_overlay_buffer: GrowBuffer,
     image_buffer: GrowBuffer,
     below_image_buffer: GrowBuffer,
     // Shaped text buffers keyed by their content so unchanged rows never get
@@ -766,6 +768,8 @@ impl Renderer {
             TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
         let overlay_text_renderer =
             TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
+        let top_overlay_text_renderer =
+            TextRenderer::new(&mut atlas, device, MultisampleState::default(), None);
 
         Self {
             surface_is_srgb: surface_format.is_srgb(),
@@ -787,6 +791,7 @@ impl Renderer {
             text_renderer,
             ui_text_renderer,
             overlay_text_renderer,
+            top_overlay_text_renderer,
             offscreen: None,
             images: HashMap::new(),
             mono_family: "monospace".to_string(),
@@ -801,6 +806,11 @@ impl Renderer {
             overlay_buffer: GrowBuffer::new(
                 device,
                 "darky overlay instances",
+                BufferUsages::VERTEX,
+            ),
+            top_overlay_buffer: GrowBuffer::new(
+                device,
+                "darky top overlay instances",
                 BufferUsages::VERTEX,
             ),
             image_buffer: GrowBuffer::new(device, "darky image instances", BufferUsages::VERTEX),
@@ -1096,6 +1106,16 @@ impl Renderer {
             mono_installed,
             ui_installed,
         );
+        let top_overlay_keys = shape_items(
+            &mut self.font_system,
+            &mut self.shaped,
+            frame,
+            &scene.top_overlay_texts,
+            &mono_name,
+            &ui_name,
+            mono_installed,
+            ui_installed,
+        );
         // Bound the shaping cache immediately during fast bursts of output.
         // Only evict entries from earlier frames so the current frame's text
         // is never dropped before it is drawn.
@@ -1183,6 +1203,32 @@ impl Renderer {
             }
         };
 
+        let has_top_overlay_text = !scene.top_overlay_texts.is_empty();
+        let top_overlay_ready = has_top_overlay_text && {
+            let areas = build_text_areas(
+                &scene.top_overlay_texts,
+                &top_overlay_keys,
+                &self.shaped,
+                width,
+                height,
+            );
+            match self.top_overlay_text_renderer.prepare(
+                device,
+                queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                areas,
+                &mut self.swash_cache,
+            ) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("darky: top overlay text prepare failed: {err:?}");
+                    false
+                }
+            }
+        };
+
         // Reuse the persistent instance buffers; only upload when non-empty.
         let term_quad_instances = quad_instances(&scene.quads);
         let quad_count = term_quad_instances.len() as u32;
@@ -1201,6 +1247,15 @@ impl Renderer {
         if overlay_count > 0 {
             self.overlay_buffer
                 .write(device, queue, bytemuck::cast_slice(&overlay_instances));
+        }
+        let top_overlay_instances = quad_instances(&scene.top_overlays);
+        let top_overlay_count = top_overlay_instances.len() as u32;
+        if top_overlay_count > 0 {
+            self.top_overlay_buffer.write(
+                device,
+                queue,
+                bytemuck::cast_slice(&top_overlay_instances),
+            );
         }
 
         // Image instances (only those whose texture exists).
@@ -1364,6 +1419,22 @@ impl Renderer {
                         .render(&self.atlas, &self.viewport, &mut pass)
                 {
                     eprintln!("darky: overlay text render failed: {err:?}");
+                }
+            }
+
+            if top_overlay_count > 0 {
+                pass.set_pipeline(&self.quad_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.top_overlay_buffer.slice());
+                pass.draw(0..6, 0..top_overlay_count);
+            }
+
+            if top_overlay_ready {
+                if let Err(err) =
+                    self.top_overlay_text_renderer
+                        .render(&self.atlas, &self.viewport, &mut pass)
+                {
+                    eprintln!("darky: top overlay text render failed: {err:?}");
                 }
             }
         }

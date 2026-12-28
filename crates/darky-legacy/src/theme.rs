@@ -600,6 +600,13 @@ fn format_conf_opacity(opacity: f64) -> String {
     text
 }
 
+fn theme_base_and_mode(theme: &str) -> (&str, &str) {
+    match theme.strip_suffix("-light") {
+        Some(base) => (base, "light"),
+        None => (theme, "dark"),
+    }
+}
+
 /// Pure core of [`sync_darky_conf`]: returns the updated file contents only
 /// when something changed, so callers can skip writing (and keep the file's
 /// mtime) for a no-op sync.
@@ -610,6 +617,7 @@ fn sync_darky_conf_text(
     opacity: Option<f64>,
     font_family: &str,
 ) -> Option<String> {
+    let (theme, mode) = theme_base_and_mode(theme);
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text
         .split('\n')
@@ -626,6 +634,8 @@ fn sync_darky_conf_text(
     let original_len = lines.len();
     let mut changed = false;
     let (c, _) = conf_set(&mut lines, &["theme", "color_theme"], "theme", theme);
+    changed |= c;
+    let (c, _) = conf_set(&mut lines, &["mode"], "mode", mode);
     changed |= c;
     if let Some(preset) = preset {
         let (c, _) = conf_set(&mut lines, &["preset"], "preset", preset);
@@ -658,13 +668,18 @@ fn sync_darky_conf_text(
 /// `darky.conf`, preserving comments, indentation, key spelling, separator
 /// whitespace, inline comments, CRLF line endings, ordering and unrelated
 /// keys. A sync that changes nothing does not rewrite the file.
-fn sync_darky_conf(theme: &str, preset: Option<&str>, opacity: Option<f64>, font_family: &str) {
-    let path = darky_conf_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+fn sync_darky_conf(
+    path: &Path,
+    theme: &str,
+    preset: Option<&str>,
+    opacity: Option<f64>,
+    font_family: &str,
+) {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
     if let Some(updated) = sync_darky_conf_text(&text, theme, preset, opacity, font_family) {
-        let _ = app::write_atomic(&path, &updated);
+        let _ = app::write_atomic(path, &updated);
     }
 }
 
@@ -711,6 +726,31 @@ pub fn apply_darky_terminal_config(
     font_family: &str,
 ) -> bool {
     let cfg = darky_terminal_config_path();
+    let conf = darky_conf_path();
+    apply_darky_terminal_config_at(
+        &cfg,
+        &conf,
+        mode,
+        pal,
+        preset,
+        opacity,
+        preset_chosen,
+        font_family,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_darky_terminal_config_at(
+    cfg: &Path,
+    conf: &Path,
+    mode: &str,
+    pal: &Palette,
+    preset: &str,
+    opacity: &str,
+    preset_chosen: bool,
+    font_family: &str,
+) -> bool {
+    let (theme_base, theme_mode) = theme_base_and_mode(pal.key);
     if let Some(parent) = cfg.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             app::warn(&format!("Darky: could not create {}.", parent.display()));
@@ -718,13 +758,13 @@ pub fn apply_darky_terminal_config(
         }
     }
     if mode == "full" && cfg.is_file() {
-        app::backup_once(&cfg);
+        app::backup_once(cfg);
     }
     let existed = cfg.is_file();
     let mut data: Map<String, Value> = if existed {
         // Never treat an unreadable or invalid config as empty and overwrite
         // the user's existing file.
-        let raw = match std::fs::read_to_string(&cfg) {
+        let raw = match std::fs::read_to_string(cfg) {
             Ok(raw) => raw,
             Err(err) => {
                 app::warn(&format!("Darky: could not read {}: {err}", cfg.display()));
@@ -753,7 +793,8 @@ pub fn apply_darky_terminal_config(
     };
     let opacity_val: f64 = opacity.parse().unwrap_or(0.88);
     let defaults: Vec<(&str, Value)> = vec![
-        ("theme", Value::String(pal.key.to_string())),
+        ("theme", Value::String(theme_base.to_string())),
+        ("mode", Value::String(theme_mode.to_string())),
         ("preset", Value::String(preset.to_string())),
         ("opacity", serde_json::json!(opacity_val)),
         ("fontFamily", Value::String(font_family.to_string())),
@@ -774,13 +815,14 @@ pub fn apply_darky_terminal_config(
         .filter(|v| !v.is_empty())
         .unwrap_or(font_family)
         .to_string();
-    data.insert("theme".into(), Value::String(pal.key.to_string()));
+    data.insert("theme".into(), Value::String(theme_base.to_string()));
+    data.insert("mode".into(), Value::String(theme_mode.to_string()));
     if mode == "full" && (preset_chosen || !existed) {
         data.insert("preset".into(), Value::String(preset.to_string()));
         data.insert("opacity".into(), serde_json::json!(opacity_val));
     }
     let content = app::json_pretty(&Value::Object(data));
-    if !app::write_atomic(&cfg, &content) {
+    if !app::write_atomic(cfg, &content) {
         app::warn(&format!("Darky: could not write {}.", cfg.display()));
         return false;
     }
@@ -794,7 +836,7 @@ pub fn apply_darky_terminal_config(
     } else {
         None
     };
-    sync_darky_conf(pal.key, conf_preset, conf_opacity, &effective_font);
+    sync_darky_conf(conf, pal.key, conf_preset, conf_opacity, &effective_font);
     if mode == "full" {
         app::success(&format!(
             "Darky config written: {} · {}.",
@@ -831,13 +873,13 @@ mod tests {
             "JetBrains Mono",
         )
         .expect("should update");
-        let expected = "# keep me\r\n  color_theme   =  purple   # palette\r\npreset=glass\r\nopacity\t0.8\r\nfontfamily   JetBrains Mono  # font\r\nunrelated = keep\r\n";
+        let expected = "# keep me\r\n  color_theme   =  purple   # palette\r\npreset=glass\r\nopacity\t0.8\r\nfontfamily   JetBrains Mono  # font\r\nunrelated = keep\r\nmode dark\r\n";
         assert_eq!(updated, expected);
     }
 
     #[test]
     fn sync_conf_is_noop_when_values_already_match() {
-        let original = "theme blue\nfont_family mono\n";
+        let original = "theme blue\nmode dark\nfont_family mono\n";
         assert!(sync_darky_conf_text(original, "blue", None, None, "mono").is_none());
     }
 
@@ -853,10 +895,10 @@ mod tests {
         .expect("should change");
         assert_eq!(
             updated,
-            "# comment\nfont_family mono\ntheme green\npreset solid\nopacity 1\n"
+            "# comment\nfont_family mono\ntheme green\nmode dark\npreset solid\nopacity 1\n"
         );
         let compact = sync_darky_conf_text("", "green", None, None, "mono").unwrap();
-        assert_eq!(compact, "theme green\nfont_family mono\n");
+        assert_eq!(compact, "theme green\nmode dark\nfont_family mono\n");
     }
 
     #[test]
@@ -865,7 +907,51 @@ mod tests {
         let updated = sync_darky_conf_text(original, "red", None, None, "mono").unwrap();
         assert_eq!(
             updated,
-            "# theme blue\nTheme = red # c\ntheme red\nfont_family mono\n"
+            "# theme blue\nTheme = red # c\ntheme red\nmode dark\nfont_family mono\n"
         );
+    }
+
+    #[test]
+    fn light_theme_syncs_explicit_mode_into_json_and_conf() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "darky-legacy-theme-sync-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        let conf = dir.join("darky.conf");
+        std::fs::write(
+            &cfg,
+            r#"{"theme":"blue","mode":"dark","unknownKey":{"keep":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(&conf, "# keep\ntheme blue\nmode dark\nfont_family mono\n").unwrap();
+
+        let pal = palette::get("blue-light").expect("blue-light palette");
+        assert!(apply_darky_terminal_config_at(
+            &cfg, &conf, "theme", &pal, "matte", "0.88", false, "mono",
+        ));
+
+        let presets = darky_render::presets();
+        let json = std::fs::read_to_string(&cfg).unwrap();
+        assert!(json.contains("\"unknownKey\""));
+        let from_json = darky_render::Config::from_json(&json, &presets);
+        assert_eq!(from_json.mode, "light");
+        assert_eq!(from_json.theme, "blue");
+
+        let conf_text = std::fs::read_to_string(&conf).unwrap();
+        assert!(!conf_text.contains("blue-light"));
+        assert!(conf_text.contains("theme blue"));
+        assert!(conf_text.contains("mode light"));
+        let mut from_conf = darky_render::Config::defaults(&presets);
+        from_conf.apply_conf(&conf_text, &presets);
+        assert_eq!(from_conf.mode, "light");
+        assert_eq!(from_conf.theme, "blue");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,6 +27,13 @@ pub const ICON_FLAG_MAX: u8 = 1 << 1;
 pub const ICON_FLAG_RESTORE: u8 = 1 << 2;
 pub const ICON_FLAG_CLOSE: u8 = 1 << 3;
 
+/// Bitmask of window-control hover sprites explicitly supplied by an Aurorae
+/// button asset (as opposed to tinted monochrome fallback images).
+pub const ICON_HOVER_FLAG_MIN: u8 = 1 << 0;
+pub const ICON_HOVER_FLAG_MAX: u8 = 1 << 1;
+pub const ICON_HOVER_FLAG_RESTORE: u8 = 1 << 2;
+pub const ICON_HOVER_FLAG_CLOSE: u8 = 1 << 3;
+
 const ICON_SIZE: u32 = 64;
 
 #[derive(Clone, Debug)]
@@ -126,6 +133,25 @@ impl WindowIconSources {
         }
         if self.close.is_some() {
             flags |= ICON_FLAG_CLOSE;
+        }
+        flags
+    }
+
+    /// Bitmask of icons whose hover state is a pre-rendered Aurorae sprite.
+    pub fn explicit_hover_availability(&self) -> u8 {
+        let mut flags = 0;
+        for (flag, source) in [
+            (ICON_HOVER_FLAG_MIN, &self.min),
+            (ICON_HOVER_FLAG_MAX, &self.max),
+            (ICON_HOVER_FLAG_RESTORE, &self.restore),
+            (ICON_HOVER_FLAG_CLOSE, &self.close),
+        ] {
+            if source
+                .as_ref()
+                .is_some_and(|source| source.hover_pixels.is_some())
+            {
+                flags |= flag;
+            }
         }
         flags
     }
@@ -915,6 +941,10 @@ mod tests {
 </svg>"##;
         std::fs::write(root.join("minimize.svg"), sprite).unwrap();
         let sources = WindowIconSources::load_aurorae(&root).expect("aurorae sprite");
+        assert_eq!(
+            sources.explicit_hover_availability() & ICON_HOVER_FLAG_MIN,
+            ICON_HOVER_FLAG_MIN
+        );
         let min = sources.min.expect("minimize");
         assert!(!min.monochrome);
         assert_eq!((min.width, min.height), (ICON_SIZE, ICON_SIZE));

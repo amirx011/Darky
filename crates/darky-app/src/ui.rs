@@ -4,7 +4,8 @@ use crate::i18n::{
     fmt_arg, fmt_percent, fmt_px, fmt_ratio, look_label, messages, theme_label, Lang,
 };
 use crate::icons::{
-    ICON_FLAG_CLOSE, ICON_FLAG_MAX, ICON_FLAG_MIN, ICON_FLAG_RESTORE, LOGO_SMALL_ID,
+    ICON_FLAG_CLOSE, ICON_FLAG_MAX, ICON_FLAG_MIN, ICON_FLAG_RESTORE, ICON_HOVER_FLAG_CLOSE,
+    ICON_HOVER_FLAG_MAX, ICON_HOVER_FLAG_MIN, ICON_HOVER_FLAG_RESTORE, LOGO_SMALL_ID,
     WIN_CLOSE_HOVER_ID, WIN_CLOSE_ID, WIN_MAX_HOVER_ID, WIN_MAX_ID, WIN_MIN_HOVER_ID, WIN_MIN_ID,
     WIN_RESTORE_HOVER_ID, WIN_RESTORE_ID,
 };
@@ -226,6 +227,8 @@ pub struct UiState {
     pub maximized: bool,
     /// Bitmask of window-control glyphs loaded from the system icon theme.
     pub window_icons: u8,
+    /// Bitmask of window-control hover states with explicit sprite art.
+    pub window_icon_hover_sprites: u8,
     /// Short-lived status message: `(text, is_error)`.
     pub toast: Option<(String, bool)>,
 }
@@ -636,14 +639,23 @@ enum RunKind {
     Rtl,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunStyle {
+    fg: [u8; 3],
+    bg: [u8; 3],
+    bold: bool,
+    italic: bool,
+    reverse: bool,
+    dim: bool,
+    selected: bool,
+}
+
 struct TermRun {
     start: usize,
     end: usize,
     kind: RunKind,
     text: String,
-    color: [f32; 4],
-    bold: bool,
-    italic: bool,
+    style: RunStyle,
 }
 
 /// Clip rectangle for a shaped terminal run.
@@ -826,7 +838,7 @@ fn dropdown_menu_rect(button: Rect, item_count: usize, body: Rect, s: f32) -> Re
     let above = button.y - gap - menu_h;
     let top = if below + menu_h <= bounds.bottom() {
         below
-    } else if above >= bounds.y {
+    } else if above >= bounds.y && above + menu_h <= bounds.bottom() {
         above
     } else {
         (bounds.bottom() - menu_h).max(bounds.y)
@@ -876,6 +888,29 @@ pub struct FrameBuilder<'a> {
     /// When true, quads/text go to the top-most overlay pass so dropdowns and
     /// modals cover the UI text painted underneath them.
     overlay_layer: bool,
+    /// Tooltip and toast pass rendered after all other overlay text.
+    top_layer: bool,
+    modal_open: bool,
+    hover_suppressed: bool,
+}
+
+fn pane_scrollbar_track(rect: Rect, pad: f32, s: f32) -> Rect {
+    let bar_w = 6.0 * s;
+    let x = rect.right() - bar_w - (pad * 0.5).max(2.0 * s);
+    Rect::new(x, rect.y, bar_w, rect.h)
+}
+
+fn pane_close_button_rect(rect: Rect, pad: f32, s: f32, rtl: bool) -> Rect {
+    let size = 20.0 * s;
+    let track = pane_scrollbar_track(rect, pad, s);
+    let x = if rtl {
+        rect.x + 6.0 * s
+    } else {
+        // Keep the button clear of the scrollbar lane even at small padding.
+        (track.x - 4.0 * s - size).max(rect.x + 6.0 * s)
+    };
+    let y = rect.y + 6.0 * s;
+    Rect::new(x, y, size, size)
 }
 
 impl<'a> FrameBuilder<'a> {
@@ -917,6 +952,9 @@ impl<'a> FrameBuilder<'a> {
             quad_clip: None,
             ui_layer: false,
             overlay_layer: false,
+            top_layer: false,
+            modal_open: false,
+            hover_suppressed: false,
         }
     }
 
@@ -979,7 +1017,7 @@ impl<'a> FrameBuilder<'a> {
     }
 
     fn hovered(&self, rect: &Rect) -> bool {
-        self.ui.hover.is_some_and(|(x, y)| rect.contains(x, y))
+        !self.hover_suppressed && self.ui.hover.is_some_and(|(x, y)| rect.contains(x, y))
     }
 
     fn push_quad(&mut self, mut quad: Quad) {
@@ -993,7 +1031,9 @@ impl<'a> FrameBuilder<'a> {
             }
             quad = quad.clipped(clip.tuple());
         }
-        if self.overlay_layer {
+        if self.top_layer {
+            self.scene.top_overlay(quad);
+        } else if self.overlay_layer {
             self.scene.overlay(quad);
         } else if self.ui_layer {
             self.scene.ui_quad(quad);
@@ -1076,7 +1116,9 @@ impl<'a> FrameBuilder<'a> {
             width: None,
             clip,
         };
-        if self.overlay_layer {
+        if self.top_layer {
+            self.scene.top_overlay_text(item);
+        } else if self.overlay_layer {
             self.scene.overlay_text(item);
         } else if self.ui_layer {
             self.scene.ui_text(item);
@@ -1130,9 +1172,17 @@ impl<'a> FrameBuilder<'a> {
         self.ui.panel_rect = None;
         self.ui.term_rect = None;
         self.ui.tooltip_rect = None;
+        self.ui.tooltip_text = None;
         self.ui.grid = None;
 
+        self.modal_open = self.overlays.palette.is_some()
+            || self.overlays.paste_confirm
+            || self.ui.shell_pending.is_some()
+            || self.ui.shell_installing.is_some();
+        self.hover_suppressed = self.modal_open;
         self.ui_layer = false;
+        self.overlay_layer = false;
+        self.top_layer = false;
         self.draw_topbar();
         let term_rect = self.layout.term;
         let c_bg = self.colors.bg;
@@ -1162,8 +1212,10 @@ impl<'a> FrameBuilder<'a> {
         if self.overlays.search.is_some() {
             self.draw_search_bar();
         }
-        // Modals, command palette, tooltips and toasts live on the top-most
-        // overlay layer so UI text and dropdowns cannot bleed over them.
+        // Modals and the command palette live above the UI layer, while
+        // tooltips and toasts get a final pass so lower overlay text can never
+        // bleed over their backgrounds.
+        self.hover_suppressed = false;
         self.overlay_layer = true;
         if self.overlays.palette.is_some() {
             self.draw_palette();
@@ -1174,9 +1226,11 @@ impl<'a> FrameBuilder<'a> {
         if self.ui.shell_pending.is_some() || self.ui.shell_installing.is_some() {
             self.draw_shell_modal(full);
         }
+        self.overlay_layer = false;
+        self.top_layer = true;
         self.draw_tooltip();
         self.draw_toast();
-        self.overlay_layer = false;
+        self.top_layer = false;
         self.ui_layer = false;
         // Rounded window outline.
         let border_w = 1.0 * self.s();
@@ -1249,6 +1303,7 @@ impl<'a> FrameBuilder<'a> {
             let stroke = 1.01 * unit;
             let maximized = self.ui.maximized;
             let icon_flags = self.ui.window_icons;
+            let hover_flags = self.ui.window_icon_hover_sprites;
             let msg = self.msg();
             let actions = [HitAction::WinMin, HitAction::WinMax, HitAction::WinClose];
             for (i, action) in actions.iter().enumerate() {
@@ -1265,26 +1320,30 @@ impl<'a> FrameBuilder<'a> {
                 if hovered {
                     self.tooltip_under(rect, label);
                 }
-                let (img_id, hover_id, has_icon) = match (i, maximized) {
+                let (img_id, hover_id, has_icon, has_hover_sprite) = match (i, maximized) {
                     (0, _) => (
                         WIN_MIN_ID,
                         WIN_MIN_HOVER_ID,
                         icon_flags & ICON_FLAG_MIN != 0,
+                        hover_flags & ICON_HOVER_FLAG_MIN != 0,
                     ),
                     (1, true) => (
                         WIN_RESTORE_ID,
                         WIN_RESTORE_HOVER_ID,
                         icon_flags & ICON_FLAG_RESTORE != 0,
+                        hover_flags & ICON_HOVER_FLAG_RESTORE != 0,
                     ),
                     (1, false) => (
                         WIN_MAX_ID,
                         WIN_MAX_HOVER_ID,
                         icon_flags & ICON_FLAG_MAX != 0,
+                        hover_flags & ICON_HOVER_FLAG_MAX != 0,
                     ),
                     _ => (
                         WIN_CLOSE_ID,
                         WIN_CLOSE_HOVER_ID,
                         icon_flags & ICON_FLAG_CLOSE != 0,
+                        hover_flags & ICON_HOVER_FLAG_CLOSE != 0,
                     ),
                 };
                 let (glyph, fill) = if hovered {
@@ -1297,18 +1356,23 @@ impl<'a> FrameBuilder<'a> {
                 } else {
                     (col(self.colors.fg, 0.9), None)
                 };
+                let explicit_hover_sprite = has_icon && has_hover_sprite;
                 let cx = rect.center_x();
                 let cy = rect.center_y();
                 let radius = 9.0 * unit;
                 if let Some(fill) = fill {
-                    self.rounded(
-                        cx - radius,
-                        cy - radius,
-                        radius * 2.0,
-                        radius * 2.0,
-                        radius,
-                        fill,
-                    );
+                    // Aurorae hover sprites already carry their own state
+                    // artwork; skip the generic circle so it cannot obscure it.
+                    if !explicit_hover_sprite {
+                        self.rounded(
+                            cx - radius,
+                            cy - radius,
+                            radius * 2.0,
+                            radius * 2.0,
+                            radius,
+                            fill,
+                        );
+                    }
                 }
                 if has_icon {
                     self.scene.images.push(ImageDraw {
@@ -1792,6 +1856,9 @@ impl<'a> FrameBuilder<'a> {
     }
 
     fn show_tooltip(&mut self, anchor: Rect, label: &str) {
+        if self.hover_suppressed || self.modal_open {
+            return;
+        }
         let s = self.s();
         let size = 11.0 * s;
         let max_w = 420.0 * s;
@@ -2033,13 +2100,56 @@ impl<'a> FrameBuilder<'a> {
                 family: FontFamily::Mono,
                 spans: vec![TextSpan {
                     text: run.text,
-                    color: run.color,
-                    bold: run.bold,
-                    italic: run.italic,
+                    color: col(run.style.fg, 1.0),
+                    bold: run.style.bold,
+                    italic: run.style.italic,
                 }],
                 width: None,
                 clip: Some(clip_rect.tuple()),
             });
+        };
+
+        let blink_on = self.blink_on;
+        let cursor_visible = term.cursor_visible;
+        let cursor_shape = term.cursor_shape;
+        let style_of = |row: usize, col_i: usize, cell: &darky_term::Cell| -> RunStyle {
+            let selected = sel.is_some_and(|((r0, c0), (r1, c1))| {
+                let idx = (row, col_i);
+                idx >= (r0, c0) && idx <= (r1, c1)
+            });
+            let mut fg_rgb = term.rgb_for(cell.fg);
+            let mut bg_rgb = term.bg_rgb_for(cell.bg);
+            let attrs = cell.attrs;
+            if attrs.reverse {
+                std::mem::swap(&mut fg_rgb, &mut bg_rgb);
+            }
+            if attrs.dim {
+                fg_rgb = mix_rgb(fg_rgb, bg_rgb, 0.45);
+            }
+            if selected {
+                fg_rgb = sel_fg;
+            }
+            if block_cursor_cell(
+                focused,
+                scroll,
+                cursor_visible,
+                row,
+                col_i,
+                cursor,
+                cursor_shape,
+            ) && blink_on
+            {
+                fg_rgb = c_bg;
+            }
+            RunStyle {
+                fg: fg_rgb,
+                bg: bg_rgb,
+                bold: attrs.bold,
+                italic: attrs.italic,
+                reverse: attrs.reverse,
+                dim: attrs.dim,
+                selected,
+            }
         };
 
         for row in 0..rows {
@@ -2190,37 +2300,43 @@ impl<'a> FrameBuilder<'a> {
                 }
                 let ch = cell.ch;
                 let is_blank = ch == ' ' && cell.extra.is_none();
-                let mut text_color = col(fg_rgb, 1.0);
-                // Block cursor inverts the glyph on the cursor cell.
-                let cursor_here = block_cursor_cell(
-                    focused,
-                    scroll,
-                    term.cursor_visible,
-                    row,
-                    col_i,
-                    cursor,
-                    term.cursor_shape,
-                );
-                if cursor_here && self.blink_on {
-                    text_color = col(c_bg, 1.0);
-                }
-                let bold = attrs.bold;
-                let italic = attrs.italic;
+                // Block cursor inversion is part of the visual style, so it
+                // participates in run merging and glyph colouring.
+                let style = style_of(row, col_i, cell);
                 if is_blank {
-                    // Keep spaces inside a contiguous RTL phrase in the same
-                    // text run so cosmic-text applies BiDi shaping across the
-                    // whole phrase instead of reversing each word separately.
+                    // Keep spaces inside a short contiguous RTL phrase in the
+                    // same text run so cosmic-text applies BiDi shaping across
+                    // the whole phrase instead of reversing each word
+                    // separately. Wide gaps (tabular output) and style changes
+                    // must split the run so columns stay at their own cells.
                     let joins_rtl_phrase = run.as_ref().is_some_and(|prev| {
-                        prev.kind == RunKind::Rtl
-                            && prev.color == text_color
-                            && prev.bold == bold
-                            && prev.italic == italic
-                    }) && line
-                        .cells
-                        .iter()
-                        .skip(col_i + 1)
-                        .find(|next| !(next.ch == ' ' && next.extra.is_none()))
-                        .is_some_and(|next| !next.is_spacer() && is_rtl_char(next.ch));
+                        prev.kind == RunKind::Rtl && prev.style == style && {
+                            let mut spaces = 1usize;
+                            let mut next = None;
+                            for (offset, candidate) in line.cells.iter().enumerate().skip(col_i + 1)
+                            {
+                                if candidate.is_spacer() {
+                                    next = Some((offset, candidate));
+                                    break;
+                                }
+                                if candidate.ch == ' ' && candidate.extra.is_none() {
+                                    spaces += 1;
+                                    if spaces > 2 {
+                                        break;
+                                    }
+                                } else {
+                                    next = Some((offset, candidate));
+                                    break;
+                                }
+                            }
+                            spaces <= 2
+                                && next.is_some_and(|(offset, candidate)| {
+                                    !candidate.is_spacer()
+                                        && is_rtl_char(candidate.ch)
+                                        && style_of(row, offset, candidate) == prev.style
+                                })
+                        }
+                    });
                     if joins_rtl_phrase {
                         if let Some(prev) = &mut run {
                             prev.text.push(' ');
@@ -2252,13 +2368,7 @@ impl<'a> FrameBuilder<'a> {
                     RunKind::Ascii
                 };
                 let same = match &run {
-                    Some(prev) => {
-                        kind != RunKind::Cell
-                            && prev.kind == kind
-                            && prev.color == text_color
-                            && prev.bold == bold
-                            && prev.italic == italic
-                    }
+                    Some(prev) => kind != RunKind::Cell && prev.kind == kind && prev.style == style,
                     None => false,
                 };
                 if !same {
@@ -2270,9 +2380,7 @@ impl<'a> FrameBuilder<'a> {
                         end: col_i + span,
                         kind,
                         text: glyph,
-                        color: text_color,
-                        bold,
-                        italic,
+                        style,
                     });
                 } else if let Some(prev) = &mut run {
                     prev.text.push_str(&glyph);
@@ -2291,36 +2399,47 @@ impl<'a> FrameBuilder<'a> {
         // only meaningful at the live viewport (not when scrolled back) and is
         // drawn on the UI layer so it cannot collide with terminal glyphs.
         if scroll == 0 && !self.ui.preedit.is_empty() {
-            let previous_ui_layer = self.ui_layer;
-            let previous_overlay_layer = self.overlay_layer;
-            self.ui_layer = true;
-            self.overlay_layer = false;
             let cx = ox + cursor.0 as f32 * cell_w;
             let cy = oy + cursor.1 as f32 * cell_h;
             let w = (self.ui.preedit.chars().count() as f32 * cell_w)
                 .max(cell_w)
                 .min((cols as f32 - cursor.0 as f32).max(1.0) * cell_w);
-            self.quad(cx, cy, w, cell_h, col(c_bg, 1.0));
-            self.quad(
-                cx,
-                cy + cell_h - 2.0 * s,
-                w,
-                2.0 * s,
-                col(cursor_color, 1.0),
-            );
-            let preedit = self.ui.preedit.clone();
-            self.text(
-                cx,
-                cy,
-                font_px,
-                col(term.theme_default_fg(), 1.0),
-                FontFamily::Mono,
-                &preedit,
-                false,
-                Some(var_clip.tuple()),
-            );
-            self.ui_layer = previous_ui_layer;
-            self.overlay_layer = previous_overlay_layer;
+            let preedit_rect = Rect::new(cx, cy, w, cell_h);
+            let hidden_by_panel = self.layout.settings_overlay
+                && self
+                    .layout
+                    .panel
+                    .is_some_and(|panel| preedit_rect.intersects(&panel));
+            if !hidden_by_panel {
+                let previous_ui_layer = self.ui_layer;
+                let previous_overlay_layer = self.overlay_layer;
+                let previous_top_layer = self.top_layer;
+                self.ui_layer = true;
+                self.overlay_layer = false;
+                self.top_layer = false;
+                self.quad(cx, cy, w, cell_h, col(c_bg, 1.0));
+                self.quad(
+                    cx,
+                    cy + cell_h - 2.0 * s,
+                    w,
+                    2.0 * s,
+                    col(cursor_color, 1.0),
+                );
+                let preedit = self.ui.preedit.clone();
+                self.text(
+                    cx,
+                    cy,
+                    font_px,
+                    col(term.theme_default_fg(), 1.0),
+                    FontFamily::Mono,
+                    &preedit,
+                    false,
+                    Some(var_clip.tuple()),
+                );
+                self.ui_layer = previous_ui_layer;
+                self.overlay_layer = previous_overlay_layer;
+                self.top_layer = previous_top_layer;
+            }
         }
 
         // Cursor.
@@ -2417,14 +2536,8 @@ impl<'a> FrameBuilder<'a> {
             .iter()
             .filter(|pane| counts.get(&pane.group).copied().unwrap_or(0) > 1)
             .map(|pane| {
-                let size = 20.0 * s;
-                let x = if self.layout.rtl {
-                    pane.rect.x + 6.0 * s
-                } else {
-                    pane.rect.right() - size - 6.0 * s
-                };
-                let y = pane.rect.y + 6.0 * s;
-                (pane.tab_id, Rect::new(x, y, size, size))
+                let rect = pane_close_button_rect(pane.rect, self.layout.pad, s, self.layout.rtl);
+                (pane.tab_id, rect)
             })
             .collect();
         for (tab_id, rect) in buttons {
@@ -2481,10 +2594,10 @@ impl<'a> FrameBuilder<'a> {
             let offset = pane.term.scroll_offset.min(max_scroll);
             let rect = pane.rect;
             let margin = pad.max(4.0 * s);
-            let x = rect.right() - bar_w - (pad * 0.5).max(2.0 * s);
+            let lane = pane_scrollbar_track(rect, pad, s);
             let y = rect.y + margin;
             let h = (rect.h - 2.0 * margin).max(1.0);
-            let track = Rect::new(x, y, bar_w, h);
+            let track = Rect::new(lane.x, y, lane.w, h);
             let thumb = scrollbar_thumb(track, rows, max_scroll, offset, 22.0 * s);
             let hover_area = Rect::new(track.x - 4.0 * s, track.y, track.w + 8.0 * s, track.h);
             let hovered = self.hovered(&hover_area);
@@ -2550,9 +2663,29 @@ impl<'a> FrameBuilder<'a> {
             search.current,
         );
         let area = self.layout.term;
-        let w = (430.0 * s).min((area.w - 24.0 * s).max(120.0));
+        let region = if self.layout.settings_overlay {
+            if let Some(panel) = self.layout.panel {
+                if self.layout.rtl {
+                    Rect::new(
+                        panel.right(),
+                        area.y,
+                        (area.right() - panel.right()).max(1.0),
+                        area.h,
+                    )
+                } else {
+                    Rect::new(area.x, area.y, (panel.x - area.x).max(1.0), area.h)
+                }
+            } else {
+                area
+            }
+        } else {
+            area
+        };
+        let margin = 12.0 * s;
+        let avail_w = (region.w - 2.0 * margin).max(1.0);
+        let w = (430.0 * s).min(avail_w);
         let h = 40.0 * s;
-        let x = area.right() - w - 12.0 * s;
+        let x = region.right() - margin - w;
         let y = area.y + 10.0 * s;
         let bar = Rect::new(x, y, w, h);
         self.bordered(
@@ -4091,10 +4224,11 @@ impl<'a> FrameBuilder<'a> {
                 continue;
             }
             let selected_item = item.id == selected;
-            let hovered = self
-                .ui
-                .hover
-                .is_some_and(|(x, y)| menu.contains(x, y) && rect.contains(x, y));
+            let hovered = !self.hover_suppressed
+                && self
+                    .ui
+                    .hover
+                    .is_some_and(|(x, y)| menu.contains(x, y) && rect.contains(x, y));
             if selected_item {
                 self.bordered(
                     rect.x,
@@ -4811,6 +4945,23 @@ mod tests {
     }
 
     #[test]
+    fn pane_close_button_avoids_scrollbar_at_small_padding() {
+        let pane = Rect::new(100.0, 80.0, 420.0, 300.0);
+        for step in 0..=8 {
+            let pad = step as f32;
+            let track = pane_scrollbar_track(pane, pad, 1.0);
+            let button = pane_close_button_rect(pane, pad, 1.0, false);
+            assert!(
+                !button.intersects(&track),
+                "close button {button:?} overlaps scrollbar {track:?} at padding {pad}"
+            );
+            assert!(button.x >= pane.x && button.right() <= pane.right());
+        }
+        let rtl = pane_close_button_rect(pane, 0.0, 1.0, true);
+        assert!(rtl.x >= pane.x && !rtl.intersects(&pane_scrollbar_track(pane, 0.0, 1.0)));
+    }
+
+    #[test]
     fn scrollbar_thumb_tracks_scroll_offset() {
         use super::scrollbar_thumb;
         let track = Rect::new(100.0, 50.0, 6.0, 300.0);
@@ -4877,6 +5028,87 @@ mod tests {
             CursorShape::Block
         ));
     }
+    #[test]
+    fn aurorae_hover_sprite_skips_fallback_hover_circle() {
+        let presets = darky_render::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
+            .expect("theme");
+        let mut ui = UiState {
+            window_icons: ICON_FLAG_MIN,
+            ..Default::default()
+        };
+        let overlays = || FrameOverlays {
+            search: None,
+            palette: None,
+            paste_confirm: false,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+        };
+        let _ = build_test_scene(
+            800.0,
+            600.0,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays(),
+        );
+        let rect = ui
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, HitAction::WinMin))
+            .map(|hit| hit.rect)
+            .expect("minimize button");
+        ui.hover = Some((rect.center_x(), rect.center_y()));
+        let hover_circle = |scene: &Scene| {
+            scene.quads.iter().any(|quad| {
+                (quad.w - 18.0).abs() < 0.01
+                    && (quad.h - 18.0).abs() < 0.01
+                    && (quad.radius - 9.0).abs() < 0.01
+                    && (quad.x + quad.w * 0.5 - rect.center_x()).abs() < 0.01
+                    && (quad.y + quad.h * 0.5 - rect.center_y()).abs() < 0.01
+            })
+        };
+        let fallback = build_test_scene(
+            800.0,
+            600.0,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays(),
+        );
+        assert!(hover_circle(&fallback));
+        assert!(fallback
+            .images
+            .iter()
+            .any(|image| image.image_id == WIN_MIN_HOVER_ID as u64));
+
+        ui.window_icon_hover_sprites = ICON_HOVER_FLAG_MIN;
+        let with_sprite = build_test_scene(
+            800.0,
+            600.0,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays(),
+        );
+        assert!(
+            !hover_circle(&with_sprite),
+            "pre-styled Aurorae hover sprite must not get an obscuring circle"
+        );
+        assert!(with_sprite
+            .images
+            .iter()
+            .any(|image| image.image_id == WIN_MIN_HOVER_ID as u64));
+    }
+
     struct HeadlessMeasure;
 
     impl TextMeasure for HeadlessMeasure {
@@ -4989,8 +5221,16 @@ mod tests {
             "palette query must not leak into ui_texts"
         );
         assert!(
-            has_text(&scene.overlay_texts, "toast-message"),
-            "toast must be on the overlay text layer"
+            !has_text(&scene.top_overlay_texts, "needle"),
+            "palette query must stay below the top overlay pass"
+        );
+        assert!(
+            has_text(&scene.top_overlay_texts, "toast-message"),
+            "toast must be on the top-most overlay text layer"
+        );
+        assert!(
+            !has_text(&scene.overlay_texts, "toast-message"),
+            "toast must not leak into lower overlay texts"
         );
         assert!(
             !has_text(&scene.ui_texts, "toast-message"),

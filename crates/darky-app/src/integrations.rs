@@ -677,8 +677,9 @@ fn private_staging_dir(tag: &str) -> Result<PathBuf, String> {
 }
 
 /// Verify the release tarball against its published SHA-256 and make sure it
-/// contains only the expected `starship` binary.
-fn verify_starship_archive(archive: &Path, checksum_file: &Path) -> Result<(), String> {
+/// contains only the expected regular `starship` file. Returns the exact
+/// archive entry name to pass to `tar` when extracting.
+pub fn verify_starship_archive(archive: &Path, checksum_file: &Path) -> Result<String, String> {
     let expected = fs::read_to_string(checksum_file)
         .map_err(|err| format!("could not read Starship checksum: {err}"))?
         .split_whitespace()
@@ -713,11 +714,33 @@ fn verify_starship_archive(archive: &Path, checksum_file: &Path) -> Result<(), S
     }
     let listing = String::from_utf8_lossy(&listing.stdout);
     let mut entries = listing.lines().filter(|line| !line.is_empty());
-    let first = entries.next().unwrap_or("");
-    if !matches!(first, "starship" | "./starship") || entries.next().is_some() {
+    let entry = entries.next().unwrap_or("").to_string();
+    if !matches!(entry.as_str(), "starship" | "./starship") || entries.next().is_some() {
         return Err("the Starship archive contains unexpected files".to_string());
     }
-    Ok(())
+    // A plain listing does not distinguish regular files from symlinks,
+    // hardlinks or directories. Inspect the verbose type flag as well so a
+    // malicious archive cannot smuggle a link in place of the binary.
+    let verbose = Command::new("tar")
+        .args(["-tvzf"])
+        .arg(archive)
+        .output()
+        .map_err(|err| format!("could not inspect Starship archive: {err}"))?;
+    if !verbose.status.success() {
+        return Err("could not inspect the Starship archive".to_string());
+    }
+    let verbose = String::from_utf8_lossy(&verbose.stdout);
+    let mut lines = verbose.lines().filter(|line| !line.trim().is_empty());
+    let detail = lines.next().unwrap_or("");
+    if lines.next().is_some() {
+        return Err("the Starship archive contains unexpected files".to_string());
+    }
+    let mut fields = detail.split_whitespace();
+    let mode = fields.next().unwrap_or("");
+    if !mode.starts_with('-') || !detail.ends_with(&entry) {
+        return Err("the Starship archive entry is not a regular file".to_string());
+    }
+    Ok(entry)
 }
 
 /// Download the official Starship release into `~/.local/bin` without
@@ -769,13 +792,13 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
                 short_error(&output)
             ));
         }
-        verify_starship_archive(&archive, &checksum_file)?;
+        let entry = verify_starship_archive(&archive, &checksum_file)?;
         let output = Command::new(&tar)
             .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
             .arg(&archive)
             .arg("-C")
             .arg(&tmp)
-            .arg("starship")
+            .arg(&entry)
             .output()
             .map_err(|err| format!("could not run tar: {err}"))?;
         if !output.status.success() {

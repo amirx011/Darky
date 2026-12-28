@@ -172,6 +172,10 @@ pub struct Scene {
     pub overlays: Vec<Quad>,
     /// Text drawn above `overlays` (dropdown labels, modal copy).
     pub overlay_texts: Vec<TextItem>,
+    /// Tooltip and toast backgrounds drawn above all lower overlay text.
+    pub top_overlays: Vec<Quad>,
+    /// Tooltip and toast text drawn above `top_overlays`.
+    pub top_overlay_texts: Vec<TextItem>,
 }
 
 impl Scene {
@@ -188,6 +192,8 @@ impl Scene {
         self.ui_texts.clear();
         self.overlays.clear();
         self.overlay_texts.clear();
+        self.top_overlays.clear();
+        self.top_overlay_texts.clear();
     }
 
     pub fn quad(&mut self, quad: Quad) {
@@ -212,6 +218,14 @@ impl Scene {
 
     pub fn overlay_text(&mut self, item: TextItem) {
         self.overlay_texts.push(item);
+    }
+
+    pub fn top_overlay(&mut self, quad: Quad) {
+        self.top_overlays.push(quad);
+    }
+
+    pub fn top_overlay_text(&mut self, item: TextItem) {
+        self.top_overlay_texts.push(item);
     }
 }
 

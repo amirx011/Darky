@@ -393,6 +393,7 @@ dependencies = [
 name = "darky-legacy"
 version = "0.4.3"
 dependencies = [
+ "darky-render",
  "serde_json",
 ]
 
@@ -403,6 +404,7 @@ dependencies = [
  "bytemuck",
  "darky-term",
  "glyphon",
+ "naga",
  "serde",
  "serde_json",
  "wgpu",

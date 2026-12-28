@@ -1,5 +1,6 @@
 # ── Internal notes and local QA ─────────────────
 points.md
+HANDOFF.md
 docs/qa/
 
 # ── Local tooling and temporary files ───────────
@@ -38,3 +39,8 @@ crates/**/Cargo.lock
 
 # ___ Backup_______________________________
 darky-sessions-backup-*.zst
+
+# Fuzzing artifacts
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/target/

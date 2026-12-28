@@ -759,12 +759,16 @@ pub fn install_starship_from_github() -> bool {
     let archive = tmp.join("starship.tar.gz");
     let checksum_file = tmp.join("starship.tar.gz.sha256");
     let checksum_url = format!("{url}.sha256");
-    let downloaded = curl_download(&url, &archive, 180)
+    let entry = if curl_download(&url, &archive, 180)
         && curl_download(&checksum_url, &checksum_file, 30)
         && verify_sha256(&archive, &checksum_file)
-        && archive_has_only_starship(&archive);
-    let extracted = downloaded
-        && app::run_quiet(
+    {
+        verify_starship_archive(&archive)
+    } else {
+        None
+    };
+    let extracted = entry.as_deref().is_some_and(|entry| {
+        app::run_quiet(
             "tar",
             &[
                 "--no-same-owner",
@@ -773,9 +777,10 @@ pub fn install_starship_from_github() -> bool {
                 archive.to_string_lossy().as_ref(),
                 "-C",
                 tmp.to_string_lossy().as_ref(),
-                "starship",
+                entry,
             ],
-        );
+        )
+    });
     let binary = tmp.join("starship");
     let mut ok = false;
     if extracted
@@ -798,25 +803,44 @@ fn verify_sha256(archive: &Path, checksum_file: &Path) -> bool {
     verify_sha256_hex(archive, &expected)
 }
 
-/// Reject archives that contain anything other than the expected binary, so
-/// a crafted tarball cannot drop files outside the staging directory.
-fn archive_has_only_starship(archive: &Path) -> bool {
-    let out = app::output("tar", &["-tzf", archive.to_string_lossy().as_ref()]);
-    let Some(out) = out else {
-        return false;
-    };
+/// Only an exact regular top-level `starship` entry is allowed. Absolute
+/// paths and parent-directory traversal are rejected explicitly in addition
+/// to the exact-name whitelist.
+fn valid_starship_entry(entry: &str) -> bool {
+    !entry.starts_with('/')
+        && !entry.split('/').any(|part| part == "..")
+        && matches!(entry, "starship" | "./starship")
+}
+
+/// Inspect a Starship release archive and return the exact entry name to pass
+/// to `tar -xzf`. Rejects extra files, symlinks, hardlinks, directories and
+/// traversal paths so a crafted tarball cannot escape the staging directory.
+fn verify_starship_archive(archive: &Path) -> Option<String> {
+    let out = app::output("tar", &["-tzf", archive.to_string_lossy().as_ref()])?;
     if !out.status.success() {
-        return false;
+        return None;
     }
     let listing = String::from_utf8_lossy(&out.stdout);
-    let mut entries = listing.lines().filter(|line| !line.is_empty());
-    let Some(first) = entries.next() else {
-        return false;
-    };
-    if first != "starship" && first != "./starship" {
-        return false;
+    let mut entries = listing.lines().filter(|line| !line.trim().is_empty());
+    let entry = entries.next()?.to_string();
+    if entries.next().is_some() || !valid_starship_entry(&entry) {
+        return None;
     }
-    entries.next().is_none()
+    let verbose = app::output("tar", &["-tvzf", archive.to_string_lossy().as_ref()])?;
+    if !verbose.status.success() {
+        return None;
+    }
+    let verbose = String::from_utf8_lossy(&verbose.stdout);
+    let mut lines = verbose.lines().filter(|line| !line.trim().is_empty());
+    let detail = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mode = detail.split_whitespace().next()?;
+    if !mode.starts_with('-') || !detail.ends_with(&entry) {
+        return None;
+    }
+    Some(entry)
 }
 
 /// Step 5: install Starship if needed, copy the Darky prompt config, apply
@@ -1643,6 +1667,96 @@ mod tests {
         assert!(!zip_entries_safe("/etc/passwd\n"));
         assert!(!zip_entries_safe("a\\b.ttf\n"));
         assert!(!zip_entries_safe("ok.ttf\n../../escape\n"));
+    }
+
+    #[test]
+    fn starship_archive_verifier_accepts_exact_regular_entry_and_rejects_links_and_traversal() {
+        assert!(valid_starship_entry("starship"));
+        assert!(valid_starship_entry("./starship"));
+        for bad in ["../evil", "/starship", "starship/../evil", "other", ""] {
+            assert!(!valid_starship_entry(bad), "accepted unsafe entry {bad:?}");
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "darky-legacy-starship-archive-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("starship"), b"binary").unwrap();
+
+        let plain = root.join("plain.tar.gz");
+        assert!(Command::new("tar")
+            .arg("-czf")
+            .arg(&plain)
+            .arg("-C")
+            .arg(&src)
+            .arg("starship")
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(verify_starship_archive(&plain).as_deref(), Some("starship"));
+
+        let dotted = root.join("dotted.tar.gz");
+        assert!(Command::new("tar")
+            .arg("-czf")
+            .arg(&dotted)
+            .arg("-C")
+            .arg(&src)
+            .arg("./starship")
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            verify_starship_archive(&dotted).as_deref(),
+            Some("./starship")
+        );
+
+        let link_src = root.join("link-src");
+        fs::create_dir_all(&link_src).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", link_src.join("starship")).unwrap();
+        let link = root.join("link.tar.gz");
+        assert!(Command::new("tar")
+            .arg("-czf")
+            .arg(&link)
+            .arg("-C")
+            .arg(&link_src)
+            .arg("starship")
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(verify_starship_archive(&link), None);
+
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(root.join("evil"), b"x").unwrap();
+        let traversal = root.join("traversal.tar.gz");
+        assert!(Command::new("tar")
+            .arg("-czPf")
+            .arg(&traversal)
+            .arg("-C")
+            .arg(&work)
+            .arg("../evil")
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(verify_starship_archive(&traversal), None);
+
+        let absolute = root.join("absolute.tar.gz");
+        assert!(Command::new("tar")
+            .arg("-czPf")
+            .arg(&absolute)
+            .arg(src.join("starship"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(verify_starship_archive(&absolute), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

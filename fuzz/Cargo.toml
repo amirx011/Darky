@@ -1,0 +1,42 @@
+[package]
+name = "darky-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.darky-term]
+path = "../crates/darky-term"
+
+[dependencies.darky-render]
+path = "../crates/darky-render"
+
+[[bin]]
+name = "fuzz_terminal_advance"
+path = "fuzz_targets/fuzz_terminal_advance.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_inline_graphics"
+path = "fuzz_targets/fuzz_inline_graphics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_parser"
+path = "fuzz_targets/fuzz_config_parser.rs"
+test = false
+doc = false
+bench = false
+
+# Keep fuzzing in its own workspace so the main workspace ignores it unless
+# cargo-fuzz is explicitly invoked in this directory.
+[workspace]

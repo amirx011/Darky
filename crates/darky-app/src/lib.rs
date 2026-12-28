@@ -1,10 +1,10 @@
 //! Darky — native GPU terminal app (winit + wgpu + darky-term).
 
-mod appearance;
-mod i18n;
+pub mod appearance;
+pub mod i18n;
 mod icons;
-mod integrations;
-mod ui;
+pub mod integrations;
+pub mod ui;
 
 use arboard::Clipboard;
 use darky_core::config as app_config;
@@ -507,6 +507,23 @@ fn config_stamp() -> (FileStamp, FileStamp) {
         file_stamp(app_config::conf_path()),
     )
 }
+fn config_json_needs_sync(existing: Option<&str>, config: &Config) -> bool {
+    let expected = config.to_json_merged(existing);
+    match existing {
+        Some(raw) => match (
+            serde_json::from_str::<serde_json::Value>(raw),
+            serde_json::from_str::<serde_json::Value>(&expected),
+        ) {
+            (Ok(old), Ok(new)) => old != new,
+            _ => true,
+        },
+        None => true,
+    }
+}
+
+fn save_config_json(existing: Option<&str>, config: &Config) -> Result<(), String> {
+    app_config::save_config(&config.to_json_merged(existing))
+}
 
 fn effective_mono(config: &Config) -> String {
     let name = config.font_family.trim();
@@ -634,6 +651,11 @@ impl App {
             .unwrap_or_else(|| Config::defaults(&presets));
         if let Some(conf) = app_config::load_conf() {
             config.apply_conf(&conf, &presets);
+            if config_json_needs_sync(raw.as_deref(), &config) {
+                if let Err(err) = save_config_json(raw.as_deref(), &config) {
+                    eprintln!("darky: could not sync config.json from darky.conf: {err}");
+                }
+            }
         } else if let Err(err) = app_config::save_conf(&config.to_conf()) {
             eprintln!("darky: could not create darky.conf: {err}");
         }
@@ -648,6 +670,7 @@ impl App {
         let window_icon_sources = icons::WindowIconSources::load();
         let ui = UiState {
             window_icons: window_icon_sources.availability(),
+            window_icon_hover_sprites: window_icon_sources.explicit_hover_availability(),
             ..Default::default()
         };
 
@@ -816,6 +839,13 @@ impl App {
         if json_only {
             if let Err(err) = app_config::save_conf(&config.to_conf()) {
                 eprintln!("darky: could not sync darky.conf: {err}");
+            }
+            self.config_stamp = config_stamp();
+        } else if conf_changed && config_json_needs_sync(raw.as_deref(), &config) {
+            // `darky.conf` is the file that changed: mirror the merged
+            // settings back into config.json while preserving unknown keys.
+            if let Err(err) = save_config_json(raw.as_deref(), &config) {
+                eprintln!("darky: could not sync config.json from darky.conf: {err}");
             }
             self.config_stamp = config_stamp();
         }
@@ -4582,7 +4612,7 @@ fn named_to_key_code(key: NamedKey) -> Option<u32> {
     })
 }
 
-fn build_key_input(event: &KeyEvent, mods: ModifiersState, keyboard_active: bool) -> KeyInput {
+pub fn build_key_input(event: &KeyEvent, mods: ModifiersState, keyboard_active: bool) -> KeyInput {
     let shift = mods.shift_key();
     let ctrl = mods.control_key();
     let alt = mods.alt_key();
@@ -6260,5 +6290,31 @@ mod tests {
         clear_selection_on_scrollback_clear(&term, before, &mut selection);
         assert!(selection.is_none());
         assert_eq!(term.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn conf_edit_syncs_into_json_preserving_unknown_keys() {
+        let presets = presets();
+        let existing = r#"{
+            "theme": "rose",
+            "mode": "dark",
+            "opacity": 0.9,
+            "futureKey": {"nested": true}
+        }"#;
+        let mut config = Config::from_json(existing, &presets);
+        // Simulate the user editing darky.conf while Darky is running.
+        config.apply_conf(
+            "theme teal-light # legacy shorthand\nopacity 0.71\nmode dark\n",
+            &presets,
+        );
+        assert!(config_json_needs_sync(Some(existing), &config));
+        let merged = config.to_json_merged(Some(existing));
+        let value: serde_json::Value = serde_json::from_str(&merged).expect("merged JSON");
+        assert_eq!(value["theme"], "teal");
+        assert_eq!(value["mode"], "dark");
+        assert!((value["opacity"].as_f64().unwrap() - 0.71).abs() < 1e-6);
+        assert_eq!(value["futureKey"]["nested"], true);
+        // Writing the merged JSON makes the next poll a no-op.
+        assert!(!config_json_needs_sync(Some(&merged), &config));
     }
 }

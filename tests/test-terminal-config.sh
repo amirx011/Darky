@@ -93,7 +93,7 @@ printf '# keep comment\r\n  color_theme   =  blue   # palette\r\npreset   = matt
 ck "darky.conf formatting and CRLF preserved" 'python3 - "$HOME/.config/darky/darky.conf" <<'"'"'PY'"'"'
 import sys
 text = open(sys.argv[1], "rb").read().decode("utf-8")
-expected = "# keep comment\r\n  color_theme   =  purple   # palette\r\npreset   = glass\r\nopacity\t= 0.8\r\nfontfamily   Fira Code  # font\r\nunrelated = keep\r\n"
+expected = "# keep comment\r\n  color_theme   =  purple   # palette\r\npreset   = glass\r\nopacity\t= 0.8\r\nfontfamily   Fira Code  # font\r\nunrelated = keep\r\nmode dark\r\n"
 if text != expected:
     print(repr(text))
     sys.exit(1)
@@ -112,7 +112,7 @@ printf 'theme = blue\n# keep comment\n' > "$HOME/.config/darky/darky.conf"
 ck "darky.conf appends missing appearance keys" 'python3 - "$HOME/.config/darky/darky.conf" <<'"'"'PY'"'"'
 import sys
 text = open(sys.argv[1], encoding="utf-8").read()
-expected = "theme = purple\n# keep comment\npreset glass\nopacity 0.8\nfont_family Fira Code\n"
+expected = "theme = purple\n# keep comment\nmode dark\npreset glass\nopacity 0.8\nfont_family Fira Code\n"
 if text != expected:
     print(repr(text))
     sys.exit(1)

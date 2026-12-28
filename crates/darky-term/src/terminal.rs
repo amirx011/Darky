@@ -2632,10 +2632,7 @@ impl Terminal {
                 && input.mods & !(KEY_MOD_SHIFT | KEY_MOD_CAPS_LOCK | KEY_MOD_NUM_LOCK) == 0
             {
                 if let Some(text) = &input.text {
-                    if !text.is_empty()
-                        && text.chars().all(|ch| !ch.is_control())
-                        && !text.chars().all(char::is_whitespace)
-                    {
+                    if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
                         return text.as_bytes().to_vec();
                     }
                 }

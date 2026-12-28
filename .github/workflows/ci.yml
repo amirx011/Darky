@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  fast-gate:
+    name: Fast gate (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install native Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxcb1-dev \
+            libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libfontconfig1-dev libfreetype6-dev
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+  supply-chain:
+    name: Supply-chain security (audit + deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install cargo-audit and cargo-deny
+        run: |
+          cargo install --locked cargo-audit
+          cargo install --locked cargo-deny
+
+      - name: Audit RustSec advisories
+        run: cargo audit
+
+      - name: Check dependency licences, bans and sources
+        run: cargo deny check
+
+  sanitizers:
+    name: Nightly memory & concurrency sanitizers
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Install sanitizer runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm
+
+      - name: Miri (pure-Rust UB and memory safety on darky-term)
+        run: cargo +nightly miri test -p darky-term
+
+      - name: AddressSanitizer (darky-core and darky-term)
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+        run: |
+          cargo +nightly test --target x86_64-unknown-linux-gnu \
+            -p darky-core -p darky-term
+
+      - name: ThreadSanitizer (PTY threads in darky-core)
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+        run: |
+          cargo +nightly test --target x86_64-unknown-linux-gnu -p darky-core

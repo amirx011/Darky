@@ -129,12 +129,43 @@ fn kde_prefers_light() -> Option<bool> {
     parse_kde_background_normal(&text)
 }
 
+/// Whether the current session is a KDE desktop.
+fn is_kde_session() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    desktop.contains("kde")
+        || desktop.contains("plasma")
+        || std::env::var("KDE_FULL_SESSION").is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Pick the first known preference, consulting KDE's own `kdeglobals`
+/// before GTK's gsettings when running on KDE.
+fn choose_light_preference(
+    is_kde: bool,
+    portal: impl FnOnce() -> Option<bool>,
+    gsettings: impl FnOnce() -> Option<bool>,
+    kde: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if let Some(value) = portal() {
+        return Some(value);
+    }
+    if is_kde {
+        kde().or_else(gsettings)
+    } else {
+        gsettings().or_else(kde)
+    }
+}
+
 /// Whether the desktop currently prefers a light colour scheme.
 /// `None` means the preference is unknown; callers fall back to dark.
 pub fn detect_system_light() -> Option<bool> {
-    portal_prefers_light()
-        .or_else(gsettings_prefers_light)
-        .or_else(kde_prefers_light)
+    choose_light_preference(
+        is_kde_session(),
+        portal_prefers_light,
+        gsettings_prefers_light,
+        kde_prefers_light,
+    )
 }
 
 pub struct SystemAppearance {
@@ -220,6 +251,70 @@ mod tests {
             parse_kde_background_normal("[Colors:Window]\nForegroundNormal=1,2,3\n"),
             None
         );
+    }
+
+    #[test]
+    fn kde_preference_wins_over_gsettings_on_kde() {
+        assert_eq!(
+            choose_light_preference(true, || None, || Some(true), || Some(false)),
+            Some(false)
+        );
+        assert_eq!(
+            choose_light_preference(true, || None, || Some(false), || Some(true)),
+            Some(true)
+        );
+        // Non-KDE desktops keep gsettings as the primary fallback.
+        assert_eq!(
+            choose_light_preference(false, || None, || Some(true), || Some(false)),
+            Some(true)
+        );
+        // The portal remains authoritative everywhere.
+        assert_eq!(
+            choose_light_preference(true, || Some(true), || Some(false), || Some(false)),
+            Some(true)
+        );
+        // Unknown KDE value still falls back to gsettings.
+        assert_eq!(
+            choose_light_preference(true, || None, || Some(true), || None),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn portal_short_circuits_fallback_detection() {
+        let gsettings_calls = std::cell::Cell::new(0usize);
+        let kde_calls = std::cell::Cell::new(0usize);
+        let result = choose_light_preference(
+            true,
+            || Some(true),
+            || {
+                gsettings_calls.set(gsettings_calls.get() + 1);
+                Some(false)
+            },
+            || {
+                kde_calls.set(kde_calls.get() + 1);
+                Some(false)
+            },
+        );
+        assert_eq!(result, Some(true));
+        assert_eq!(gsettings_calls.get(), 0);
+        assert_eq!(kde_calls.get(), 0);
+    }
+
+    #[test]
+    fn kde_short_circuits_gsettings_fallback() {
+        let gsettings_calls = std::cell::Cell::new(0usize);
+        let result = choose_light_preference(
+            true,
+            || None,
+            || {
+                gsettings_calls.set(gsettings_calls.get() + 1);
+                Some(true)
+            },
+            || Some(false),
+        );
+        assert_eq!(result, Some(false));
+        assert_eq!(gsettings_calls.get(), 0);
     }
 
     #[test]

@@ -153,6 +153,13 @@ fn parse_conf_bool(value: &str) -> Option<bool> {
     }
 }
 
+fn strip_conf_comment(line: &str) -> &str {
+    match line.find('#') {
+        Some(index) => line[..index].trim(),
+        None => line.trim(),
+    }
+}
+
 /// Whether the resolved appearance is light for `mode` and the desktop's
 /// current preference. Unknown system state falls back to dark.
 pub fn mode_is_light(mode: &str, system_light: Option<bool>) -> bool {
@@ -418,9 +425,26 @@ impl Config {
     /// on top of the current values. Unknown options and invalid values are
     /// ignored, matching the JSON loader.
     pub fn apply_conf(&mut self, raw: &str, presets: &PresetFile) {
+        // An explicit `mode` anywhere in the file wins over the legacy
+        // `theme *-light` shorthand regardless of line order.
+        let explicit_mode = raw.lines().any(|line| {
+            let line = strip_conf_comment(line);
+            if line.is_empty() {
+                return false;
+            }
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let key = parts
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .replace('-', "_");
+            let value = parts.next().unwrap_or("").trim();
+            let value = value.strip_prefix('=').map(str::trim).unwrap_or(value);
+            key == "mode" && is_valid_mode(value)
+        });
         for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = strip_conf_comment(line);
+            if line.is_empty() {
                 continue;
             }
             let mut parts = line.splitn(2, char::is_whitespace);
@@ -435,7 +459,7 @@ impl Config {
                     let base = value.strip_suffix("-light").unwrap_or(value);
                     if COLOR_THEMES.contains(&base) {
                         self.theme = base.to_string();
-                        if value.ends_with("-light") {
+                        if value.ends_with("-light") && !explicit_mode {
                             self.mode = "light".to_string();
                         }
                     }
@@ -935,5 +959,30 @@ mod tests {
         assert_eq!(defaults.opacity, 1.0);
         assert_eq!(defaults.font_size, 10.0);
         assert_eq!(defaults.mode, p.defaults.mode);
+    }
+
+    #[test]
+    fn conf_strips_inline_comments_and_preserves_explicit_mode() {
+        let p = presets();
+        let mut cfg = Config::defaults(&p);
+        cfg.apply_conf(
+            "opacity 0.72 # dimmed\ntheme rose-light # legacy shorthand\nmode dark # explicit\n",
+            &p,
+        );
+        assert!((cfg.opacity - 0.72).abs() < 1e-6);
+        assert_eq!(cfg.theme, "rose");
+        assert_eq!(cfg.mode, "dark");
+
+        // Explicit mode before the legacy light theme is not clobbered either.
+        let mut ordered = Config::defaults(&p);
+        ordered.apply_conf("mode dark\ntheme teal-light\n", &p);
+        assert_eq!(ordered.theme, "teal");
+        assert_eq!(ordered.mode, "dark");
+
+        // Without an explicit mode the shorthand still selects light mode.
+        let mut shorthand = Config::defaults(&p);
+        shorthand.apply_conf("theme teal-light # comment\n", &p);
+        assert_eq!(shorthand.theme, "teal");
+        assert_eq!(shorthand.mode, "light");
     }
 }
