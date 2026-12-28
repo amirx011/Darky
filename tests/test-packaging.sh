@@ -378,7 +378,7 @@ today = datetime.date.today().isoformat()
 assert (r / "VERSION").read_text().strip() == v
 for crate in ["darky-app", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
     assert re.search(r"(?m)^version = \"9[.]8[.]7\"", (r / "crates" / crate / "Cargo.toml").read_text()), crate
-for crate, deps in [("darky-app", ["darky-core", "darky-term", "darky-render"]), ("darky-render", ["darky-term"])]:
+for crate, deps in [("darky-app", ["darky-core", "darky-term", "darky-render"]), ("darky-render", ["darky-term"]), ("darky-legacy", ["darky-render"])]:
     toml = (r / "crates" / crate / "Cargo.toml").read_text()
     for dep in deps:
         assert re.search(r"^" + dep + r' = \{ path = "\.\./' + dep + r'", version = "9[.]8[.]7" \}$', toml, re.M), (crate, dep)

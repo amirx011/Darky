@@ -52,7 +52,11 @@ for rel in [
 ]:
     sub(rel, r'^version\s*=\s*"[^"]+"', f'version = "{new}"', count=1)
 
-for rel in ["crates/darky-app/Cargo.toml", "crates/darky-render/Cargo.toml"]:
+for rel in [
+    "crates/darky-app/Cargo.toml",
+    "crates/darky-render/Cargo.toml",
+    "crates/darky-legacy/Cargo.toml",
+]:
     sub(
         rel,
         r'(darky-(?:core|term|render)\s*=\s*\{[^}]*version\s*=\s*")[^"]+(")',
