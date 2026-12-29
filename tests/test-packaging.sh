@@ -158,7 +158,7 @@ HOME="" bash "$ROOT/packaging/portable/install.sh" >/dev/null 2>&1 || EMPTY_RC=$
 ck "portable installer rejects empty or relative HOME" '[[ $REL_RC -ne 0 && $EMPTY_RC -ne 0 ]]'
 ck "build/install scripts target native binary only" 'grep -q "target/release/darky" "$ROOT/scripts/install.sh" && grep -q "cargo build --release --locked -p darky" "$ROOT/scripts/install.sh" && ! grep -q "webkit\|Tauri\|npm\|src-tauri" "$ROOT/scripts/install.sh"'
 ck "bump-version script is valid shell" 'bash -n "$ROOT/scripts/bump-version.sh" && grep -q "packaging/arch/PKGBUILD" "$ROOT/scripts/bump-version.sh" && grep -q "VERSION" "$ROOT/scripts/bump-version.sh"'
-ck "workflow files test native Rust app and publish releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/tests.yml" && grep -q "target/release/darky" "$ROOT/.github/workflows/tests.yml" && ! grep -q "npm\|tauri\|webkit2gtk" "$ROOT/.github/workflows/tests.yml" "$ROOT/.github/workflows/release.yml"'
+ck "workflow files test native Rust app and publish releases" 'grep -q "packaging/build-packages.sh" "$ROOT/.github/workflows/release.yml" && grep -q "contents: write" "$ROOT/.github/workflows/release.yml" && grep -q "uses: ./.github/workflows/ci.yml" "$ROOT/.github/workflows/release.yml" && grep -q "cargo test --workspace" "$ROOT/.github/workflows/ci.yml" && grep -q "target/release/darky" "$ROOT/.github/workflows/tests.yml" && ! grep -q "npm\|tauri\|webkit2gtk" "$ROOT/.github/workflows/tests.yml" "$ROOT/.github/workflows/release.yml"'
 
 
 # ── new distro packaging definitions ──────────
@@ -529,15 +529,16 @@ check_workflows() {
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 tests = (root / ".github/workflows/tests.yml").read_text()
+ci = (root / ".github/workflows/ci.yml").read_text()
 release = (root / ".github/workflows/release.yml").read_text()
 
 assert "python3 -m py_compile packaging/package-writers.py scripts/gen-icons.py tests/validate_packages.py" in tests
-assert "EmbarkStudios/cargo-deny-action@v2" in tests
-assert "command: check licenses bans sources" in tests
+assert re.search(r"EmbarkStudios/cargo-deny-action@[0-9a-f]{40}\b", tests)
+assert "command: check" in tests
 assert "cargo install cargo-deny --locked" not in tests
 assert "cargo build --release --locked -p darky-legacy" in tests
 matrix = tests.split("desktop-terminal-matrix:", 1)[1].split("  distro-containers:", 1)[0]
-assert "dtolnay/rust-toolchain@stable" in matrix and "cargo build --release --locked -p darky-legacy" in matrix
+assert re.search(r"dtolnay/rust-toolchain@[0-9a-f]{40}\b", matrix) and "cargo build --release --locked -p darky-legacy" in matrix
 assert "packaging/alpine/APKBUILD" in tests and "packaging/void/template" in tests
 assert "packaging/gentoo/*.ebuild" in tests
 for tool in ["dpkg-dev", "rpm", "libarchive-tools", "zstd", "file"]:
@@ -564,11 +565,12 @@ for needle in [
     "gcc-aarch64-linux-gnu",
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER",
     "pattern: packages-*", "darky-${version}-1.gpkg.tar",
-    "sha256sum", "Expected 20 release assets",
+    "sha256sum", "Expected 21 release assets",
     "build-essential",
 ]:
     assert needle in release, f"release.yml missing {needle}"
-assert "cargo test --workspace" in release
+assert "uses: ./.github/workflows/ci.yml" in release
+assert "cargo test --workspace" in ci
 assert "packaging/build-packages.sh" in release
 for forbidden in ["webkit2gtk", "npm", "tauri"]:
     assert forbidden not in tests and forbidden not in release

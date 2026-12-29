@@ -2,6 +2,11 @@
 version = 2
 yanked = "deny"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# RUSTSEC-2026-0192: `ttf-parser` 0.25.1 is unmaintained upstream and has no
+# safe upgrade yet. It is pulled in transitively by glyphon/cosmic-text/fontdb
+# (for terminal text shaping) and winit/sctk-adwaita/ab_glyph (window chrome).
+# Track upstream migration to `skrifa`; remove this ignore once available.
+ignore = ["RUSTSEC-2026-0192"]
 
 [licenses]
 # Only permissive licences are allowed for dependencies. Dependencies that
