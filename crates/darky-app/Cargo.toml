@@ -25,7 +25,7 @@ darky-core = { path = "../darky-core", version = "0.5.0" }
 darky-term = { path = "../darky-term", version = "0.5.0" }
 darky-render = { path = "../darky-render", version = "0.5.0" }
 winit = "=0.31.0-beta.5"
-wgpu = "31"
+wgpu = "30"
 pollster = "1.0"
 png = "0.18"
 resvg = { version = "0.51", default-features = false }

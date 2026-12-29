@@ -1,0 +1,5 @@
+[advisories]
+# RUSTSEC-2026-0192: ttf-parser is unmaintained upstream with no safe upgrade
+# yet (transitive via glyphon/cosmic-text/fontdb and winit/ab_glyph). See
+# deny.toml for details; remove once dependencies migrate to skrifa.
+ignore = ["RUSTSEC-2026-0192"]
