@@ -76,7 +76,7 @@ advance than one monospace cell. Right-to-left scripts get their own run so
 cosmic-text applies bidi ordering.
 
 Buffer uploads use `bytemuck::cast_slice` on `#[repr(C)]` POD structs; there is
-no `unsafe` transmute left in the renderer.
+no `unsafe` transmute in the renderer.
 
 ## Terminal cell metrics and queries
 
@@ -199,27 +199,3 @@ resulting change is persisted with the debounced config writer.
 - **Unsafe paste guard** checks clipboard text on paste when bracketed paste is
   off; multi-line text or dangerous commands open a move-blocking confirmation
   modal instead of sending input.
-
-## Roadmap
-
-P0 (done): security and correctness fixes, colour pipeline, pixel snapping,
-safety without `unsafe`, per-cell glyph placement, IME preedit and cursor area,
-hyperlink interaction, word/line selection on absolute lines.
-
-P1 (done): persistent growable instance/vertex buffers, shaped-line text cache
-keyed by content, inline below-text placements, real XTGETTCAP replies, DECSLRM
-margins, config hot reload, OSC 133 prompt navigation and output selection.
-
-P2 (done): scrollback search, split panes, OSC 8 + auto URL click, command
-palette, font zoom, drag and drop, unsafe paste guard, configurable keybindings.
-
-P3 (next): `darky-layout` (node tree, flex-like + absolute + scroll) and
-porting `ui.rs` off hand-written coordinates.
-
-P4: layers, shadows, gradients, background blur, transitions.
-
-P5: rounded clips, width reflow.
-
-Until then the renderer keeps the explicit layer order: terminal quads and
-below-images, terminal text, images, UI quads and UI text, window outline,
-with clip rectangles computed by the UI.

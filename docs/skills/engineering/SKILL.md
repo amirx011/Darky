@@ -1,7 +1,7 @@
 ---
-name: darky-terminal-engineering
+name: darky-engineering
 description: >
-  Engineering contract, architecture map and verification checklist for Darky.
+  Engineering contract, architecture map, security rules and verification checklist for Darky.
 metadata:
   project: Darky
   version: 0.5.1
@@ -24,6 +24,15 @@ Darky is a standalone, native Linux terminal emulator in Rust: `winit` UI, `wgpu
 - **Tests never touch a real `$HOME`:** use throwaway homes and fake binaries.
 - **Release discipline:** versions change only through `scripts/bump-version.sh`; keep manifests, lockfile and packaging metadata in sync. Releases run only on `v*` tags or `workflow_dispatch`; never overwrite an existing release.
 
+## Security and supply chain
+- `#![forbid(unsafe_code)]` applies to `darky-term`, `darky-render`, `darky-app` and `darky-legacy`. First-party `unsafe` is confined to the validated `libc::kill` calls in `crates/darky-core/src/pty.rs`; do not add another site without a safety comment, review and tests.
+- Terminal parsing bounds OSC/DCS/APC payloads, response buffers stay atomic, and inline-graphics chunks/placements/images are clamped. Keep the deterministic in-suite fuzz/property suites green and the four `fuzz/` targets (`term_parser`, `config_parsers`, `png_and_graphics`, `uri_and_osc7`) compiling.
+- Opens only `http`, `https` and `mailto` URLs; `file:` URLs are handled only as explicit DND/OSC file paths and auto-URL highlighting ignores `file:`. Search/palette input is capped (`512`/`256` chars) and regex search is capped by size (`256 KiB`) and result count (`500`); clearing scrollback invalidates cached search matches.
+- OSCs strip control characters and bound titles (`256` chars) and live hyperlinks (`4096`). Config rejects control characters in `shell`, `fontFamily` and keybindings, treats `#` as a comment only at line start or after whitespace, and theme/subdirectory path segments must not escape their root; CSS colour parsing requires a property boundary.
+- PTY writes are nonblocking and bounded (`8 MiB` pending bytes); PTY close reaps the child without zombies, and ignores invalid PIDs. The app wakes the UI before waiting on PTY backpressure and aborts the wait on shutdown.
+- Legacy downloaders pin release URLs and SHA-256 checksums, stage archives in private directories, validate archive contents and match watcher processes by exact arguments. Never run installer/uninstaller checks against a real `$HOME`.
+- CI gates formatting, Clippy, workspace tests, headless shell/packaging tests, Python/shell syntax, `cargo audit`, `cargo deny`, CodeQL, Scorecard and dependency review. Actions are pinned to full commit SHAs. Releases are gated by CI, verify ELF hardening (PIE, non-exec stack, RELRO, no RPATH/RUNPATH, stripped), and generate deterministic CycloneDX SBOMs and provenance attestations.
+
 ## Architecture and data flow
 ```text
 input (keyboard/IME/mouse/DnD) -> darky-app -> darky-core::pty -> shell
@@ -38,6 +47,21 @@ darky-app::draw -> Scene -> darky-render::Renderer -> offscreen target -> window
 
 ## Coordinate model and invariants
 `absolute_row(view_row) = scrolled_lines - scroll_offset + view_row`. Anything tied to OSC 133, inline graphics placements, search or selection is stored in absolute rows and rebased/pruned on ED3 or scrollback trim. Resize pullback must adjust markers and placements together. Never store selection relative to the visible window. Config writes stay atomic and `darky.conf` stays in sync.
+
+## Renderer and UI invariants
+- `sdf_round_box` is negative inside the quad (watch `mix` order in `QUAD_WGSL`); keep `Globals` identical across shaders and support both `PreMultiplied` and `PostMultiplied` alpha.
+- Sync `theme` and `mode` across `darky-render`, `darky-app` and `darky-legacy` (`config.json` and `darky.conf`).
+- Keep modals/palettes/tooltips above `ui_texts` and suppress background hover while a modal is open.
+- Keep `physical_base_char` fallback for `Ctrl`/`Alt` on non-Latin layouts; merge only short same-style RTL spaces (never tabular gaps); keep background appearance polls lazy when `mode != "system"`; never pad trimmed scrollback lines on resize.
+- Assert actual behaviour, geometry or math (headless layout, `naga`, unit tests) rather than source-string matching in new tests.
+
+## Regression-sensitive edge cases
+- Escape replies are emitted atomically: never write partial response bytes when the response buffer lacks capacity.
+- Rejected or aborted inline-graphics chunks clear pending chunk state before replying.
+- Wide-cell overwrite cleanup uses full-row bounds even at DECSLRM margins, leaving no orphan heads/spacers.
+- Alt-screen placements scroll/shift and become hidden when scrolled off; resize adjusts primary `saved_cursor` with scrollback movement; `ECH` clamps to the active margins; `ED 3` rebases and prunes anchors.
+- PTY readers wake the UI before handling backpressure and exit on shutdown; surface setup handles empty format/present-mode lists without indexing.
+- DECALN (`ESC # 8`) fills the active screen with `E` and resets margins/origin mode; oversized IL/DL clear the region instead of underflowing.
 
 ## Build and verify
 ```bash
@@ -67,4 +91,4 @@ bash -n tests/*.sh
 | PTY/config | `crates/darky-core/src/{pty,config}.rs` |
 | Legacy installer | `crates/darky-legacy/src/`, `legacy/` |
 | Packaging/release | `packaging/`, `scripts/bump-version.sh`, `.github/workflows/` |
-| Headless tests | `tests/`, `docs/DARKY-SKILL.md` (this contract) |
+| Headless tests | `tests/`, `docs/skills/engineering/SKILL.md` (this contract) |

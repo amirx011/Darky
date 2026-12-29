@@ -104,8 +104,8 @@ if not re.search(r'<release\b[^>]*\bversion="' + re.escape(new) + r'"', meta):
     )
     write(meta_rel, meta[: match.start()] + block + meta[match.start() :])
 
-sub("docs/DARKY-SKILL.md", r'^(\s*version:\s*).*$', rf'\g<1>{new}', count=1)
-sub("docs/DARKY-SKILL.md", r'^(\s*updated:\s*).*$', rf'\g<1>{today}', count=1)
+sub("docs/skills/engineering/SKILL.md", r'^(\s*version:\s*).*$', rf'\g<1>{new}', count=1)
+sub("docs/skills/engineering/SKILL.md", r'^(\s*updated:\s*).*$', rf'\g<1>{today}', count=1)
 
 gentoo_dir = root / "packaging/gentoo"
 ebuilds = sorted(gentoo_dir.glob("darky-*.ebuild"))

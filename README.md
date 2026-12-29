@@ -134,7 +134,7 @@ formats with `--only deb,rpm`).
 Five crates: `darky-app` (UI, panes, overlays), `darky-term` (VT emulator),
 `darky-render` (wgpu/glyphon renderer/themes), `darky-core` (PTY/config) and
 `darky-legacy` (theme installer). Deeper docs: [`DESIGN.md`](DESIGN.md),
-[`docs/DARKY-SKILL.md`](docs/DARKY-SKILL.md), [`RELEASE_NOTES.md`](RELEASE_NOTES.md).
+[`docs/skills/engineering/SKILL.md`](docs/skills/engineering/SKILL.md), [`RELEASE_NOTES.md`](RELEASE_NOTES.md).
 
 ### Legacy Theme Stack
 

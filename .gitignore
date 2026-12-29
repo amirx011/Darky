@@ -1,7 +1,5 @@
-# ── Internal notes and local QA ─────────────────
-points.md
-HANDOFF.md
-docs/qa/
+# ── Local reports and measurements ─────────────
+/reports/
 
 # ── Local tooling and temporary files ───────────
 .opencode/
@@ -17,7 +15,6 @@ docs/qa/
 
 # ── Rust build output ──────────────────────────
 crates/*/target/
-core/target/
 target/
 
 # ── Packaging artifacts ────────────────────────
@@ -35,10 +32,7 @@ __pycache__/
 *.pyc
 crates/**/Cargo.lock
 
-# ___ Backup_______________________________
-darky-sessions-backup-*.zst
-
-# Fuzzing artifacts
+# ── Fuzzing artifacts ──────────────────────────
 fuzz/corpus/
 fuzz/artifacts/
 fuzz/target/

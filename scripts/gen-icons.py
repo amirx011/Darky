@@ -9,7 +9,6 @@ Requires PySide6 (QtSvg). Run from anywhere:
 
 from pathlib import Path
 import os
-import shutil
 import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -52,8 +51,6 @@ def main() -> int:
     for size in SIZES:
         if not rasterize(renderer, size, out_dir / f"{size}x{size}.png"):
             return 1
-    shutil.copyfile(out_dir / "512x512.png", out_dir / "icon-512.png")
-    print("wrote assets/icons/icon-512.png")
     mark_source = ROOT / "assets" / "mark-glyph.svg"
     if not mark_source.is_file():
         print(f"missing {mark_source}", file=sys.stderr)

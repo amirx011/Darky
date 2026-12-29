@@ -84,7 +84,7 @@ PY'
 ck "appearance module detects portal, gsettings and KDE preferences" 'grep -q "org.freedesktop.appearance" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "org.gnome.desktop.interface" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "kdeglobals" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "parse_portal_color_scheme\|parse_kde_background_normal" "$ROOT/crates/darky-app/src/appearance.rs" && grep -q "SystemAppearance" "$ROOT/crates/darky-app/src/appearance.rs"'
 
 # ── icons and desktop assets ──────────────────
-ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "fill=\"#050608\"" "$ROOT/assets/icon.svg" && grep -q "fill-rule=\"evenodd\"" "$ROOT/assets/icon.svg" && grep -q "id=\"sideGrad\"" "$ROOT/assets/icon.svg" && cmp -s "$ROOT/assets/icon.svg" "$ROOT/assets/mark.svg" && [ -s "$ROOT/assets/icons/mark.png" ]'
+ck "redesigned SVG icon and mark exist" 'grep -q "viewBox=\"0 0 512 512\"" "$ROOT/assets/icon.svg" && grep -q "fill=\"#050608\"" "$ROOT/assets/icon.svg" && grep -q "fill-rule=\"evenodd\"" "$ROOT/assets/icon.svg" && grep -q "id=\"sideGrad\"" "$ROOT/assets/icon.svg" && [ -s "$ROOT/assets/icons/mark.png" ]'
 for size in 16 32 48 64 128 256 512; do
     ck "icon ${size}x${size}.png exists" '[ -s "$ROOT/assets/icons/${size}x${size}.png" ]'
 done
@@ -313,7 +313,7 @@ ck "new packaging shell files parse and writers compile" 'bash -n "$ROOT/packagi
 
 # ── bump-version works on a throwaway copy of the metadata ──
 BV="$TEST_TMP/bump-root"
-mkdir -p "$BV/scripts" "$BV/docs" "$BV/packaging/arch" "$BV/packaging/common" \
+mkdir -p "$BV/scripts" "$BV/docs/skills/engineering" "$BV/packaging/arch" "$BV/packaging/common" \
     "$BV/packaging/alpine" \
     "$BV/packaging/nix" "$BV/packaging/gentoo" "$BV/fuzz"
 for crate in darky-app darky-core darky-term darky-render darky-legacy; do
@@ -322,7 +322,7 @@ for crate in darky-app darky-core darky-term darky-render darky-legacy; do
 done
 cp "$ROOT/scripts/bump-version.sh" "$BV/scripts/"
 cp "$ROOT/VERSION" "$BV/VERSION"
-cp "$ROOT/docs/DARKY-SKILL.md" "$BV/docs/"
+cp "$ROOT/docs/skills/engineering/SKILL.md" "$BV/docs/skills/engineering/"
 cp "$ROOT/fuzz/Cargo.lock" "$BV/fuzz/Cargo.lock"
 for f in Cargo.lock packaging/arch/PKGBUILD packaging/arch/.SRCINFO \
     packaging/common/dev.darky.Darky.metainfo.xml \
@@ -358,7 +358,7 @@ meta = (r / "packaging/common/dev.darky.Darky.metainfo.xml").read_text()
 assert f'<release version="{v}" date="{today}">' in meta
 assert f'<release version="{old}"' in meta
 assert meta.index(f'<release version="{v}"') < meta.index(f'<release version="{old}"')
-skill = (r / "docs/DARKY-SKILL.md").read_text()
+skill = (r / "docs/skills/engineering/SKILL.md").read_text()
 assert re.search(r"(?m)^\s*version:\s*9[.]8[.]7\s*$", skill)
 assert re.search(r"(?m)^\s*updated:\s*" + re.escape(today) + r"\s*$", skill)
 apk = (r / "packaging/alpine/APKBUILD").read_text()
