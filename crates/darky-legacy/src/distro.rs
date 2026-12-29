@@ -144,7 +144,7 @@ fn debian_family_id(id: &str) -> bool {
 
 /// Detect the system's package manager from `DARKY_OS_RELEASE` or
 /// `/etc/os-release`. Returns `pacman`, `dnf`, `apt`, `zypper`, `apk`,
-/// `xbps`, `emerge`, `eopkg` or `nix`, or the shell-compatible error message.
+/// `emerge` or `nix`, or the shell-compatible error message.
 pub fn detect_distro() -> Result<String, String> {
     let osr =
         app::env_nonempty("DARKY_OS_RELEASE").unwrap_or_else(|| "/etc/os-release".to_string());
@@ -240,15 +240,6 @@ pub fn detect_distro() -> Result<String, String> {
         return finish("apk");
     }
 
-    // ── Void Linux ──
-    if id == "void" || like.contains("void") {
-        if !app::cmd_exists("xbps-install") {
-            return Err("Void Linux detected but 'xbps-install' was not found.".into());
-        }
-        app::info(&format!("Detected distro: Void Linux ({pretty})"));
-        return finish("xbps");
-    }
-
     // ── Gentoo / Funtoo ──
     if id == "gentoo" || id == "funtoo" || like.contains("gentoo") {
         if !app::cmd_exists("emerge") {
@@ -256,15 +247,6 @@ pub fn detect_distro() -> Result<String, String> {
         }
         app::info(&format!("Detected distro: Gentoo-based ({pretty})"));
         return finish("emerge");
-    }
-
-    // ── Solus ──
-    if id == "solus" || like.contains("solus") {
-        if !app::cmd_exists("eopkg") {
-            return Err("Solus detected but 'eopkg' was not found.".into());
-        }
-        app::info(&format!("Detected distro: Solus ({pretty})"));
-        return finish("eopkg");
     }
 
     let label = if pretty.is_empty() { id } else { pretty };
@@ -323,9 +305,7 @@ pub fn font_package_name(manager: &str) -> String {
         "dnf" => "jetbrains-mono-fonts-all",
         "zypper" => "jetbrains-mono-fonts",
         "apk" => "font-jetbrains-mono",
-        "xbps" => "font-jetbrains-mono",
         "emerge" => "media-fonts/jetbrains-mono",
-        "eopkg" => "font-jetbrains-mono-ttf",
         _ => "",
     }
     .to_string()
@@ -491,17 +471,6 @@ pub fn install_pkg_silent(manager: &str, pkg: &str) -> bool {
                 return true;
             }
         }
-        "xbps" => {
-            if app::run_status("sudo", &["xbps-install", "-y", p]) {
-                app::success(&format!("{pkg} installed."));
-                return true;
-            }
-            app::warn(&format!("Could not install {pkg}. Syncing repositories..."));
-            if app::run_status("sudo", &["xbps-install", "-Sy", "-y", p]) {
-                app::success(&format!("{pkg} installed."));
-                return true;
-            }
-        }
         "emerge" => {
             if app::run_status("sudo", &["emerge", "--noreplace", "--quiet", p]) {
                 app::success(&format!("{pkg} installed."));
@@ -514,20 +483,6 @@ pub fn install_pkg_silent(manager: &str, pkg: &str) -> bool {
                 let _ = app::run_status("sudo", &["emerge", "--sync", "--quiet"]);
             }
             if app::run_status("sudo", &["emerge", "--noreplace", "--quiet", p]) {
-                app::success(&format!("{pkg} installed."));
-                return true;
-            }
-        }
-        "eopkg" => {
-            if app::run_status("sudo", &["eopkg", "install", "-y", p]) {
-                app::success(&format!("{pkg} installed."));
-                return true;
-            }
-            app::warn(&format!(
-                "Could not install {pkg}. Refreshing Solus repositories..."
-            ));
-            let _ = app::run_quiet("sudo", &["eopkg", "update-repo", "-y"]);
-            if app::run_status("sudo", &["eopkg", "install", "-y", p]) {
                 app::success(&format!("{pkg} installed."));
                 return true;
             }
@@ -644,37 +599,6 @@ pub fn uninstall_pkg_name(manager: &str, pkg: &str) -> String {
     pkg.to_string()
 }
 
-/// `xbps-query -l` lines look like `ii  pkg-1.2.3_1  description`. Strip
-/// the `-version_revision` suffix (a package name can contain `-`).
-fn xbps_package_name(spec: &str) -> &str {
-    match spec.rsplit_once('-') {
-        Some((name, version))
-            if !name.is_empty()
-                && version
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_digit())
-                    .unwrap_or(false) =>
-        {
-            name
-        }
-        _ => spec,
-    }
-}
-
-fn xbps_lists_installed(output: &str, pkg: &str) -> bool {
-    output.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("ii") {
-            return false;
-        }
-        fields
-            .next()
-            .map(|spec| xbps_package_name(spec) == pkg)
-            .unwrap_or(false)
-    })
-}
-
 /// Check whether a package is installed using the distro's query tool.
 pub fn pkg_installed(manager: &str, pkg: &str) -> bool {
     let pkg = uninstall_pkg_name(manager, pkg);
@@ -692,12 +616,6 @@ pub fn pkg_installed(manager: &str, pkg: &str) -> bool {
         }
         "zypper" => app::run_quiet("rpm", &["-q", p]),
         "apk" => app::run_quiet("apk", &["info", "-e", p]),
-        "xbps" => {
-            let Some(out) = app::output("xbps-query", &["-l"]) else {
-                return false;
-            };
-            xbps_lists_installed(&String::from_utf8_lossy(&out.stdout), p)
-        }
         "emerge" => {
             if Path::new("/var/db/pkg").join(&pkg).is_dir() {
                 return true;
@@ -711,17 +629,6 @@ pub fn pkg_installed(manager: &str, pkg: &str) -> bool {
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .any(|line| line == p)
-        }
-        "eopkg" => {
-            let Some(out) = app::output("eopkg", &["list-installed"]) else {
-                return false;
-            };
-            String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                line.split_whitespace()
-                    .next()
-                    .map(|name| name == p)
-                    .unwrap_or(false)
-            })
         }
         // NixOS: packages come from configuration.nix; nothing to query.
         "nix" => false,
@@ -742,9 +649,7 @@ pub fn remove_pkg(manager: &str, pkg: &str) -> bool {
         "apt" => app::run_status("sudo", &["apt", "remove", "-y", p]),
         "zypper" => app::run_status("sudo", &["zypper", "--non-interactive", "remove", p]),
         "apk" => app::run_status("sudo", &["apk", "del", p]),
-        "xbps" => app::run_status("sudo", &["xbps-remove", "-y", p]),
         "emerge" => app::run_status("sudo", &["emerge", "--unmerge", p]),
-        "eopkg" => app::run_status("sudo", &["eopkg", "remove", "-y", p]),
         "nix" => false,
         _ => false,
     }

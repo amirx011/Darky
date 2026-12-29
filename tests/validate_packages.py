@@ -3,29 +3,23 @@
 import argparse
 import hashlib
 import io
-import lzma
 import os
-import plistlib
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tarfile
-import zipfile
 import zlib
-import xml.etree.ElementTree as ET
 
-ALL_FORMATS = ["deb", "rpm", "arch", "appimage", "tarball", "apk", "xbps", "ebuild", "eopkg", "nix"]
+ALL_FORMATS = ["deb", "rpm", "arch", "appimage", "tarball", "apk", "ebuild", "nix"]
 ALIASES = {"gpkg": "ebuild", "nar": "nix"}
 
 ARCH = {
     "x86_64": dict(deb="amd64", rpm="x86_64", arch="x86_64", appimage="x86_64",
-                   apk="x86_64", xbps="x86_64", eopkg="x86_64", nix="x86_64-linux",
-                   gpkg="amd64"),
+                   apk="x86_64", nix="x86_64-linux", gpkg="amd64"),
     "aarch64": dict(deb="arm64", rpm="aarch64", arch="aarch64", appimage="aarch64",
-                    apk="aarch64", xbps="aarch64", eopkg="aarch64", nix="aarch64-linux",
-                    gpkg="arm64"),
+                    apk="aarch64", nix="aarch64-linux", gpkg="arm64"),
 }
 
 CORE_PATHS = [
@@ -55,9 +49,7 @@ def expected_names(version, arch, formats):
         "appimage": f"Darky-{version}-{a['appimage']}.AppImage",
         "tarball": f"darky-{version}-linux-{arch}.tar.gz",
         "apk": f"darky-{version}-r0.{a['apk']}.apk",
-        "xbps": f"darky-{version}_1.{a['xbps']}.xbps",
         "ebuild": f"darky-{version}-1.gpkg.tar",
-        "eopkg": f"darky-{version}-1-1-{a['eopkg']}.eopkg",
         "nix": f"darky-{version}-{a['nix']}.nar",
     }
     return {fmt: names[fmt] for fmt in formats}
@@ -236,74 +228,6 @@ def check_apk(path, version, arch):
 
 def zstd_decompress(path):
     return run(["zstd", "-dc", path]).stdout
-
-
-def check_xbps(path, version, arch):
-    raw = zstd_decompress(path)
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
-        names = tf.getnames()
-        for name in ["./props.plist", "./files.plist"] + ["./" + p for p in CORE_PATHS]:
-            if name not in names:
-                fail(f"xbps missing {name}")
-        props = plistlib.loads(tf.extractfile("./props.plist").read())
-        files = plistlib.loads(tf.extractfile("./files.plist").read())
-        binary = tf.extractfile("./usr/bin/darky").read()
-    if props.get("pkgname") != "darky":
-        fail("xbps pkgname")
-    if props.get("version") != f"{version}_1" or props.get("pkgver") != f"darky-{version}_1":
-        fail("xbps version")
-    if props.get("architecture") != ARCH[arch]["xbps"]:
-        fail(f"xbps architecture: {props.get('architecture')}")
-    deps = props.get("run_depends", [])
-    if "libwayland-client>=0" not in deps or "vulkan-loader>=0" not in deps:
-        fail("xbps run_depends")
-    if not all(re.fullmatch(r"[A-Za-z0-9_+.-]+>=0", d) for d in deps):
-        fail(f"xbps unversioned run_depends: {deps}")
-    entries = {item["file"]: item for item in files.get("files", [])}
-    if "/usr/bin/darky" not in entries:
-        fail("xbps files.plist missing /usr/bin/darky")
-    if entries["/usr/bin/darky"]["sha256"] != hashlib.sha256(binary).hexdigest():
-        fail("xbps files.plist sha256 mismatch")
-    if "/usr/bin" not in [d["file"] for d in files.get("dirs", [])]:
-        fail("xbps files.plist dirs missing /usr/bin")
-
-
-def check_eopkg(path, version, arch):
-    with zipfile.ZipFile(path) as zf:
-        names = sorted(zf.namelist())
-        if names != ["files.xml", "install.tar.xz", "metadata.xml"]:
-            fail(f"eopkg members: {names}")
-        meta = ET.fromstring(zf.read("metadata.xml"))
-        files_xml = ET.fromstring(zf.read("files.xml"))
-        install_xz = zf.read("install.tar.xz")
-    pkg = meta.find("Package")
-    if pkg.findtext("Name") != "darky":
-        fail("eopkg name")
-    if pkg.findtext("Architecture") != ARCH[arch]["eopkg"]:
-        fail(f"eopkg arch: {pkg.findtext('Architecture')}")
-    if pkg.findtext("PartOf") != "system.utils":
-        fail(f"eopkg PartOf: {pkg.findtext('PartOf')}")
-    if pkg.findtext("History/Update/Version") != version:
-        fail("eopkg version")
-    update = pkg.find("History/Update")
-    if update is None or update.get("release") != "1":
-        fail("eopkg update release")
-    dep_els = pkg.findall("RuntimeDependencies/Dependency")
-    if any(el.get("release") is not None for el in dep_els):
-        fail("eopkg RuntimeDependencies must not pin exact release=")
-    dep_names = {el.text for el in dep_els}
-    if "vulkan-loader" not in dep_names or "vulkan" in dep_names:
-        fail(f"eopkg RuntimeDependencies invalid: {sorted(dep_names)}")
-    paths = {el.findtext("Path") for el in files_xml.findall("File")}
-    for rel in CORE_PATHS:
-        if rel not in paths:
-            fail(f"eopkg files.xml missing {rel}")
-    install_raw = lzma.decompress(install_xz)
-    with tarfile.open(fileobj=io.BytesIO(install_raw), mode="r:") as tf:
-        names = tf.getnames()
-        for rel in CORE_PATHS:
-            if rel not in names:
-                fail(f"eopkg install.tar.xz missing {rel}")
 
 
 def parse_nar(data):
@@ -503,10 +427,6 @@ def main():
         check_appimage(out, version, arch, args.appimage_log)
     if "apk" in formats:
         check_apk(os.path.join(out, names["apk"]), version, arch)
-    if "xbps" in formats:
-        check_xbps(os.path.join(out, names["xbps"]), version, arch)
-    if "eopkg" in formats:
-        check_eopkg(os.path.join(out, names["eopkg"]), version, arch)
     if "ebuild" in formats:
         check_gpkg(os.path.join(out, names["ebuild"]), version, arch)
     if "nix" in formats:

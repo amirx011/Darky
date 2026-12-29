@@ -6,7 +6,7 @@
 #   bash packaging/build-packages.sh --binary ./darky   # reuse an existing binary
 #   bash packaging/build-packages.sh --only deb,rpm     # selected formats
 #
-# Formats: deb, rpm, arch, appimage, tarball, apk, xbps, ebuild, eopkg, nix
+# Formats: deb, rpm, arch, appimage, tarball, apk, ebuild, nix
 # (aliases: gpkg -> ebuild, nar -> nix). Artifacts land in packaging/out/.
 set -euo pipefail
 
@@ -20,7 +20,7 @@ if [ -n "${DARKY_BIN:-}" ]; then
 fi
 SKIP_BUILD=0
 ONLY=""
-ALL_FORMATS="deb,rpm,arch,appimage,tarball,apk,xbps,ebuild,eopkg,nix"
+ALL_FORMATS="deb,rpm,arch,appimage,tarball,apk,ebuild,nix"
 
 usage() {
     cat <<'EOF'
@@ -34,13 +34,11 @@ Usage: bash packaging/build-packages.sh [options]
   --out DIR         Output directory (same as setting DARKY_OUT;
                     default: packaging/out).
   --only LIST       Comma-separated formats to build:
-                    deb, rpm, arch, appimage, tarball, apk, xbps, ebuild,
-                    eopkg, nix (default: all). Aliases: gpkg = ebuild,
-                    nar = nix.
+                    deb, rpm, arch, appimage, tarball, apk, ebuild, nix
+                    (default: all). Aliases: gpkg = ebuild, nar = nix.
 
-The package definitions for Alpine, Void, Gentoo, Solus and Nix use the
-version from VERSION; the script refuses to build if any tracked metadata
-disagrees. AppImage needs host-native appimagetool (PATH, APPIMAGETOOL or
+The package definitions for Alpine, Gentoo and Nix use the version from
+VERSION; the script refuses to build if any tracked metadata disagrees. AppImage needs host-native appimagetool (PATH, APPIMAGETOOL or
 downloaded once into <out>/.tools with a verified SHA256); cross-arch
 AppImages use that native tool with ARCH set to the target architecture.
 Packages that cross-compile from a prebuilt binary can be created with
@@ -162,7 +160,7 @@ for raw_fmt in "${requested[@]}"; do
     fmt="${raw_fmt//[[:space:]]/}"
     [ -n "$fmt" ] || continue
     case "$fmt" in
-        deb|rpm|arch|appimage|tarball|apk|xbps|eopkg) canon="$fmt" ;;
+        deb|rpm|arch|appimage|tarball|apk) canon="$fmt" ;;
         ebuild|gpkg) canon="ebuild" ;;
         nix|nar) canon="nix" ;;
         *)
@@ -222,11 +220,6 @@ for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-lega
 check("packaging/arch/PKGBUILD", find("packaging/arch/PKGBUILD", r"^pkgver=(\S+)$"))
 check("packaging/arch/.SRCINFO", find("packaging/arch/.SRCINFO", r"^\tpkgver = (\S+)$"))
 check("packaging/alpine/APKBUILD", find("packaging/alpine/APKBUILD", r"^pkgver=(\S+)$"))
-check("packaging/void/template", find("packaging/void/template", r"^version=(\S+)$"))
-check(
-    "packaging/solus/package.yml",
-    find("packaging/solus/package.yml", r"^version\s*:\s*([^\s#]+)\s*$"),
-)
 check(
     "packaging/nix/package.nix",
     find("packaging/nix/package.nix", r'^\s*version = "([^"]+)";'),
@@ -507,19 +500,9 @@ if wants apk; then
     run_writer apk "$OUT/darky-${VERSION}-r0.${APK_ARCH}.apk"
 fi
 
-if wants xbps; then
-    log "Building Void XBPS package ($ARCH)"
-    run_writer xbps "$OUT/darky-${VERSION}_1.${ARCH}.xbps"
-fi
-
 if wants ebuild; then
     log "Building Gentoo GPKG package (${ARCH} keywords)"
     run_writer gpkg "$OUT/darky-${VERSION}-1.gpkg.tar"
-fi
-
-if wants eopkg; then
-    log "Building Solus eopkg package ($ARCH)"
-    run_writer eopkg "$OUT/darky-${VERSION}-1-1-${ARCH}.eopkg"
 fi
 
 if wants nix; then

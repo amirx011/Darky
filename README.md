@@ -42,8 +42,8 @@
 
 Prebuilt `x86_64`/`aarch64` packages with `SHA256SUMS` are on
 [GitHub Releases](https://github.com/amirx011/Darky/releases): `.deb`, `.rpm`,
-Arch `.pkg.tar.zst`, Alpine `.apk`, Void `.xbps`, Gentoo `.gpkg.tar`, Solus
-`.eopkg`, Nix `.nar`, AppImage and tarball.
+Arch `.pkg.tar.zst`, Alpine `.apk`, Gentoo `.gpkg.tar`, Nix `.nar`, AppImage
+and tarball.
 
 Or install per-user from source (no root):
 

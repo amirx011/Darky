@@ -1,54 +1,34 @@
-# Darky 0.5.0 — terminal, renderer and installer hardening
+# Darky 0.5.1 — security hardening and package cleanup
 
-Darky 0.5.0 is a native Linux terminal emulator written in Rust with a custom
-`wgpu`/`glyphon` renderer and a full VT emulator. This release focuses on
-terminal and renderer correctness, security hardening, RTL/UI polish and
-reliable packaging.
+Darky 0.5.1 is a native Linux terminal emulator written in Rust with a custom
+`wgpu`/`glyphon` renderer and a full VT emulator. This release hardens the
+terminal, configuration and legacy installers, tightens the supply chain and
+drops the Void Linux (`xbps`) and Solus (`eopkg`) package targets.
 
 ## Highlights
 
-- Fixed quad border anti-aliasing and premultiplied/post-multiplied alpha
-  compositing, and added headless WGSL shader validation tests with `naga`.
-- Corrected VT behaviour across inline graphics, scrollback trimming on
-  resize, cursor margins, mouse-mode isolation, malformed SGR colours,
-  Kitty disambiguate-only `Shift+Space`, and `CSI 3 J` tab selection clearing.
-- Hardened the emulator against hostile escape sequences with bounded
-  OSC/DCS/APC payloads, rejected OSC 52 clipboard reads, opt-in clipboard
-  writes and filtered OSC 8 links. Added security regression suites and
-  fuzz targets for the terminal, inline graphics and config parser.
-- Improved RTL and Persian UI behaviour: same-style RTL phrases stay together
-  without merging tabular gaps, tabs search and paste dialogs mirror correctly,
-  the active tab stays visible, and `Ctrl`/`Alt` use physical keys on
-  non-Latin layouts.
-- Fixed UI layering and layout: tooltips and toasts render on the top overlay
-  layer, background hover is suppressed under modals, dropdowns clamp and
-  scroll inside small viewports, the command palette reserves footer space,
-  IME preedit and underline cursor placement are corrected, and Aurorae
-  sprite windows no longer get a duplicate fallback hover circle.
-- Hardened the legacy installer: Starship archives are verified for checksum,
-  exact regular-file entry and rejection of traversal/symlinks before
-  extraction; user account names and Tilix profile UUIDs are omitted from
-  installer logs; light-theme sync writes an explicit mode to `config.json`
-  and `darky.conf` while preserving unknown keys; NixOS shell guidance uses a
-  username placeholder.
-- Improved process and config reliability: PTY process groups are terminated
-  and reaped with exit-status waiting, config writes remain atomic with
-  unknown-key preservation, and KDE/portal light-preference detection
-  short-circuits correctly.
-- Expanded CI and QA with CodeQL `security-and-quality` analysis, a
-  formatting/Clippy/workspace-test fast gate, `cargo audit` and `cargo deny`
-  supply-chain checks, a nightly Miri/ASan/TSan workflow, shell integration
-  suites, headless UI regression tests and fuzzing targets.
-- Fixed release automation so `scripts/bump-version.sh` also updates the
-  `darky-legacy` dev dependency, keeping manifests, lockfile and packaging
-  metadata in sync for 0.5.0.
+- Hardened terminal and inline-graphics parsing with bounded OSC/DCS/APC
+  payloads, opt-in OSC 52 clipboard writes, filtered OSC 8 links and new
+  escape-sequence, reflow, algorithmic and fuzz regression suites.
+- Hardened PTY lifecycle and search/scrollback limits, preserved config
+  compatibility with atomic unknown-key-safe writes, and tightened the legacy
+  installer's archive verification and log redaction.
+- Updated compatible dependencies (`png 0.18`, `resvg 0.51`, `pollster 1.0`,
+  `base64 0.23`, `libc`) and adapted SVG/png handling; `wgpu`/`naga` remain on
+  `30` for `glyphon 0.12` compatibility.
+- Added CodeQL, Scorecard, Dependabot, dependency-review, `cargo audit`/`cargo
+  deny` supply-chain checks, pinned GitHub Actions, a deterministic CycloneDX
+  SBOM, build provenance attestations and ELF hardening verification.
+- Removed Void Linux `xbps` and Solus `eopkg` packaging, installer dispatch,
+  CI container coverage, test fixtures and documentation references. Release
+  builds now ship eight package formats for `x86_64` and `aarch64`.
 
 ## Release assets
 
 - `x86_64` and `aarch64` builds for Debian `.deb`, Fedora/RHEL/openSUSE
-  `.rpm`, Arch `.pkg.tar.zst`, Alpine `.apk`, Void `.xbps`, Gentoo `.gpkg.tar`,
-  Solus `.eopkg`, Nix `.nar`, AppImage and portable tarball
-- `SHA256SUMS` for every asset
+  `.rpm`, Arch `.pkg.tar.zst`, Alpine `.apk`, Gentoo `.gpkg.tar`, Nix `.nar`,
+  AppImage and portable tarball
+- `SHA256SUMS` for every asset and a CycloneDX `sbom-rust.cdx.json`
 
 ## Requirements
 

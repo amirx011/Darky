@@ -63,13 +63,17 @@ for rel in [
         rf'\g<1>{new}\g<2>',
     )
 
-for package in ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]:
-    sub(
-        "Cargo.lock",
-        rf'(name = "{re.escape(package)}"\nversion = ")[^"]+(")',
-        rf'\g<1>{new}\g<2>',
-        count=1,
-    )
+for lockfile, packages in [
+    ("Cargo.lock", ["darky", "darky-core", "darky-term", "darky-render", "darky-legacy"]),
+    ("fuzz/Cargo.lock", ["darky", "darky-core", "darky-term", "darky-render"]),
+]:
+    for package in packages:
+        sub(
+            lockfile,
+            rf'(name = "{re.escape(package)}"\nversion = ")[^"]+(")',
+            rf'\g<1>{new}\g<2>',
+            count=1,
+        )
 
 sub("packaging/arch/PKGBUILD", r'^pkgver=.*$', f'pkgver={new}', count=1)
 sub("packaging/arch/PKGBUILD", r'/refs/tags/v[^/]+\.tar\.gz', f'/refs/tags/v{new}.tar.gz')
@@ -77,13 +81,6 @@ sub("packaging/arch/.SRCINFO", r'^(\tpkgver = ).*$', rf'\g<1>{new}', count=1)
 sub("packaging/arch/.SRCINFO", r'darky-[^/\s]+\.tar\.gz::', f'darky-{new}.tar.gz::')
 sub("packaging/arch/.SRCINFO", r'/refs/tags/v[^/]+\.tar\.gz', f'/refs/tags/v{new}.tar.gz')
 sub("packaging/alpine/APKBUILD", r'^pkgver=.*$', f'pkgver={new}', count=1)
-sub("packaging/void/template", r'^version=.*$', f'version={new}', count=1)
-sub("packaging/solus/package.yml", r'^version\s*:.*$', f'version    : {new}', count=1)
-sub(
-    "packaging/solus/package.yml",
-    r'/refs/tags/v[^/]+\.tar\.gz',
-    f'/refs/tags/v{new}.tar.gz',
-)
 sub(
     "packaging/nix/package.nix",
     r'^(\s*version\s*=\s*)"[^"]+"',
@@ -133,7 +130,6 @@ if old_ebuild != new_ebuild:
 print(f"Updated Darky version metadata to {new}")
 print(
     "Reminder: refresh source checksums in packaging/alpine/APKBUILD, "
-    "packaging/void/template, packaging/solus/package.yml, "
     "packaging/arch/PKGBUILD and packaging/arch/.SRCINFO once the new "
     "tag archive exists."
 )

@@ -892,8 +892,6 @@ pub fn manager_from_os_release(text: &str) -> Option<&'static str> {
             }
             "alpine" => Some("apk"),
             "gentoo" | "funtoo" => Some("emerge"),
-            "void" => Some("xbps-install"),
-            "solus" => Some("eopkg"),
             _ => None,
         };
         if manager.is_some() {
@@ -914,8 +912,6 @@ pub fn package_install_args(manager: &str, shell: &str) -> Option<Vec<String>> {
         "zypper" => &["--non-interactive", "install", shell],
         "apk" => &["add", shell],
         "emerge" => &[shell],
-        "xbps-install" => &["-y", shell],
-        "eopkg" => &["install", "-y", shell],
         _ => return None,
     };
     Some(args.iter().map(|arg| arg.to_string()).collect())
@@ -930,18 +926,9 @@ fn detect_manager() -> Option<&'static str> {
     if let Some(manager) = manager_from_os_release(&os_release) {
         return Some(manager);
     }
-    [
-        "dnf",
-        "apt-get",
-        "pacman",
-        "zypper",
-        "apk",
-        "emerge",
-        "xbps-install",
-        "eopkg",
-    ]
-    .into_iter()
-    .find(|manager| find_in_env(manager).is_some())
+    ["dnf", "apt-get", "pacman", "zypper", "apk", "emerge"]
+        .into_iter()
+        .find(|manager| find_in_env(manager).is_some())
 }
 
 fn is_root() -> bool {

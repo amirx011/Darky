@@ -24,7 +24,7 @@ jobs:
             packaging/build-packages.sh packaging/portable/install.sh \
             packaging/debian/postinst packaging/debian/postrm \
             packaging/arch/PKGBUILD \
-            packaging/alpine/APKBUILD packaging/void/template \
+            packaging/alpine/APKBUILD \
             packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
       - name: Python packaging writer syntax check
@@ -39,7 +39,7 @@ jobs:
           shellcheck -S error -x -f gcc \
             packaging/debian/postinst packaging/debian/postrm \
             packaging/arch/PKGBUILD \
-            packaging/alpine/APKBUILD packaging/void/template \
+            packaging/alpine/APKBUILD \
             packaging/gentoo/*.ebuild \
             tests/*.sh tests/fakebin/*
 
@@ -160,18 +160,10 @@ jobs:
             image: alpine:3.20
             prep: apk add --no-cache bash coreutils gawk sed grep
             expect_pm: apk
-          - name: Void Linux
-            image: ghcr.io/void-linux/void-glibc-full:latest
-            prep: xbps-install -Sy bash coreutils gawk sed grep
-            expect_pm: xbps
           - name: Gentoo Linux
             image: gentoo/stage3:latest
             prep: "true"
             expect_pm: emerge
-          - name: Solus
-            image: silkeh/solus:base
-            prep: eopkg install -y bash coreutils gawk grep sed || true
-            expect_pm: eopkg
           - name: NixOS
             image: nixos/nix:latest
             prep: >-

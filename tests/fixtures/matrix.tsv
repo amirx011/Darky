@@ -9,7 +9,5 @@ opensuse	opensuse	zypper	zypper --non-interactive install --auto-agree-with-lice
 sles	sles	zypper	zypper --non-interactive install --auto-agree-with-licenses fastfetch
 alpine	alpine	apk	apk add fastfetch
 postmarketos	postmarketos	apk	apk add fastfetch
-void	void	xbps	xbps-install -y fastfetch
 gentoo	gentoo	emerge	emerge --noreplace --quiet app-misc/fastfetch
 funtoo	funtoo	emerge	emerge --noreplace --quiet app-misc/fastfetch
-solus	solus	eopkg	eopkg install -y fastfetch

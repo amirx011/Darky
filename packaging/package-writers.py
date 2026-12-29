@@ -5,8 +5,6 @@ Used by packaging/build-packages.sh so every supported architecture can be
 packaged without installing the target distro's packaging toolchain:
 
   apk     Alpine apk v2 (concatenated gzip streams)
-  xbps    Void Linux xbps package (zstd-compressed tar with plists)
-  eopkg   Solus eopkg (zip with metadata/files XML and xz install archive)
   gpkg    Gentoo binary package (GLEP 78 gpkg.tar with metadata/image + Manifest)
   nar     Nix Archive of the staged filesystem tree
 
@@ -16,19 +14,15 @@ for reproducible output.
 """
 
 import argparse
-import datetime
 import gzip
 import hashlib
 import io
-import lzma
 import os
-import plistlib
 import stat
 import subprocess
 import sys
 import tarfile
 import time
-import zipfile
 
 DESCRIPTION = "Native GPU terminal with themes, tabs and matte glass"
 LONG_DESCRIPTION = (
@@ -61,37 +55,6 @@ ALPINE_DEPS = [
     "so:libGL.so.1",
     "so:libfontconfig.so.1",
     "so:libfreetype.so.6",
-    "hicolor-icon-theme",
-]
-VOID_DEPS = [
-    "libwayland-client>=0",
-    "libwayland-egl>=0",
-    "libxkbcommon>=0",
-    "libxkbcommon-x11>=0",
-    "libxcb>=0",
-    "libX11>=0",
-    "libXcursor>=0",
-    "libXi>=0",
-    "libXrandr>=0",
-    "vulkan-loader>=0",
-    "mesa>=0",
-    "fontconfig>=0",
-    "freetype>=0",
-    "hicolor-icon-theme>=0",
-]
-SOLUS_DEPS = [
-    "wayland",
-    "libxkbcommon",
-    "libxkbcommon-x11",
-    "libxcb",
-    "libx11",
-    "libxcursor",
-    "libxi",
-    "libxrandr",
-    "fontconfig",
-    "freetype2",
-    "mesa",
-    "vulkan-loader",
     "hicolor-icon-theme",
 ]
 GENTOO_RDEPEND = (
@@ -138,15 +101,6 @@ def zstd_compress(data):
             ).stdout
         except FileNotFoundError:
             raise SystemExit("package-writers: zstd is required for zstd compression")
-
-
-def xml_escape(value):
-    return (
-        str(value)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
 
 
 class Entry:
@@ -303,243 +257,6 @@ def write_apk(stage, version, arch, out, timestamp):
     with open(out, "wb") as fh:
         fh.write(control_gz)
         fh.write(data_gz)
-
-
-# ── Void Linux xbps ────────────────────────────────────────────────────────
-def plist_xml(body):
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" '
-        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-        '<plist version="1.0">\n'
-        f"{body}"
-        "</plist>\n"
-    )
-
-
-def plist_dict(entries):
-    out = ["<dict>\n"]
-    for key, kind, value in entries:
-        out.append(f"\t<key>{xml_escape(key)}</key>\n")
-        if kind == "string":
-            out.append(f"\t<string>{xml_escape(value)}</string>\n")
-        elif kind == "integer":
-            out.append(f"\t<integer>{int(value)}</integer>\n")
-        elif kind == "array":
-            out.append("\t<array>\n")
-            for item in value:
-                out.append(f"\t\t<string>{xml_escape(item)}</string>\n")
-            out.append("\t</array>\n")
-        elif kind == "dict-array":
-            out.append("\t<array>\n")
-            for item in value:
-                out.append("\t\t<dict>\n")
-                for ik, iv in item:
-                    if isinstance(iv, int):
-                        out.append(f"\t\t\t<key>{xml_escape(ik)}</key>\n")
-                        out.append(f"\t\t\t<integer>{iv}</integer>\n")
-                    else:
-                        out.append(f"\t\t\t<key>{xml_escape(ik)}</key>\n")
-                        out.append(f"\t\t\t<string>{xml_escape(iv)}</string>\n")
-                out.append("\t\t</dict>\n")
-            out.append("\t</array>\n")
-        else:
-            raise ValueError(kind)
-    out.append("</dict>\n")
-    return "".join(out)
-
-
-def write_xbps(stage, version, arch, out, timestamp):
-    arch = canonical_arch(arch)
-    entries = collect_entries(stage, include_dirs=True)
-    files = [e for e in entries if e.kind == "file"]
-    dirs = [e for e in entries if e.kind == "dir"]
-
-    installed_size = sum(e.installed_size for e in files)
-    props_body = plist_dict(
-        [
-            ("architecture", "string", arch),
-            ("homepage", "string", HOMEPAGE),
-            ("installed_size", "integer", installed_size),
-            ("license", "string", LICENSE),
-            ("maintainer", "string", MAINTAINER),
-            ("pkgname", "string", "darky"),
-            ("pkgver", "string", f"darky-{version}_1"),
-            ("run_depends", "array", VOID_DEPS),
-            ("short_desc", "string", DESCRIPTION),
-            ("version", "string", f"{version}_1"),
-        ]
-    )
-    props_xml = plist_xml(props_body)
-
-    dir_items = [("file", "/" + e.rel) for e in sorted(dirs, key=lambda x: x.rel)]
-    file_items = []
-    for entry in sorted(files, key=lambda x: x.rel):
-        file_items.append(
-            [
-                ("file", "/" + entry.rel),
-                ("sha256", hashlib.sha256(entry.data or b"").hexdigest()),
-                ("size", entry.size),
-            ]
-        )
-    # Build files.plist explicitly so both arrays use the same indentation.
-    lines = ["<dict>\n", "\t<key>dirs</key>\n", "\t<array>\n"]
-    for key, value in dir_items:
-        lines.append("\t\t<dict>\n")
-        lines.append(f"\t\t\t<key>{xml_escape(key)}</key>\n")
-        lines.append(f"\t\t\t<string>{xml_escape(value)}</string>\n")
-        lines.append("\t\t</dict>\n")
-    lines.append("\t</array>\n")
-    lines.append("\t<key>files</key>\n")
-    lines.append("\t<array>\n")
-    for item in file_items:
-        lines.append("\t\t<dict>\n")
-        for ik, iv in item:
-            lines.append(f"\t\t\t<key>{xml_escape(ik)}</key>\n")
-            if isinstance(iv, int):
-                lines.append(f"\t\t\t<integer>{iv}</integer>\n")
-            else:
-                lines.append(f"\t\t\t<string>{xml_escape(iv)}</string>\n")
-        lines.append("\t\t</dict>\n")
-    lines.append("\t</array>\n")
-    lines.append("</dict>\n")
-    files_xml = plist_xml("".join(lines))
-
-    members = [
-        ("./props.plist", raw_file_entry("./props.plist", props_xml.encode()), None),
-        ("./files.plist", raw_file_entry("./files.plist", files_xml.encode()), None),
-    ]
-    for entry in sorted(files, key=lambda x: x.rel):
-        members.append(("./" + entry.rel, entry, None))
-    payload = build_tar(members, timestamp, tarfile.USTAR_FORMAT)
-    with open(out, "wb") as fh:
-        fh.write(zstd_compress(payload))
-
-
-# ── Solus eopkg ────────────────────────────────────────────────────────────
-def eopkg_file_type(rel):
-    path = "/" + rel
-    if path.startswith(("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/libexec/")):
-        return "executable"
-    if path.startswith(("/usr/lib/", "/lib/")):
-        return "library"
-    if path.startswith("/usr/share/man/"):
-        return "man"
-    if path.startswith(("/usr/share/doc/", "/usr/share/help/", "/usr/share/gtk-doc/")):
-        return "doc"
-    if path.startswith("/usr/share/info/"):
-        return "info"
-    if path.startswith("/usr/share/locale/"):
-        return "localedata"
-    if path.startswith("/usr/include/"):
-        return "header"
-    if path.startswith("/etc/"):
-        return "config"
-    return "data"
-
-
-def write_eopkg(stage, version, arch, out, timestamp):
-    arch = canonical_arch(arch)
-    entries = collect_entries(stage, include_dirs=True)
-    files = sorted([e for e in entries if e.kind == "file"], key=lambda x: x.rel)
-    installed_size = sum(e.size for e in files)
-    date = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).strftime(
-        "%Y-%m-%d"
-    )
-
-    source_xml = (
-        "    <Source>\n"
-        "        <Name>darky</Name>\n"
-        f"        <Homepage>{xml_escape(HOMEPAGE)}</Homepage>\n"
-        "        <Packager>\n"
-        f"            <Name>{xml_escape(MAINTAINER_NAME)}</Name>\n"
-        f"            <Email>{xml_escape(MAINTAINER_EMAIL)}</Email>\n"
-        "        </Packager>\n"
-        "    </Source>\n"
-    )
-    deps_xml = ""
-    if SOLUS_DEPS:
-        deps_xml = "        <RuntimeDependencies>\n" + "".join(
-            f"            <Dependency>{xml_escape(dep)}</Dependency>\n"
-            for dep in SOLUS_DEPS
-        ) + "        </RuntimeDependencies>\n"
-    nested_source = (
-        "        <Source>\n"
-        "            <Name>darky</Name>\n"
-        f"            <Homepage>{xml_escape(HOMEPAGE)}</Homepage>\n"
-        "            <Packager>\n"
-        f"                <Name>{xml_escape(MAINTAINER_NAME)}</Name>\n"
-        f"                <Email>{xml_escape(MAINTAINER_EMAIL)}</Email>\n"
-        "            </Packager>\n"
-        "        </Source>\n"
-    )
-    metadata = (
-        "<PISI>\n"
-        + source_xml
-        + "    <Package>\n"
-        "        <Name>darky</Name>\n"
-        f'        <Summary xml:lang="en">{xml_escape(DESCRIPTION)}</Summary>\n'
-        f'        <Description xml:lang="en">{xml_escape(LONG_DESCRIPTION)}</Description>\n'
-        "        <PartOf>system.utils</PartOf>\n"
-        f"        <License>{LICENSE}</License>\n"
-        + deps_xml
-        + "        <History>\n"
-        '            <Update release="1">\n'
-        f"                <Date>{date}</Date>\n"
-        f"                <Version>{xml_escape(version)}</Version>\n"
-        f"                <Comment>Darky {xml_escape(version)}</Comment>\n"
-        f"                <Name>{xml_escape(MAINTAINER_NAME)}</Name>\n"
-        f"                <Email>{xml_escape(MAINTAINER_EMAIL)}</Email>\n"
-        "            </Update>\n"
-        "        </History>\n"
-        "        <BuildHost>solus</BuildHost>\n"
-        "        <Distribution>Solus</Distribution>\n"
-        "        <DistributionRelease>1</DistributionRelease>\n"
-        f"        <Architecture>{arch}</Architecture>\n"
-        f"        <InstalledSize>{installed_size}</InstalledSize>\n"
-        "        <PackageFormat>1.2</PackageFormat>\n"
-        + nested_source
-        + "    </Package>\n"
-        "</PISI>\n"
-    )
-
-    file_lines = ["<Files>\n"]
-    for entry in files:
-        file_lines.extend(
-            [
-                "    <File>\n",
-                f"        <Path>{xml_escape(entry.rel)}</Path>\n",
-                f"        <Type>{eopkg_file_type(entry.rel)}</Type>\n",
-                f"        <Size>{entry.size}</Size>\n",
-                "        <Uid>0</Uid>\n",
-                "        <Gid>0</Gid>\n",
-                f"        <Mode>{entry.mode:04o}</Mode>\n",
-                f"        <Hash>{hashlib.sha1(entry.data or b'').hexdigest()}</Hash>\n",
-                "    </File>\n",
-            ]
-        )
-    file_lines.append("</Files>\n")
-    files_xml = "".join(file_lines)
-
-    members = []
-    for entry in files:
-        members.append((entry.rel, entry, None))
-    install_tar = build_tar(members, timestamp, tarfile.USTAR_FORMAT)
-    install_xz = lzma.compress(install_tar, format=lzma.FORMAT_XZ, preset=6)
-
-    def add_bytes(zf, name, data, compress_type):
-        zi = zipfile.ZipInfo(name)
-        zi.date_time = (
-            datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).timetuple()[:6]
-        )
-        zi.create_system = 3
-        zi.external_attr = (0o100644 & 0xFFFF) << 16
-        zf.writestr(zi, data, compress_type=compress_type)
-
-    with zipfile.ZipFile(out, "w") as zf:
-        add_bytes(zf, "metadata.xml", metadata.encode("utf-8"), zipfile.ZIP_DEFLATED)
-        add_bytes(zf, "files.xml", files_xml.encode("utf-8"), zipfile.ZIP_DEFLATED)
-        add_bytes(zf, "install.tar.xz", install_xz, zipfile.ZIP_STORED)
 
 
 # ── Gentoo GPKG (GLEP 78) ──────────────────────────────────────────────────
@@ -719,7 +436,7 @@ def write_nar(stage, version, arch, out, timestamp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="format", required=True)
-    for fmt in ["apk", "xbps", "eopkg", "gpkg", "nar"]:
+    for fmt in ["apk", "gpkg", "nar"]:
         p = sub.add_parser(fmt)
         p.add_argument("--stage", required=True)
         p.add_argument("--version", required=True)
@@ -732,8 +449,6 @@ def main():
         timestamp = int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
     writers = {
         "apk": write_apk,
-        "xbps": write_xbps,
-        "eopkg": write_eopkg,
         "gpkg": write_gpkg,
         "nar": write_nar,
     }

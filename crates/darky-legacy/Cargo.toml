@@ -1,6 +1,6 @@
 [package]
 name = "darky-legacy"
-version = "0.5.0"
+version = "0.5.1"
 rust-version = "1.90"
 edition = "2021"
 description = "Rust implementation of the legacy Darky shell-theme installer"
@@ -10,4 +10,4 @@ license = "GPL-3.0-or-later"
 serde_json = "1"
 
 [dev-dependencies]
-darky-render = { path = "../darky-render", version = "0.5.0" }
+darky-render = { path = "../darky-render", version = "0.5.1" }

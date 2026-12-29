@@ -29,8 +29,6 @@ packaging/out/
 *.tar.gz
 *.src.tar.gz
 *.apk
-*.xbps
-*.eopkg
 *.gpkg.tar
 *.nar
 __pycache__/
