@@ -7,9 +7,9 @@ description = "Native VT and extended-protocol terminal emulator core for Darky"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-base64 = "0.22"
-png = "0.17"
+base64 = "0.23"
+png = "0.18"
 unicode-width = "0.2"
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
