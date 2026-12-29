@@ -654,6 +654,25 @@ fn hyperlinks_are_dropped_when_their_cells_are_gone() {
     );
 }
 
+#[test]
+fn hyperlink_pruning_caps_live_scrollback_links() {
+    let mut t = Terminal::new(20, 2, 20_000);
+    let started = std::time::Instant::now();
+    for id in 0..6000u32 {
+        t.feed(format!("\x1b]8;;https://example.com/{id}\x1b\\x\x1b]8;;\x1b\\\r\n").as_bytes());
+    }
+    assert!(
+        t.hyperlinks.len() <= 4096,
+        "live scrollback links exceeded cap: {}",
+        t.hyperlinks.len()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "hyperlink pruning took too long: {:?}",
+        started.elapsed()
+    );
+}
+
 fn assert_wide_consistent(t: &Terminal) {
     for line in t.lines() {
         let len = line.cells.len();
@@ -720,6 +739,37 @@ fn inline_abandoned_chunk_does_not_pollute_next_command() {
     assert!(!t.graphics.images.contains_key(&5));
     assert_eq!(t.graphics.placements.len(), 1);
     assert!(t.take_responses().is_empty());
+}
+
+#[test]
+fn inline_chunk_errors_clear_stale_chunk_state() {
+    // Overlong control section on a continuation/new command must abandon the
+    // pending chunk instead of concatenating it onto the next clean transfer.
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b_Gf=24,s=2,v=1,m=1;AAAA\x1b\\");
+    let overlong = "x".repeat(4100);
+    t.feed(format!("\x1b_G{overlong};\x1b\\").as_bytes());
+    t.feed(b"\x1b_Gf=24,s=2,v=1,m=0,i=8;/wAAAP8A\x1b\\");
+    assert!(t.graphics.images.contains_key(&8));
+    let image = &t.graphics.images[&8];
+    assert_eq!((image.width, image.height), (2, 1));
+    assert_eq!(image.pixels, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+
+    // Too many control entries must likewise clear the pending chunk.
+    let mut t = Terminal::new(10, 3, 10);
+    t.feed(b"\x1b_Gf=24,s=2,v=1,m=1;AAAA\x1b\\");
+    let many = (0..65)
+        .map(|i| format!("k{i}={i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    t.feed(format!("\x1b_G{many};\x1b\\").as_bytes());
+    let reply = String::from_utf8_lossy(&t.take_responses()).into_owned();
+    assert!(reply.contains("EINVAL"), "{reply:?}");
+    t.feed(b"\x1b_Gf=24,s=2,v=1,m=0,i=9;/wAAAP8A\x1b\\");
+    assert!(t.graphics.images.contains_key(&9));
+    let image = &t.graphics.images[&9];
+    assert_eq!((image.width, image.height), (2, 1));
+    assert_eq!(image.pixels, vec![255, 0, 0, 255, 0, 255, 0, 255]);
 }
 
 #[test]
@@ -1186,6 +1236,34 @@ fn keyboard_protocol_stack_bounded() {
 }
 
 #[test]
+fn wide_cells_overwritten_at_decslrm_boundaries_leave_no_orphans() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed("界界界界界".as_bytes());
+    // Margins split wide glyphs at both boundaries: left0=1, right=7.
+    t.feed(b"\x1b[?69h\x1b[2;7s");
+    assert_eq!(t.cursor_position(), (1, 0));
+    // Overwriting the spacer at the left margin must clear its head outside.
+    t.feed(b"A");
+    // Overwriting the head at the right edge must clear its spacer outside.
+    t.feed(b"\x1b[1;7HB");
+    assert_eq!(row_text(&t, 0), " A界界B 界");
+    for (i, cell) in t.lines()[0].cells.iter().enumerate() {
+        if cell.width == 2 {
+            assert!(
+                t.lines()[0].cells.get(i + 1).is_some_and(|c| c.is_spacer()),
+                "orphan wide head at {i}"
+            );
+        } else if cell.width == 0 {
+            assert!(
+                i > 0 && t.lines()[0].cells[i - 1].width == 2,
+                "orphan spacer at {i}"
+            );
+        }
+    }
+    assert_wide_consistent(&t);
+}
+
+#[test]
 fn wide_char_overwriting_spacer_cleans_head() {
     let mut t = Terminal::new(4, 1, 10);
     t.feed("中".as_bytes());
@@ -1223,6 +1301,28 @@ fn screen_resize_clamps_saved_cursor() {
     t.feed(b"\x1b8");
     let (x, y) = t.cursor_position();
     assert!(x < 2 && y < 2, "cursor out of bounds: {x},{y}");
+}
+
+#[test]
+fn resize_height_adjusts_saved_cursor_by_scroll_delta() {
+    // Shrinking moves two top rows into scrollback (cursor -2); the saved
+    // cursor must shift by the same delta even though it remains in bounds.
+    let mut t = Terminal::new(5, 6, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    t.feed(b"\x1b[3;1H\x1b7");
+    t.feed(b"\x1b[6;1H");
+    t.resize(5, 4);
+    t.feed(b"\x1b8");
+    assert_eq!(t.cursor_position().1, 0);
+
+    // Growing pulls one scrollback row above the screen; saved cursor +1.
+    let mut t = Terminal::new(5, 4, 10);
+    t.feed(b"1\r\n2\r\n3\r\n4\n");
+    assert_eq!(t.scrolled_lines, 1);
+    t.feed(b"\x1b[3;1H\x1b7");
+    t.resize(5, 5);
+    t.feed(b"\x1b8");
+    assert_eq!(t.cursor_position().1, 3);
 }
 
 #[test]
@@ -1504,6 +1604,56 @@ fn osc8_rejects_oversized_uris_and_client_ids() {
 }
 
 #[test]
+fn response_buffering_is_atomic_at_capacity() {
+    let mut probe = Terminal::new(10, 2, 10);
+    probe.feed(b"\x1b]10;?\x07");
+    let response = probe.responses.clone();
+    assert!(!response.is_empty());
+
+    let mut t = Terminal::new(10, 2, 10);
+    let mut stopped = false;
+    for _ in 0..10_000 {
+        let before = t.responses.len();
+        t.feed(b"\x1b]10;?\x07");
+        let after = t.responses.len();
+        if after == before {
+            stopped = true;
+            break;
+        }
+        assert_eq!(
+            after - before,
+            response.len(),
+            "response was truncated at capacity (before={before}, after={after})"
+        );
+        assert!(after <= 64 * 1024);
+    }
+    assert!(stopped, "response buffer never reached capacity");
+    assert!(t.responses.len() > 64 * 1024 - response.len());
+    assert!(t.responses.len() <= 64 * 1024);
+    let full_responses = t.responses.len() / response.len();
+    assert_eq!(t.responses.len(), full_responses * response.len());
+}
+
+#[test]
+fn osc_titles_and_hyperlinks_strip_controls_and_cap_length() {
+    let mut t = Terminal::new(20, 2, 10);
+    t.feed(b"\x1b]2;he\r\nl\x01l\x08\x7fo\x07");
+    assert_eq!(t.title, "hello");
+    t.feed(b"\x1b]0;other title\x1b\\");
+    assert_eq!(t.title, "other title");
+    let huge = "A".repeat(12_000);
+    t.feed(format!("\x1b]2;{huge}\x07").as_bytes());
+    assert_eq!(t.title.chars().count(), 256);
+    assert!(t.title.bytes().all(|b| b == b'A'));
+
+    t.feed(b"\x1b]8;;https://exa\nmple.com\r\x01\x1b\\x\x1b]8;;\x1b\\");
+    let id = t.lines()[0].cells[0].hyperlink.expect("hyperlink id");
+    let url = t.hyperlinks.get(&id).expect("hyperlink target");
+    assert_eq!(url, "https://example.com");
+    assert!(!url.chars().any(char::is_control));
+}
+
+#[test]
 fn restore_cursor_without_saved_state_resets_charset_and_origin() {
     let mut t = Terminal::new(8, 2, 10);
     t.feed(b"\x1b[3;1H\x1b[?6h\x1b(0\x1b8q");
@@ -1582,6 +1732,48 @@ fn scrollback_trim_prunes_stale_placements_and_markers() {
     assert!(t.graphics.placements.is_empty());
     assert!(t.prompt_markers.iter().all(|&m| m >= oldest));
     assert!(t.shell_marks().iter().all(|(_, m)| *m >= oldest));
+}
+
+#[test]
+fn alt_screen_placements_scroll_with_text_and_survive_ed3_rebase() {
+    let mut t = Terminal::new(10, 4, 10);
+    // Give primary a scrollback line so scrolled_lines is non-zero.
+    t.feed(b"1\r\n2\r\n3\r\n4\n");
+    assert_eq!(t.scrolled_lines, 1);
+    t.feed(b"\x1b[?1049h\x1b[2;1H");
+    t.feed(b"\x1b_Ga=T,f=24,s=2,v=1,i=1,C=1,c=1,r=1;/wAAAP8A\x1b\\");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].abs_row - t.scrolled_lines, 1);
+
+    // Alt-screen scroll-up moves the image anchor up one row.
+    t.feed(b"\x1b[4;1H\n");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].abs_row - t.scrolled_lines, 0);
+
+    // Scroll-down moves it back down.
+    t.feed(b"\x1b[1T");
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].abs_row - t.scrolled_lines, 1);
+
+    // ED 3 rebases absolute rows; the alt-screen image must stay on row 1.
+    t.feed(b"\x1b[3J");
+    assert_eq!(t.scrolled_lines, 0);
+    assert_eq!(t.graphics.placements.len(), 1);
+    assert_eq!(t.graphics.placements[0].abs_row, 1);
+}
+
+#[test]
+fn ech_does_not_erase_outside_decslrm_margins() {
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(b"abcdefghij\r\nklmnopqrst");
+    t.feed(b"\x1b[?69h\x1b[3;7s");
+    // Cursor left of the left margin: columns 0..2 must be untouched, and
+    // erasure stops at the right margin.
+    t.feed(b"\x1b[1;1H\x1b[99X");
+    assert_eq!(row_text(&t, 0), "ab     hij");
+    // Cursor right of the right margin: nothing may be erased past it.
+    t.feed(b"\x1b[2;9H\x1b[99X");
+    assert_eq!(row_text(&t, 1), "klmnopqrst");
 }
 
 #[test]

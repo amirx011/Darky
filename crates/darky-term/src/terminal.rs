@@ -9,6 +9,8 @@ use unicode_width::UnicodeWidthChar;
 
 const MAX_HYPERLINK_URI: usize = 8 * 1024;
 const MAX_HYPERLINK_ID: usize = 256;
+const MAX_HYPERLINKS: usize = 4096;
+const MAX_TITLE_CHARS: usize = 256;
 const MAX_REPEAT: usize = 4096;
 
 pub const KEY_MOD_SHIFT: u8 = 0x01;
@@ -124,6 +126,7 @@ pub struct Terminal {
     /// Client-supplied OSC 8 `id=` strings mapped to internal hyperlink ids.
     hyperlink_ids: std::collections::HashMap<String, u32>,
     next_hyperlink: u32,
+    next_hyperlink_prune: usize,
     current_hyperlink: Option<u32>,
     pub responses: Vec<u8>,
     pub clipboard_requests: Vec<Vec<u8>>,
@@ -209,6 +212,7 @@ impl Terminal {
             hyperlinks: Default::default(),
             hyperlink_ids: Default::default(),
             next_hyperlink: 1,
+            next_hyperlink_prune: MAX_HYPERLINKS,
             current_hyperlink: None,
             responses: Vec::new(),
             clipboard_requests: Vec::new(),
@@ -261,9 +265,8 @@ impl Terminal {
     fn push_response(&mut self, bytes: &[u8]) {
         const MAX_RESPONSES: usize = 64 * 1024;
         let remaining = MAX_RESPONSES.saturating_sub(self.responses.len());
-        if remaining > 0 {
-            let take = bytes.len().min(remaining);
-            self.responses.extend_from_slice(&bytes[..take]);
+        if bytes.len() <= remaining {
+            self.responses.extend_from_slice(bytes);
         }
     }
 
@@ -309,6 +312,9 @@ impl Terminal {
                 self.scrollback.push(line);
                 self.scrolled_lines += 1;
                 self.primary.cursor_y = self.primary.cursor_y.saturating_sub(1);
+                if let Some(saved) = &mut self.primary.saved_cursor {
+                    saved.y = saved.y.saturating_sub(1);
+                }
             }
         } else if rows > old_rows {
             // Pull history back so the prompt stays at the bottom.
@@ -319,6 +325,9 @@ impl Terminal {
                 line.resize(cols, &pen);
                 self.primary.lines.insert(0, line);
                 self.primary.cursor_y += 1;
+                if let Some(saved) = &mut self.primary.saved_cursor {
+                    saved.y = saved.y.saturating_add(1);
+                }
                 self.scrolled_lines = self.scrolled_lines.saturating_sub(1);
             }
         }
@@ -731,17 +740,13 @@ impl Terminal {
                 spacer.width = 0;
                 line.cells[x + 1] = spacer;
             }
-            // If we overwrote half of an existing wide cell, clean its other half.
-            if x > left_m && line.cells[x - 1].width == 2 {
+            // If we overwrote half of an existing wide cell, clean its other
+            // half using full-row bounds so halves outside DECSLRM margins are
+            // not left orphaned.
+            if x > 0 && line.cells.get(x - 1).is_some_and(|c| c.width == 2) {
                 line.cells[x - 1] = Cell::blank(&pen);
             }
-            if x + width < right_m
-                && line
-                    .cells
-                    .get(x + width)
-                    .map(|c| c.is_spacer())
-                    .unwrap_or(false)
-            {
+            if x + width < cols && line.cells.get(x + width).is_some_and(Cell::is_spacer) {
                 line.cells[x + width] = Cell::blank(&pen);
             }
             screen.cursor_x += width;
@@ -928,6 +933,7 @@ impl Terminal {
         let pen = self.erase_pen();
         if alt {
             scroll_region_up(&mut self.alt.lines, top, bottom, count, &pen, left, right);
+            self.shift_alt_placements(top, bottom, count, true);
         } else {
             let full_width_top = top == 0
                 && bottom + 1 == rows
@@ -970,6 +976,7 @@ impl Terminal {
         let pen = self.erase_pen();
         if alt {
             scroll_region_down(&mut self.alt.lines, top, bottom, count, &pen, left, right);
+            self.shift_alt_placements(top, bottom, count, false);
         } else {
             scroll_region_down(
                 &mut self.primary.lines,
@@ -983,6 +990,37 @@ impl Terminal {
         }
         self.dirty = true;
         self.dirty_rows.fill(true);
+    }
+
+    /// Shift alternate-screen image anchors with the scrolling region so they
+    /// stay pinned to the text they were placed over. Placements scrolled out
+    /// of the region are dropped.
+    fn shift_alt_placements(&mut self, top: usize, bottom: usize, count: usize, up: bool) {
+        if top > bottom || count == 0 {
+            return;
+        }
+        let height = bottom - top + 1;
+        let count = count.min(height) as i64;
+        let base = self.scrolled_lines as i64;
+        let region_top = base + top as i64;
+        let region_bottom = base + bottom as i64;
+        for placement in &mut self.graphics.placements {
+            if !placement.alt_screen || placement.hidden {
+                continue;
+            }
+            let row = placement.abs_row as i64;
+            if row < region_top || row > region_bottom {
+                continue;
+            }
+            let next = if up { row - count } else { row + count };
+            if next < region_top || next > region_bottom {
+                // The placement scrolled out of the alternate screen. Keep the
+                // entry for id-based operations, but never draw it again.
+                placement.hidden = true;
+            } else {
+                placement.abs_row = next as u64;
+            }
+        }
     }
 
     pub(crate) fn execute_byte(&mut self, byte: u8) {
@@ -1294,9 +1332,15 @@ impl Terminal {
                 // images pinned to it) stays. Rebase absolute line numbers so
                 // the screen starts at zero again.
                 let removed = self.scrolled_lines;
-                self.graphics.placements.retain(|p| p.abs_row >= removed);
+                self.graphics.placements.retain(|p| {
+                    if p.alt_screen {
+                        true
+                    } else {
+                        p.abs_row >= removed
+                    }
+                });
                 for placement in &mut self.graphics.placements {
-                    placement.abs_row -= removed;
+                    placement.abs_row = placement.abs_row.saturating_sub(removed);
                 }
                 self.prompt_markers.retain(|&m| m >= removed);
                 for marker in &mut self.prompt_markers {
@@ -1434,6 +1478,7 @@ impl Terminal {
         self.graphics.clear();
         self.hyperlinks.clear();
         self.hyperlink_ids.clear();
+        self.next_hyperlink_prune = MAX_HYPERLINKS;
         self.prompt_markers.clear();
         self.shell_marks.clear();
         self.current_hyperlink = None;
@@ -1742,9 +1787,13 @@ impl Terminal {
             b'X' => {
                 let count = p(0, 1);
                 let (x, y) = self.cursor_position();
-                let (_, right) = self.horizontal_margins();
-                let end = (x + count).min(right);
-                self.erase_cells(y, x, end);
+                let (left, right) = self.horizontal_margins();
+                // Never erase outside the active horizontal margins.
+                let start = x.max(left);
+                let end = x.saturating_add(count).min(right);
+                if start < end {
+                    self.erase_cells(y, start, end);
+                }
             }
             b'Z' => self.tab_backward(p(0, 1)),
             b'a' => {
@@ -2300,48 +2349,62 @@ impl Terminal {
         }
     }
 
-    /// Drop hyperlink targets no live cell references. Without this the map
-    /// grows for the lifetime of the terminal.
+    /// Drop hyperlink targets no live cell references and keep the map bounded.
+    /// Pruning is amortized with a dynamic watermark; when live history would
+    /// exceed the hard cap, evict the oldest ids without rescanning every cell.
     fn prune_hyperlinks(&mut self) {
-        if self.hyperlinks.len() < 4096 {
-            return;
-        }
-        let mut used = std::collections::HashSet::new();
-        let mut add_pen = |pen: &Pen| {
-            if let Some(id) = pen.hyperlink {
+        if self.hyperlinks.len() >= self.next_hyperlink_prune {
+            let mut used = std::collections::HashSet::new();
+            let mut add_pen = |pen: &Pen| {
+                if let Some(id) = pen.hyperlink {
+                    used.insert(id);
+                }
+            };
+            for screen in [&self.primary, &self.alt] {
+                add_pen(&screen.pen);
+                if let Some(saved) = &screen.saved_cursor {
+                    add_pen(&saved.pen);
+                }
+            }
+            if let Some(id) = self.current_hyperlink {
                 used.insert(id);
             }
-        };
-        for screen in [&self.primary, &self.alt] {
-            add_pen(&screen.pen);
-            if let Some(saved) = &screen.saved_cursor {
-                add_pen(&saved.pen);
+            let screens = [&self.primary.lines, &self.alt.lines];
+            for lines in screens {
+                for line in lines {
+                    for cell in &line.cells {
+                        if let Some(id) = cell.hyperlink {
+                            used.insert(id);
+                        }
+                    }
+                }
             }
-        }
-        if let Some(id) = self.current_hyperlink {
-            used.insert(id);
-        }
-        let screens = [&self.primary.lines, &self.alt.lines];
-        for lines in screens {
-            for line in lines {
+            for line in &self.scrollback.lines {
                 for cell in &line.cells {
                     if let Some(id) = cell.hyperlink {
                         used.insert(id);
                     }
                 }
             }
+            self.hyperlinks.retain(|id, _| used.contains(id));
+            let hyperlinks = &self.hyperlinks;
+            self.hyperlink_ids
+                .retain(|_, id| hyperlinks.contains_key(id));
+            self.next_hyperlink_prune = self.hyperlinks.len().saturating_mul(2).max(MAX_HYPERLINKS);
         }
-        for line in &self.scrollback.lines {
-            for cell in &line.cells {
-                if let Some(id) = cell.hyperlink {
-                    used.insert(id);
-                }
+        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+            // IDs are allocated monotonically, so the smallest ids are the
+            // oldest. Leave room for the hyperlink about to be inserted.
+            let mut ids: Vec<u32> = self.hyperlinks.keys().copied().collect();
+            ids.sort_unstable();
+            let excess = self.hyperlinks.len() + 1 - MAX_HYPERLINKS;
+            for id in ids.into_iter().take(excess) {
+                self.hyperlinks.remove(&id);
             }
+            let hyperlinks = &self.hyperlinks;
+            self.hyperlink_ids
+                .retain(|_, id| hyperlinks.contains_key(id));
         }
-        self.hyperlinks.retain(|id, _| used.contains(id));
-        let hyperlinks = &self.hyperlinks;
-        self.hyperlink_ids
-            .retain(|_, id| hyperlinks.contains_key(id));
     }
 
     pub(crate) fn osc_dispatch(&mut self, bytes: &[u8]) {
@@ -2351,7 +2414,11 @@ impl Terminal {
         let rest = parts.next().unwrap_or("");
         match code {
             "0" | "2" => {
-                self.title = rest.to_string();
+                self.title = rest
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_TITLE_CHARS)
+                    .collect();
             }
             "7" => {
                 if let Some(path) = parse_osc7_cwd(rest) {
@@ -2362,6 +2429,7 @@ impl Terminal {
                 let mut it = rest.splitn(2, ';');
                 let params = it.next().unwrap_or("");
                 let uri = it.next().unwrap_or("");
+                let uri: String = uri.chars().filter(|c| !c.is_control()).collect();
                 if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI {
                     self.current_hyperlink = None;
                     self.active_screen_mut().pen.hyperlink = None;
@@ -2369,19 +2437,23 @@ impl Terminal {
                     let client_id = params
                         .split(':')
                         .find_map(|p| p.strip_prefix("id="))
-                        .filter(|v| !v.is_empty() && v.len() <= MAX_HYPERLINK_ID);
+                        .filter(|v| {
+                            !v.is_empty()
+                                && v.len() <= MAX_HYPERLINK_ID
+                                && !v.chars().any(char::is_control)
+                        });
                     self.prune_hyperlinks();
                     // Client ids are arbitrary strings and must never collide
                     // with internal ids; map them to private ones.
                     let link_id = match client_id {
                         Some(cid) => {
                             if let Some(&id) = self.hyperlink_ids.get(cid) {
-                                self.hyperlinks.insert(id, uri.to_string());
+                                self.hyperlinks.insert(id, uri);
                                 id
                             } else {
                                 let id = self.next_hyperlink;
                                 self.next_hyperlink = self.next_hyperlink.wrapping_add(1).max(1);
-                                self.hyperlinks.insert(id, uri.to_string());
+                                self.hyperlinks.insert(id, uri);
                                 self.hyperlink_ids.insert(cid.to_string(), id);
                                 id
                             }
@@ -2389,7 +2461,7 @@ impl Terminal {
                         None => {
                             let id = self.next_hyperlink;
                             self.next_hyperlink = self.next_hyperlink.wrapping_add(1).max(1);
-                            self.hyperlinks.insert(id, uri.to_string());
+                            self.hyperlinks.insert(id, uri);
                             id
                         }
                     };
@@ -3243,7 +3315,8 @@ fn format_rgb_osc(rgb: Rgb) -> String {
     )
 }
 
-fn parse_osc7_cwd(rest: &str) -> Option<String> {
+/// Parse an OSC 7 working-directory payload, rejecting control bytes.
+pub fn parse_osc7_cwd(rest: &str) -> Option<String> {
     if rest.is_empty() {
         return None;
     }

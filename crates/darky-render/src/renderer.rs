@@ -1488,22 +1488,38 @@ fn pick_family(name: &str, installed: bool, mono: bool) -> Family<'_> {
     }
 }
 
+/// Pick an sRGB surface format when available, otherwise the first supported
+/// format. Returns `None` when the compositor reports no formats.
+fn pick_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .or_else(|| formats.first().copied())
+}
+
+/// Prefer vsync (Fifo), falling back to the first reported present mode.
+/// Returns `None` when the compositor reports no present modes.
+fn pick_present_mode(modes: &[wgpu::PresentMode]) -> Option<wgpu::PresentMode> {
+    modes
+        .iter()
+        .copied()
+        .find(|m| *m == wgpu::PresentMode::Fifo)
+        .or_else(|| modes.first().copied())
+}
+
 /// Pick a surface configuration compatible with a transparent window when the
-/// compositor supports it.
+/// compositor supports it. Returns `None` when the surface has no usable
+/// format or present mode (for example while minimized/reconnecting).
 pub fn configure_surface(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
     device: &Device,
     width: u32,
     height: u32,
-) -> (SurfaceConfiguration, bool) {
+) -> Option<(SurfaceConfiguration, bool)> {
     let caps = surface.get_capabilities(adapter);
-    let format = caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| f.is_srgb())
-        .unwrap_or(caps.formats[0]);
+    let format = pick_surface_format(&caps.formats)?;
     let alpha_mode = if caps
         .alpha_modes
         .contains(&CompositeAlphaMode::PreMultiplied)
@@ -1520,12 +1536,7 @@ pub fn configure_surface(
         alpha_mode,
         CompositeAlphaMode::PreMultiplied | CompositeAlphaMode::PostMultiplied
     );
-    let present_mode = caps
-        .present_modes
-        .iter()
-        .copied()
-        .find(|m| *m == wgpu::PresentMode::Fifo)
-        .unwrap_or(caps.present_modes[0]);
+    let present_mode = pick_present_mode(&caps.present_modes)?;
     let config = SurfaceConfiguration {
         usage: TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -1538,7 +1549,7 @@ pub fn configure_surface(
         color_space: SurfaceColorSpace::Auto,
     };
     surface.configure(device, &config);
-    (config, transparent)
+    Some((config, transparent))
 }
 
 fn globals_uniform(
@@ -1564,6 +1575,32 @@ fn globals_uniform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_selection_handles_empty_capabilities_without_panicking() {
+        assert_eq!(pick_surface_format(&[]), None);
+        assert_eq!(pick_present_mode(&[]), None);
+
+        let formats = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ];
+        assert_eq!(
+            pick_surface_format(&formats),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+        assert_eq!(
+            pick_surface_format(&[wgpu::TextureFormat::Bgra8Unorm]),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+
+        let modes = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo];
+        assert_eq!(pick_present_mode(&modes), Some(wgpu::PresentMode::Fifo));
+        assert_eq!(
+            pick_present_mode(&[wgpu::PresentMode::Immediate]),
+            Some(wgpu::PresentMode::Immediate)
+        );
+    }
 
     #[test]
     fn text_metrics_snap_to_physical_pixels() {

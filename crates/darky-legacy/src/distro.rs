@@ -606,24 +606,17 @@ pub fn clone_repo() -> bool {
     }
 
     app::info("Cloning Darky repository...");
-    let unique = format!(
-        "darky-install-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_dir = std::env::temp_dir().join(unique);
+    let Some(tmp_dir) = crate::extras::private_staging_dir("clone") else {
+        print_error("Could not create a private staging directory for the Darky checkout.");
+        return false;
+    };
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let tmp_str = tmp_dir.to_string_lossy().into_owned();
-    if tmp_dir.exists() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
     if !app::run_status(
         "git",
         &["clone", "--depth=1", "--branch", &tag, REPO_URL, &tmp_str],
     ) {
+        let _ = fs::remove_dir_all(&tmp_dir);
         print_error(&format!(
             "Could not clone the Darky repository at tag {tag}. Check your connection and run the installer again."
         ));

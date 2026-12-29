@@ -1,5 +1,7 @@
 //! Native GPU terminal renderer for Darky, built on wgpu + glyphon.
 
+#![forbid(unsafe_code)]
+
 pub mod renderer;
 pub mod scene;
 pub mod shaders;

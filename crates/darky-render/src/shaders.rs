@@ -249,6 +249,33 @@ mod tests {
     }
 
     #[test]
+    fn all_embedded_shaders_validate_with_naga() {
+        for (name, source) in [
+            ("QUAD_WGSL", QUAD_WGSL),
+            ("IMAGE_WGSL", IMAGE_WGSL),
+            ("COMPOSITE_WGSL", COMPOSITE_WGSL),
+        ] {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|err| {
+                panic!(
+                    "{name} failed WGSL parsing:\n{}",
+                    err.emit_to_string(source)
+                )
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("{name} failed naga validation: {err:?}"));
+            assert!(
+                !module.entry_points.is_empty(),
+                "{name} must declare at least one entry point"
+            );
+        }
+    }
+
+    #[test]
     fn all_shaders_share_the_same_globals_layout() {
         for shader in [QUAD_WGSL, IMAGE_WGSL, COMPOSITE_WGSL] {
             let block = globals_block(shader);

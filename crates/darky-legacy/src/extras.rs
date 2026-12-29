@@ -18,6 +18,8 @@ const EMBED_FF_STARTUP: &str = include_str!("../../../legacy/config-startup.json
 const EMBED_STARSHIP: &str = include_str!("../../../legacy/starship.toml");
 const EMBED_PROFILE: &str = include_str!("../../../legacy/Darky.profile");
 
+const STARSHIP_VERSION: &str = "1.28.1";
+
 const USAGE: &str = "darky-theme — switch the Darky shell theme
 
 Usage:
@@ -277,6 +279,47 @@ fn deb_is_expected_fastfetch(deb: &Path, machine: &str) -> bool {
     entries > 0
 }
 
+/// Stage a verified `.deb` in a world-traversable (0755) directory with a
+/// world-readable (0644) file so apt's `_apt` sandbox user can read it even
+/// when the original download lived in a private (0700) staging directory.
+fn prepare_apt_deb_in(base: &Path, deb: &Path) -> Option<(PathBuf, PathBuf)> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("darky-apt-{}-{nanos}", std::process::id()));
+    if fs::create_dir(&dir).is_err() {
+        return None;
+    }
+    let cleanup = |dir: &Path| {
+        let _ = fs::remove_dir_all(dir);
+    };
+    if fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).is_err() {
+        cleanup(&dir);
+        return None;
+    }
+    let dest = dir.join("fastfetch.deb");
+    if fs::copy(deb, &dest).is_err() {
+        cleanup(&dir);
+        return None;
+    }
+    if fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).is_err() {
+        cleanup(&dir);
+        return None;
+    }
+    Some((dir, dest))
+}
+
+fn prepare_apt_deb(deb: &Path) -> Option<(PathBuf, PathBuf)> {
+    let tmp = PathBuf::from("/tmp");
+    let base = if tmp.is_dir() {
+        tmp
+    } else {
+        std::env::temp_dir()
+    };
+    prepare_apt_deb_in(&base, deb)
+}
+
 /// Step 4: install fastfetch if needed, copy the shipped configs and recolour
 /// them for `pal`. The startup banner line is wired in by `install_full`
 /// only when the user opted in.
@@ -304,14 +347,26 @@ pub fn install_fastfetch(manager: &str, pal: &Palette, chosen_shell: &str) -> bo
                             let installed = match (staging, expected) {
                                 (Some(dir), Some(expected)) => {
                                     let deb = dir.join("fastfetch.deb");
-                                    let deb_str = deb.to_string_lossy().to_string();
                                     let ok = curl_download(&url, &deb, 180)
                                         && verify_sha256_hex(&deb, &expected)
                                         && deb_is_expected_fastfetch(&deb, &machine)
-                                        && app::run_status(
-                                            "sudo",
-                                            &["apt", "install", "-y", deb_str.as_str()],
-                                        );
+                                        && match prepare_apt_deb(&deb) {
+                                            Some((apt_dir, apt_deb)) => {
+                                                let deb_str = apt_deb.to_string_lossy().to_string();
+                                                let installed = app::run_status(
+                                                    "sudo",
+                                                    &["apt", "install", "-y", deb_str.as_str()],
+                                                );
+                                                let _ = fs::remove_dir_all(&apt_dir);
+                                                installed
+                                            }
+                                            None => {
+                                                app::warn(
+                                                    "Could not stage the Fastfetch package for apt — skipping.",
+                                                );
+                                                false
+                                            }
+                                        };
                                     let _ = fs::remove_dir_all(&dir);
                                     ok
                                 }
@@ -738,41 +793,64 @@ pub fn apply_starship_palette(pal: &Palette) -> bool {
     }
 }
 
-/// Last-resort installer: the official release binary from GitHub.
+fn starship_release_arch(machine: &str) -> Option<&'static str> {
+    match machine.trim() {
+        "x86_64" | "amd64" => Some("x86_64-unknown-linux-musl"),
+        "aarch64" | "arm64" => Some("aarch64-unknown-linux-musl"),
+        "armv7l" | "armv7" => Some("arm-unknown-linux-musleabihf"),
+        _ => None,
+    }
+}
+
+fn starship_release_checksum(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64-unknown-linux-musl" => {
+            Some("e37c84a07c3ed34da273934c2474380ddac1f1c67a6593051e8a938b04e3e168")
+        }
+        "aarch64-unknown-linux-musl" => {
+            Some("d75976c3c9dc52da148657e7615ac04f7aa93ae0c87e5c67cd938e252812bdb4")
+        }
+        "arm-unknown-linux-musleabihf" => {
+            Some("560a789306e9c4bd8846755c0e4f6a01b0aecfcf55026b1ccd17da1bdc30d5b1")
+        }
+        _ => None,
+    }
+}
+
+fn pinned_starship_download(machine: &str) -> Option<(String, &'static str)> {
+    let arch = starship_release_arch(machine)?;
+    let checksum = starship_release_checksum(arch)?;
+    let url = format!(
+        "https://github.com/starship/starship/releases/download/v{STARSHIP_VERSION}/starship-{arch}.tar.gz"
+    );
+    Some((url, checksum))
+}
+
+/// Last-resort installer: the pinned official release binary from GitHub.
 pub fn install_starship_from_github() -> bool {
     let machine = app::capture_trim("uname", &["-m"]);
-    let arch = match machine.as_str() {
-        "x86_64" | "amd64" => "x86_64-unknown-linux-musl",
-        "aarch64" | "arm64" => "aarch64-unknown-linux-musl",
-        "armv7l" | "armv7" => "armv7-unknown-linux-gnueabihf",
-        _ => return false,
+    let Some((url, expected)) = pinned_starship_download(&machine) else {
+        return false;
     };
     if !app::cmd_exists("curl") {
         return false;
     }
-    let url = format!(
-        "https://github.com/starship/starship/releases/latest/download/starship-{arch}.tar.gz"
-    );
     let Some(tmp) = private_staging_dir("starship") else {
         return false;
     };
     let archive = tmp.join("starship.tar.gz");
-    let checksum_file = tmp.join("starship.tar.gz.sha256");
-    let checksum_url = format!("{url}.sha256");
-    let entry = if curl_download(&url, &archive, 180)
-        && curl_download(&checksum_url, &checksum_file, 30)
-        && verify_sha256(&archive, &checksum_file)
-    {
+    let entry = if curl_download(&url, &archive, 180) && verify_sha256_hex(&archive, expected) {
         verify_starship_archive(&archive)
     } else {
         None
     };
+    // The archive was verified to contain exactly one regular top-level
+    // `starship` entry. Avoid GNU-only tar options so BusyBox tar works; the
+    // destination binary is copied with explicit 0755 permissions below.
     let extracted = entry.as_deref().is_some_and(|entry| {
         app::run_quiet(
             "tar",
             &[
-                "--no-same-owner",
-                "--no-same-permissions",
                 "-xzf",
                 archive.to_string_lossy().as_ref(),
                 "-C",
@@ -793,14 +871,6 @@ pub fn install_starship_from_github() -> bool {
     }
     let _ = fs::remove_dir_all(&tmp);
     ok
-}
-
-/// Compare the archive digest with the release's `.sha256` file.
-fn verify_sha256(archive: &Path, checksum_file: &Path) -> bool {
-    let Some(expected) = parse_checksum_file(&app::read_to_string(checksum_file)) else {
-        return false;
-    };
-    verify_sha256_hex(archive, &expected)
 }
 
 /// Only an exact regular top-level `starship` entry is allowed. Absolute
@@ -1101,6 +1171,51 @@ pub fn stop_watcher() {
             .status();
     }
     let _ = fs::remove_file(watcher_pid_path());
+}
+
+fn legacy_watcher_cmdline_matches(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "darky-lightdark.sh"
+            || Path::new(arg).file_name().and_then(|name| name.to_str())
+                == Some("darky-lightdark.sh")
+    })
+}
+
+/// Stop an old shell-based `darky-lightdark.sh` watcher by matching only
+/// processes whose executable/script argument is exactly that file name.
+pub fn stop_legacy_watcher() {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    let current = std::process::id();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == current {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        if legacy_watcher_cmdline_matches(&args) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 fn launch_watcher() -> bool {
@@ -1771,5 +1886,80 @@ mod tests {
         );
         assert_eq!(desktop_exec_quote("/home/bad\nExec=/bin/sh"), None);
         assert_eq!(desktop_exec_quote("/home/bad\r"), None);
+    }
+
+    #[test]
+    fn apt_deb_staging_is_world_readable_and_cleanup_removes_it() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "darky-apt-stage-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("private.deb");
+        fs::write(&source, b"deb-payload").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (dir, staged) = prepare_apt_deb_in(&root, &source).expect("stage deb");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&staged).unwrap(), b"deb-payload");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn private_staging_dir_is_private() {
+        let dir = private_staging_dir("unit-test").expect("create staging dir");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starship_download_is_pinned_with_sha256_for_supported_arches() {
+        for machine in ["x86_64", "aarch64", "armv7l"] {
+            let (url, checksum) = pinned_starship_download(machine).expect("supported arch");
+            assert!(url.contains("/releases/download/v1.28.1/"), "{url}");
+            assert!(!url.contains("/releases/latest/"), "{url}");
+            assert!(valid_sha256_hex(checksum), "{checksum}");
+        }
+        assert!(pinned_starship_download("riscv64").is_none());
+    }
+
+    #[test]
+    fn legacy_watcher_match_requires_exact_script_name() {
+        let args =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|part| part.to_string()).collect() };
+        assert!(legacy_watcher_cmdline_matches(&args(&[
+            "/bin/bash",
+            "/home/me/.local/share/darky/darky-lightdark.sh"
+        ])));
+        assert!(legacy_watcher_cmdline_matches(&args(&[
+            "darky-lightdark.sh"
+        ])));
+        assert!(!legacy_watcher_cmdline_matches(&args(&[
+            "sh",
+            "-c",
+            "pkill -f darky-lightdark.sh"
+        ])));
+        assert!(!legacy_watcher_cmdline_matches(&args(&[
+            "/home/me/.local/share/darky/darky-lightdark.sh.bak"
+        ])));
+        assert!(!legacy_watcher_cmdline_matches(&args(&[
+            "/home/me/.local/share/darky/notdarky-lightdark.sh"
+        ])));
     }
 }

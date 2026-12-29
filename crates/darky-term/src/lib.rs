@@ -3,6 +3,8 @@
 //! This crate contains no windowing or GPU dependencies so it can be tested
 //! headlessly and reused by the native app and CLI tools.
 
+#![forbid(unsafe_code)]
+
 pub mod color;
 pub mod grid;
 pub mod inline_graphics;

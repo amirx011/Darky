@@ -13,9 +13,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: CI gate
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: Build packages (${{ matrix.arch }})
+    needs: [verify]
+    environment: release
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -35,17 +44,19 @@ jobs:
       PKG_CONFIG_LIBDIR: /nonexistent
       PKG_CONFIG_ALLOW_CROSS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.rust_target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           key: ${{ matrix.rust_target }}
+          lookup-only: true
 
       - name: Install build, cross and packaging tools
         run: |
@@ -59,14 +70,43 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "${GITHUB_REF_NAME}" = "v$(tr -d '[:space:]' < VERSION)"
 
-      - name: Workspace tests
-        if: matrix.arch == 'x86_64'
-        run: cargo test --workspace --locked
-
       - name: Build Darky binary
         run: |
           cargo build --release --locked -p darky --target "${{ matrix.rust_target }}"
           test -x "target/${{ matrix.rust_target }}/release/darky"
+
+      - name: Verify ELF hardening
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.rust_target }}/release/darky"
+          file "$bin"
+
+          # PIE executable.
+          readelf -h "$bin" | grep -qE 'Type:[[:space:]]+DYN'
+
+          # Non-executable stack (GNU_STACK present and without the E flag).
+          readelf -W -l "$bin" | awk '
+            $1 == "GNU_STACK" {
+              found = 1
+              if ($0 ~ /RWE/) exec_flag = 1
+            }
+            END { exit (found && !exec_flag) ? 0 : 1 }
+          '
+
+          # Full/partial RELRO segment present.
+          readelf -W -l "$bin" | grep -q 'GNU_RELRO'
+
+          # No RPATH/RUNPATH entries.
+          if readelf -W -d "$bin" | grep -qE '(RPATH|RUNPATH)'; then
+            echo "ELF binary contains RPATH/RUNPATH" >&2
+            exit 1
+          fi
+
+          # Stripped: no .symtab section remains.
+          if readelf -S -W "$bin" | grep -qE '[[:space:]]\.symtab([[:space:]]|$)'; then
+            echo "ELF binary is not stripped (.symtab present)" >&2
+            exit 1
+          fi
 
       - name: Build packages
         run: |
@@ -76,7 +116,7 @@ jobs:
             --out "packaging/out/${{ matrix.arch }}"
 
       - name: Upload architecture packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: packages-${{ matrix.arch }}
           path: |
@@ -87,14 +127,21 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build]
+    environment: release
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
+      actions: read
+      attestations: write
       contents: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Download architecture artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: packages-*
           path: dist
@@ -137,15 +184,31 @@ jobs:
               esac
             done
           done
+          python3 scripts/generate-sbom.py \
+            --lockfile Cargo.lock \
+            --version-file VERSION \
+            --output release/sbom-rust.cdx.json
           count="$(find release -maxdepth 1 -type f | wc -l)"
-          if [ "$count" -ne 20 ]; then
-            echo "Expected 20 release assets, found $count" >&2
+          if [ "$count" -ne 21 ]; then
+            echo "Expected 21 release assets (20 packages + SBOM), found $count" >&2
             find release -maxdepth 1 -type f -printf '%f\n' | sort >&2
             exit 1
           fi
           mapfile -t names < <(LC_ALL=C ls release)
           (cd release && sha256sum "${names[@]}" > SHA256SUMS)
           ls -lh release
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: release/*
+
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest@ce27ba3b4a9a139d9a20a4a07d69fabb52f1e5bc # v2.4.0
+        with:
+          subject-path: release/*
+          predicate-type: https://cyclonedx.org/bom
+          predicate-path: release/sbom-rust.cdx.json
 
       - name: Publish release (refuse to overwrite)
         env:
@@ -160,8 +223,21 @@ jobs:
             exit 1
           fi
           notes="$(cat RELEASE_NOTES.md)"
+          verify_note="$(cat <<'EOF'
+
+          ## Verification
+
+          Verify a downloaded release asset with GitHub CLI:
+
+          ```sh
+          gh attestation verify <asset> --repo "$GITHUB_REPOSITORY"
+          ```
+
+          Verify checksums with `sha256sum -c SHA256SUMS`.
+          EOF
+          )"
           gh release create "$tag" release/* \
             --title "Darky ${version}" \
             --target "${GITHUB_SHA}" \
-            --notes "$notes" \
+            --notes "${notes}${verify_note}" \
             --generate-notes

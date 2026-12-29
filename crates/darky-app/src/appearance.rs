@@ -168,9 +168,17 @@ pub fn detect_system_light() -> Option<bool> {
     )
 }
 
+/// Whether the background appearance thread should query the desktop.
+/// Gating on `mode == "system"` avoids spawning `gdbus`/`gsettings` while a
+/// fixed dark or light mode is active.
+fn should_poll_appearance(watch_system_mode: &AtomicBool) -> bool {
+    watch_system_mode.load(Ordering::Acquire)
+}
+
 pub struct SystemAppearance {
     rx: Receiver<Option<bool>>,
     stop: Arc<AtomicBool>,
+    watch_system_mode: Arc<AtomicBool>,
 }
 
 impl Drop for SystemAppearance {
@@ -180,17 +188,36 @@ impl Drop for SystemAppearance {
 }
 
 impl SystemAppearance {
-    pub fn start(poll: Duration) -> Self {
+    pub fn start(poll: Duration, system_mode: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let watch_system_mode = Arc::new(AtomicBool::new(system_mode));
         let thread_stop = Arc::clone(&stop);
+        let thread_watch = Arc::clone(&watch_system_mode);
         let _ = std::thread::Builder::new()
             .name("darky-appearance".into())
             .spawn(move || {
-                let mut last = detect_system_light();
+                // `None` means no preference has been delivered yet; the first
+                // successful read always produces an initial notification.
+                let mut last: Option<Option<bool>> = None;
                 loop {
-                    // Sleep in short slices so dropping the handle stops the
-                    // polling thread even when the appearance never changes.
+                    if thread_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if should_poll_appearance(&thread_watch) {
+                        let current = detect_system_light();
+                        if last != Some(current) {
+                            last = Some(current);
+                            if tx.send(current).is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        last = None;
+                    }
+                    // Sleep in short slices so dropping the handle or switching
+                    // appearance mode reacts promptly without spawning commands
+                    // while a fixed mode is active.
                     let mut remaining = poll;
                     while !remaining.is_zero() {
                         if thread_stop.load(Ordering::Relaxed) {
@@ -200,19 +227,18 @@ impl SystemAppearance {
                         std::thread::sleep(chunk);
                         remaining = remaining.saturating_sub(chunk);
                     }
-                    if thread_stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let current = detect_system_light();
-                    if current != last {
-                        last = current;
-                        if tx.send(current).is_err() {
-                            break;
-                        }
-                    }
                 }
             });
-        Self { rx, stop }
+        Self {
+            rx,
+            stop,
+            watch_system_mode,
+        }
+    }
+
+    /// Enable or disable background system-appearance polling.
+    pub fn set_system_mode(&self, system_mode: bool) {
+        self.watch_system_mode.store(system_mode, Ordering::Release);
     }
 
     /// Drain pending notifications and return the newest preference.
@@ -322,5 +348,19 @@ mod tests {
         assert!(!gtk_theme_prefers_light("Adwaita-dark"));
         assert!(gtk_theme_prefers_light("Adwaita"));
         assert!(!gtk_theme_prefers_light("Breeze-Dark"));
+    }
+
+    #[test]
+    fn appearance_polling_is_gated_by_system_mode() {
+        let watch = AtomicBool::new(false);
+        assert!(!should_poll_appearance(&watch));
+        watch.store(true, Ordering::Release);
+        assert!(should_poll_appearance(&watch));
+
+        // With system mode off the background thread must not deliver an
+        // initial detection or spawn external commands.
+        let mut appearance = SystemAppearance::start(Duration::from_millis(40), false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(appearance.poll(), None);
     }
 }

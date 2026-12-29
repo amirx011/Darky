@@ -2,6 +2,78 @@
 
 use darky_term::Terminal;
 
+fn assert_title_clean(title: &str) {
+    assert!(
+        !title.chars().any(char::is_control),
+        "control character survived in title: {title:?}"
+    );
+}
+
+#[test]
+fn osc_titles_strip_control_characters_for_0_1_and_2() {
+    let hostile = "\r\n\x01\x08\x7fHIDDEN\x1b[31mTITLE";
+    for code in ["0", "1", "2"] {
+        let mut t = Terminal::new(20, 3, 100);
+        let seq = format!("\x1b]{code};{hostile}\x07");
+        t.feed(seq.as_bytes());
+        assert_title_clean(&t.title);
+
+        // Repeating the sequence with a BEL-terminated payload and a ST
+        // terminator must keep the stored title clean as well.
+        t.feed(format!("\x1b]{code};ok\r\n\x01title\x1b\\").as_bytes());
+        assert_title_clean(&t.title);
+    }
+
+    let mut t = Terminal::new(20, 3, 100);
+    t.feed(b"\x1b]2;safe\x07\x1b]1;evil\r\n\x01\x08\x7fpayload\x07");
+    assert_eq!(t.title, "safe");
+}
+
+#[test]
+fn window_reporting_and_decrqcra_do_not_emit_responses() {
+    let mut t = Terminal::new(20, 3, 100);
+    for seq in [
+        b"\x1b[20t" as &[u8],
+        b"\x1b[21t",
+        b"\x1b[1;1;2;3*y",
+        b"\x1b[0;0;80;24*y",
+        b"\x1b[?1;1;2;3*y",
+    ] {
+        t.feed(seq);
+        let responses = t.take_responses();
+        assert!(
+            responses.is_empty(),
+            "sequence {:?} leaked response bytes: {:?}",
+            String::from_utf8_lossy(seq),
+            responses
+        );
+    }
+    assert!(t.drain_input().is_empty());
+}
+
+#[test]
+fn inline_graphics_rejects_indirect_transmission_mediums() {
+    for medium in ["f", "t", "s"] {
+        let mut t = Terminal::new(20, 3, 100);
+        let payload = format!("\x1b_Ga=t,f=32,t={medium},i=1;AAAA\x1b\\");
+        t.feed(payload.as_bytes());
+        let responses = t.take_responses();
+        let text = String::from_utf8_lossy(&responses);
+        assert!(
+            text.contains("ENOTSUP"),
+            "medium t={medium} was not rejected with ENOTSUP: {text:?}"
+        );
+        assert!(
+            t.graphics.images.is_empty(),
+            "medium t={medium} must not create an image"
+        );
+        assert!(
+            t.graphics.placements.is_empty(),
+            "medium t={medium} must not create a placement"
+        );
+    }
+}
+
 fn row_text(term: &Terminal, row: usize) -> String {
     term.lines()[row]
         .cells

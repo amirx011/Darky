@@ -234,7 +234,7 @@ impl ThemeContext {
         let override_theme = std::env::var("DARKY_ICON_THEME")
             .ok()
             .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
+            .filter(|v| safe_theme_name(v));
         let desktop = std::env::var("XDG_CURRENT_DESKTOP")
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -278,7 +278,9 @@ impl ThemeContext {
 
     fn active_theme(&self) -> String {
         if let Some(theme) = &self.override_theme {
-            return theme.clone();
+            if safe_theme_name(theme) {
+                return theme.clone();
+            }
         }
         if let Ok(text) = std::fs::read_to_string(self.config_home.join("kdeglobals")) {
             if let Some(theme) = parse_kde_icon_theme(&text) {
@@ -297,6 +299,24 @@ impl ThemeContext {
         }
         "hicolor".to_string()
     }
+}
+
+/// Reject theme names that could escape the icon search roots. Theme names are
+/// single directory components, so separators are rejected as well.
+fn safe_theme_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('\0')
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+/// Reject absolute or parent-traversing relative subdirectories from
+/// `index.theme` (`Directories=`/`ScaledDirectories=`). Normal nested paths
+/// such as `22x22/actions` remain valid.
+fn safe_theme_subdir(path: &str) -> bool {
+    !path.is_empty() && !path.starts_with('/') && !path.contains('\0') && !path.contains("..")
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
@@ -345,7 +365,7 @@ pub fn parse_kwin_decoration(text: &str) -> Option<KdeDecoration> {
                 library = value.to_string();
                 found = true;
             }
-            "theme" => {
+            "theme" if safe_theme_name(value) => {
                 theme = value.to_string();
                 found = true;
             }
@@ -356,7 +376,7 @@ pub fn parse_kwin_decoration(text: &str) -> Option<KdeDecoration> {
 }
 
 fn kde_aurorae_theme_dir(ctx: &ThemeContext, theme: &str) -> Option<PathBuf> {
-    if theme.trim().is_empty() {
+    if !safe_theme_name(theme) {
         return None;
     }
     let mut dirs = Vec::new();
@@ -388,10 +408,10 @@ fn gsettings_icon_theme() -> Option<String> {
     }
     let value = String::from_utf8_lossy(&output.stdout);
     let value = value.trim().trim_matches('\'').trim_matches('"');
-    if value.is_empty() {
-        None
-    } else {
+    if safe_theme_name(value) {
         Some(value.to_string())
+    } else {
+        None
     }
 }
 
@@ -412,7 +432,7 @@ pub fn parse_kde_icon_theme(text: &str) -> Option<String> {
         };
         if key.trim() == "Theme" {
             let value = value.trim();
-            if !value.is_empty() {
+            if safe_theme_name(value) {
                 return Some(value.to_string());
             }
         }
@@ -429,7 +449,7 @@ pub fn parse_gtk_icon_theme(text: &str) -> Option<String> {
         };
         if key.trim() == "gtk-icon-theme-name" {
             let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
+            if safe_theme_name(value) {
                 return Some(value.to_string());
             }
         }
@@ -455,14 +475,22 @@ fn parse_index_theme(text: &str) -> (Vec<String>, Vec<String>) {
         };
         match key.trim() {
             "Directories" | "ScaledDirectories" => {
-                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for entry in value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| safe_theme_subdir(s))
+                {
                     if !dirs.iter().any(|existing| existing == entry) {
                         dirs.push(entry.to_string());
                     }
                 }
             }
             "Inherits" => {
-                for entry in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for entry in value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| safe_theme_name(s))
+                {
                     if !inherits.iter().any(|existing| existing == entry) {
                         inherits.push(entry.to_string());
                     }
@@ -479,7 +507,7 @@ fn theme_chain(base_dirs: &[PathBuf], theme: &str) -> Vec<String> {
     let mut queue = VecDeque::new();
     queue.push_back(theme.to_string());
     while let Some(name) = queue.pop_front() {
-        if name.is_empty() || chain.iter().any(|existing| existing == &name) {
+        if !safe_theme_name(&name) || chain.iter().any(|existing| existing == &name) {
             continue;
         }
         let mut inherits = Vec::new();
@@ -497,7 +525,7 @@ fn theme_chain(base_dirs: &[PathBuf], theme: &str) -> Vec<String> {
         }
         chain.push(name);
         for parent in inherits {
-            if !chain.iter().any(|existing| existing == &parent) {
+            if safe_theme_name(&parent) && !chain.iter().any(|existing| existing == &parent) {
                 queue.push_back(parent);
             }
         }
@@ -509,11 +537,17 @@ fn theme_chain(base_dirs: &[PathBuf], theme: &str) -> Vec<String> {
 }
 
 fn theme_dirs(base: &Path, theme: &str) -> Vec<PathBuf> {
+    if !safe_theme_name(theme) {
+        return Vec::new();
+    }
     let theme_dir = base.join(theme);
     let mut dirs = Vec::new();
     if let Ok(text) = std::fs::read_to_string(theme_dir.join("index.theme")) {
         let (entries, _) = parse_index_theme(&text);
         for entry in entries {
+            if !safe_theme_subdir(&entry) {
+                continue;
+            }
             let dir = theme_dir.join(entry);
             if !dirs.iter().any(|existing| existing == &dir) {
                 dirs.push(dir);
@@ -563,6 +597,9 @@ struct Candidate {
 fn find_icon(base_dirs: &[PathBuf], chain: &[String], name: &str) -> Option<PathBuf> {
     let names = [name.to_string(), format!("{name}-symbolic")];
     for theme in chain {
+        if !safe_theme_name(theme) {
+            continue;
+        }
         for base in base_dirs {
             let theme_dir = base.join(theme);
             if !theme_dir.is_dir() {
@@ -682,10 +719,17 @@ fn load_aurorae_icon(path: &Path) -> Option<SourceIcon> {
 }
 
 fn find_css_color(svg: &str, start: usize) -> Option<String> {
-    let mut search_from = start;
+    let mut search_from = start.min(svg.len());
     while let Some(offset) = svg[search_from..].find("color") {
         let idx = search_from + offset;
         search_from = idx + 5;
+        // Match the `color` property itself, not a suffix such as
+        // `background-color` / `border-color` or an identifier fragment.
+        if let Some(prev) = svg[..idx].chars().next_back() {
+            if prev.is_ascii_alphanumeric() || prev == '-' || prev == '_' {
+                continue;
+            }
+        }
         let rest = svg[search_from..].trim_start();
         let Some(rest) = rest.strip_prefix(':') else {
             continue;
@@ -994,6 +1038,68 @@ mod tests {
         assert!(detect_monochrome(&gray));
         let transparent = vec![255, 0, 0, 0, 0, 0, 0, 0];
         assert!(detect_monochrome(&transparent));
+    }
+
+    #[test]
+    fn css_color_requires_property_boundary() {
+        let svg = "background-color:#000000; color:#ffffff;";
+        assert_eq!(find_css_color(svg, 0).as_deref(), Some("#ffffff"));
+        let style = ".ColorScheme-Text { background-color: #111111; color: #abcdef; }";
+        let start = style.find(".ColorScheme-Text").unwrap();
+        assert_eq!(find_css_color(style, start).as_deref(), Some("#abcdef"));
+        assert_eq!(find_css_color("mycolor:#123456;", 0), None);
+    }
+
+    #[test]
+    fn rejects_theme_and_subdirectory_traversal() {
+        assert!(safe_theme_name("Papirus-Dark"));
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "foo/bar",
+            "foo\0bar",
+            "a\\b",
+        ] {
+            assert!(!safe_theme_name(bad), "accepted unsafe theme {bad:?}");
+        }
+        assert!(safe_theme_subdir("22x22/actions"));
+        for bad in ["", "/etc/passwd", "../escape", "22x22/../../etc", "a\0b"] {
+            assert!(!safe_theme_subdir(bad), "accepted unsafe subdir {bad:?}");
+        }
+        assert_eq!(parse_kde_icon_theme("[Icons]\nTheme=../../etc\n"), None);
+        assert_eq!(
+            parse_gtk_icon_theme("[Settings]\ngtk-icon-theme-name=/tmp/evil\n"),
+            None
+        );
+        let rc = "[org.kde.kdecoration2]\nlibrary=org.kde.aurorae\ntheme=../evil\n";
+        let deco = parse_kwin_decoration(rc).expect("library still parsed");
+        assert_eq!(deco.theme, "");
+
+        let root = temp_dir("traversal");
+        let base = root.join("icons");
+        let child = base.join("child");
+        let escape = root.join("escape");
+        std::fs::create_dir_all(child.join("22x22/actions")).unwrap();
+        std::fs::create_dir_all(&escape).unwrap();
+        std::fs::write(
+            child.join("index.theme"),
+            "[Icon Theme]\nInherits=../escape,/etc,parent\nDirectories=../../escape,22x22/actions\n",
+        )
+        .unwrap();
+        std::fs::write(
+            escape.join("window-close.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .unwrap();
+        let dirs = vec![base];
+        let chain = theme_chain(&dirs, "../child");
+        assert_eq!(chain, vec!["hicolor"]);
+        let chain = theme_chain(&dirs, "child");
+        assert_eq!(chain, vec!["child", "parent", "hicolor"]);
+        let resolved = theme_dirs(&dirs[0], "child");
+        assert_eq!(resolved, vec![child.join("22x22/actions")]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

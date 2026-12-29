@@ -1,10 +1,19 @@
 //! Darky — native GPU terminal app (winit + wgpu + darky-term).
 
+#![forbid(unsafe_code)]
+
 pub mod appearance;
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_api;
 pub mod i18n;
 mod icons;
 pub mod integrations;
 pub mod ui;
+
+#[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
+mod security_tests;
 
 use arboard::Clipboard;
 use darky_core::config as app_config;
@@ -22,6 +31,7 @@ use darky_term::{
 use i18n::{detect_lang, fmt_arg, fmt_num, messages, Lang};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use ui::{
@@ -74,6 +84,29 @@ type PtyQueue = Arc<Mutex<VecDeque<(usize, PtyEvent)>>>;
 type ShellInstallSlot = Arc<Mutex<Option<(String, Result<std::path::PathBuf, String>)>>>;
 type StarshipInstallSlot = Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>;
 
+/// Queue a PTY event, wake the UI immediately, then apply bounded
+/// back-pressure while the queue is over capacity. `shutdown` lets a closed
+/// tab or exiting app break the wait without stalling the reader thread.
+fn enqueue_pty_event(
+    queued: &PtyQueue,
+    tab_id: usize,
+    event: PtyEvent,
+    wake: impl FnOnce(),
+    shutdown: &AtomicBool,
+) {
+    if let Ok(mut queue) = queued.lock() {
+        queue.push_back((tab_id, event));
+    }
+    wake();
+    while !shutdown.load(Ordering::Acquire) {
+        let over_capacity = queued.lock().map(|q| q.len() > 256).unwrap_or(false);
+        if !over_capacity {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Base wheel/touchpad scrolling speed multiplier.
 const SCROLL_SPEED_SCALE: f32 = 1.3;
 /// Pixels scrolled per wheel notch in the settings panel.
@@ -101,6 +134,11 @@ fn wheel_burst_multiplier(notches: f32) -> f32 {
 }
 /// How long copy/paste status feedback stays on screen.
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
+
+/// Maximum characters accepted in the search bar and command palette queries.
+/// Keeps pathological clipboard pastes from reaching the text shaper.
+const SEARCH_INPUT_MAX_CHARS: usize = 512;
+const PALETTE_INPUT_MAX_CHARS: usize = 256;
 
 /// Next scroll offset for the settings panel. Kept pure so the speed and
 /// clamping rules are covered by unit tests.
@@ -172,6 +210,8 @@ struct Tab {
     title: String,
     cwd: String,
     selection: Option<Selection>,
+    /// Set when this pane closes so its PTY reader thread stops waiting.
+    shutdown: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,6 +411,10 @@ struct App {
     window: Option<Arc<dyn Window>>,
     window_id: Option<WindowId>,
     window_focused: bool,
+    /// Last title applied to the platform window, to avoid redundant updates.
+    window_title: String,
+    /// Set by UI actions that need the event loop to exit cleanly.
+    exit_requested: bool,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
     logos: Vec<Image>,
@@ -659,8 +703,13 @@ impl App {
         } else if let Err(err) = app_config::save_conf(&config.to_conf()) {
             eprintln!("darky: could not create darky.conf: {err}");
         }
-        let system_light = appearance::detect_system_light();
-        let appearance = appearance::SystemAppearance::start(Duration::from_millis(1500));
+        // Let the background poller deliver the initial system preference;
+        // never run gdbus/gsettings synchronously on the UI startup path.
+        let system_light = None;
+        let appearance = appearance::SystemAppearance::start(
+            Duration::from_millis(1500),
+            config.mode == "system",
+        );
         let lang = detect_lang();
         let now = Instant::now();
         let config_stamp = config_stamp();
@@ -712,6 +761,8 @@ impl App {
             window: None,
             window_id: None,
             window_focused: true,
+            window_title: String::new(),
+            exit_requested: false,
             gpu: None,
             renderer: None,
             logos,
@@ -775,6 +826,21 @@ impl App {
     fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    fn sync_window_title(&mut self) {
+        let next = self
+            .tabs
+            .get(self.active)
+            .map(|tab| window_title_for(&tab.terminal.title))
+            .unwrap_or_else(|| "Darky".to_string());
+        if next == self.window_title {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.set_title(&next);
+            self.window_title = next;
         }
     }
 
@@ -897,6 +963,8 @@ impl App {
     }
 
     fn apply_config(&mut self) {
+        self.appearance
+            .set_system_mode(self.config.mode == "system");
         let mono = effective_mono(&self.config);
         if let Some(renderer) = &mut self.renderer {
             renderer.mono_family = mono;
@@ -1031,6 +1099,8 @@ impl App {
         .is_some_and(|t| t.light);
         let queued = Arc::clone(&self.pty_events);
         let proxy = self.proxy.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reader_shutdown = Arc::clone(&shutdown);
         let pty_id = match self.pty.spawn(
             shell,
             Some(initial_cwd.clone()),
@@ -1040,14 +1110,13 @@ impl App {
             pixel_h.min(u16::MAX as u32) as u16,
             light_theme,
             move |event| {
-                if let Ok(mut queue) = queued.lock() {
-                    queue.push_back((tab_id, event));
-                }
-                // Back-pressure: let the kernel buffer fill so the child slows down.
-                while queued.lock().map(|q| q.len() > 256).unwrap_or(false) {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                proxy.wake_up();
+                enqueue_pty_event(
+                    &queued,
+                    tab_id,
+                    event,
+                    || proxy.wake_up(),
+                    reader_shutdown.as_ref(),
+                );
             },
         ) {
             Ok(id) => Some(id),
@@ -1074,6 +1143,7 @@ impl App {
             title,
             cwd: initial_cwd,
             selection: None,
+            shutdown,
         };
         self.tabs.push(tab);
         let index = self.tabs.len() - 1;
@@ -1101,6 +1171,7 @@ impl App {
         let tab = self.tabs.remove(index);
         let tab_id = tab.id;
         let group = tab.group;
+        tab.shutdown.store(true, Ordering::Release);
         if let Some(id) = tab.pty {
             let _ = self.pty.close(id);
         }
@@ -1125,6 +1196,7 @@ impl App {
             self.active = 0;
             self.clear_pointer_interaction();
             self.refresh_active_grid();
+            self.sync_window_title();
             self.flush_save();
             return;
         }
@@ -1151,6 +1223,7 @@ impl App {
         if was_active {
             self.report_focus_transition(None, Some(self.active));
         }
+        self.sync_window_title();
     }
 
     fn clear_pointer_interaction(&mut self) {
@@ -1280,6 +1353,7 @@ impl App {
                 if self.search_open {
                     self.recompute_search();
                 }
+                self.sync_window_title();
                 self.request_redraw();
             }
         }
@@ -1406,6 +1480,17 @@ impl App {
                         &mut tab.selection,
                     );
                     self.process_tab_effects(index);
+                    if index == self.active {
+                        refresh_search_after_scrollback_clear(
+                            &self.tabs[index].terminal,
+                            clears_before,
+                            &self.search_query,
+                            self.search_case,
+                            self.search_regex,
+                            &mut self.search_matches,
+                            &mut self.search_current,
+                        );
+                    }
                 }
                 PtyEvent::Exit { code } => {
                     let code =
@@ -1806,9 +1891,7 @@ impl App {
         }
         if mods.control_key() && pk == Some(KeyCode::KeyV) {
             if let Some(text) = self.clipboard_fetch() {
-                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                if !filtered.is_empty() {
-                    self.search_query.push_str(&filtered);
+                if append_input_limited(&mut self.search_query, &text, SEARCH_INPUT_MAX_CHARS) {
                     self.recompute_search();
                     self.request_redraw();
                 }
@@ -1848,9 +1931,7 @@ impl App {
         let Some(text) = &event.text else {
             return;
         };
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-        if !filtered.is_empty() {
-            self.search_query.push_str(&filtered);
+        if append_input_limited(&mut self.search_query, text, SEARCH_INPUT_MAX_CHARS) {
             self.recompute_search();
             self.request_redraw();
         }
@@ -2010,9 +2091,7 @@ impl App {
         }
         if self.modifiers.control_key() && pk == Some(KeyCode::KeyV) {
             if let Some(text) = self.clipboard_fetch() {
-                let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                if !filtered.is_empty() {
-                    self.palette_query.push_str(&filtered);
+                if append_input_limited(&mut self.palette_query, &text, PALETTE_INPUT_MAX_CHARS) {
                     self.palette_selected = 0;
                     self.refresh_palette();
                     self.request_redraw();
@@ -2077,9 +2156,7 @@ impl App {
         let Some(text) = &event.text else {
             return;
         };
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-        if !filtered.is_empty() {
-            self.palette_query.push_str(&filtered);
+        if append_input_limited(&mut self.palette_query, text, PALETTE_INPUT_MAX_CHARS) {
             self.palette_selected = 0;
             self.refresh_palette();
             self.request_redraw();
@@ -2090,12 +2167,9 @@ impl App {
         match id {
             "new_tab" => self.add_tab(),
             "close_pane" => {
-                if self.tabs.len() > 1
-                    || self
-                        .active_group()
-                        .is_some_and(|g| self.split_trees.contains_key(&g))
-                {
-                    self.close_tab(self.active);
+                self.close_tab(self.active);
+                if palette_close_closes_window(self.tabs.len()) {
+                    self.exit_requested = true;
                 }
             }
             "split_right" => self.split_pane(SplitAxis::Columns),
@@ -2914,9 +2988,7 @@ impl App {
             return;
         }
         if self.palette_open {
-            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !filtered.is_empty() {
-                self.palette_query.push_str(&filtered);
+            if append_input_limited(&mut self.palette_query, text, PALETTE_INPUT_MAX_CHARS) {
                 self.palette_selected = 0;
                 self.refresh_palette();
                 self.request_redraw();
@@ -2924,9 +2996,7 @@ impl App {
             return;
         }
         if self.search_open {
-            let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !filtered.is_empty() {
-                self.search_query.push_str(&filtered);
+            if append_input_limited(&mut self.search_query, text, SEARCH_INPUT_MAX_CHARS) {
                 self.recompute_search();
                 self.request_redraw();
             }
@@ -3673,6 +3743,7 @@ impl App {
         let Some(window) = self.window.clone() else {
             return;
         };
+        self.sync_window_title();
         let size = window.surface_size();
         if size.width == 0 || size.height == 0 || self.gpu.is_none() || self.renderer.is_none() {
             return;
@@ -3680,13 +3751,15 @@ impl App {
         {
             let gpu = self.gpu.as_mut().unwrap();
             if gpu.config.width != size.width || gpu.config.height != size.height {
-                let (cfg, transparent) = configure_surface(
+                let Some((cfg, transparent)) = configure_surface(
                     &gpu.surface,
                     &gpu.adapter,
                     &gpu.device,
                     size.width,
                     size.height,
-                );
+                ) else {
+                    return;
+                };
                 gpu.config = cfg;
                 gpu.transparent = transparent;
             }
@@ -3880,15 +3953,16 @@ impl App {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                let (cfg, transparent) = configure_surface(
+                if let Some((cfg, transparent)) = configure_surface(
                     &gpu.surface,
                     &gpu.adapter,
                     &gpu.device,
                     gpu.config.width.max(1),
                     gpu.config.height.max(1),
-                );
-                gpu.config = cfg;
-                gpu.transparent = transparent;
+                ) {
+                    gpu.config = cfg;
+                    gpu.transparent = transparent;
+                }
                 window.request_redraw();
                 return;
             }
@@ -3921,6 +3995,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        for tab in &self.tabs {
+            tab.shutdown.store(true, Ordering::Release);
+        }
         self.flush_save();
         self.pty.close_all();
     }
@@ -3990,18 +4067,23 @@ impl ApplicationHandler for App {
                 }
             };
         let size = window.surface_size();
-        let (config, transparent) = configure_surface(
+        let Some((config, transparent)) = configure_surface(
             &surface,
             &adapter,
             &device,
             size.width.max(1),
             size.height.max(1),
-        );
+        ) else {
+            eprintln!("darky: surface has no usable format or present mode");
+            event_loop.exit();
+            return;
+        };
         let mut renderer = Renderer::new(&device, &queue, config.format, config.alpha_mode);
         renderer.mono_family = effective_mono(&self.config);
 
         self.window_id = Some(window_id);
         self.window = Some(window);
+        self.sync_window_title();
         self.renderer = Some(renderer);
         self.gpu = Some(Gpu {
             _instance: instance,
@@ -4232,6 +4314,12 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if self.exit_requested {
+            self.exit_requested = false;
+            self.flush_save();
+            event_loop.exit();
+            return;
+        }
         self.poll_shell_install();
         self.poll_starship_install();
         if let Some(system_light) = self.appearance.poll() {
@@ -5033,6 +5121,9 @@ fn command_output_range(marks: &[(char, u64)], clicked: i64) -> Option<(u64, u64
     None
 }
 
+const SEARCH_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+const SEARCH_RESULT_CAP: usize = 500;
+
 fn search_terminal(
     term: &Terminal,
     query: &str,
@@ -5050,7 +5141,7 @@ fn search_terminal(
     };
     let Ok(re) = regex::RegexBuilder::new(&pattern)
         .case_insensitive(!case_sensitive)
-        .size_limit(256 * 1024)
+        .size_limit(SEARCH_REGEX_SIZE_LIMIT)
         .build()
     else {
         return matches;
@@ -5091,7 +5182,7 @@ fn search_terminal(
                 start,
                 end: end.max(start + 1),
             });
-            if matches.len() >= 500 {
+            if matches.len() >= SEARCH_RESULT_CAP {
                 matches.reverse();
                 return matches;
             }
@@ -5352,6 +5443,13 @@ fn file_uri_to_path(uri: &str) -> Option<String> {
     } else {
         return None;
     };
+    let path = String::from_utf8(percent_decode(raw)).ok()?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Decode `%XX` percent-escapes to raw bytes. Malformed or incomplete escapes
+/// are preserved literally so a hostile URI cannot panic or drop bytes.
+fn percent_decode(raw: &str) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -5367,8 +5465,7 @@ fn file_uri_to_path(uri: &str) -> Option<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    let path = String::from_utf8(out).ok()?;
-    (!path.is_empty()).then_some(path)
+    out
 }
 
 fn looks_like_drop_path(line: &str) -> bool {
@@ -5449,7 +5546,7 @@ fn is_unsafe_paste(text: &str, bracketed: bool) -> bool {
 
 /// Find plain URLs in a logical line and return byte ranges.
 fn find_urls(text: &str) -> Vec<(usize, usize, String)> {
-    const PREFIXES: [&str; 5] = ["https://", "http://", "file://", "mailto:", "www."];
+    const PREFIXES: [&str; 4] = ["https://", "http://", "mailto:", "www."];
     let mut out = Vec::new();
     let mut index = 0usize;
     while index < text.len() {
@@ -5504,6 +5601,67 @@ fn find_urls(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Append filtered user input up to a character limit. Control characters are
+/// dropped; truncation always happens on a Unicode scalar boundary.
+fn append_input_limited(target: &mut String, text: &str, max_chars: usize) -> bool {
+    let remaining = max_chars.saturating_sub(target.chars().count());
+    if remaining == 0 {
+        return false;
+    }
+    let before = target.len();
+    target.extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+    target.len() != before
+}
+
+/// Truncate a display string to at most `max_chars` without splitting UTF-8.
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+/// Format the active terminal title for the platform window. Terminal titles
+/// are already sanitized by the VT parser; this guards tests/direct callers
+/// and trims blank titles back to the application name.
+fn window_title_for(terminal_title: &str) -> String {
+    let clean: String = terminal_title.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "Darky".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Closing the last remaining tab/pane should also exit the event loop.
+fn palette_close_closes_window(remaining_tabs: usize) -> bool {
+    remaining_tabs == 0
+}
+
+/// Recompute search matches after the terminal discards its scrollback so
+/// stale absolute-row highlights cannot linger.
+fn refresh_search_after_scrollback_clear(
+    term: &Terminal,
+    clears_before: u64,
+    query: &str,
+    case_sensitive: bool,
+    regex: bool,
+    matches: &mut Vec<SearchMatch>,
+    current: &mut usize,
+) -> bool {
+    if term.scrollback_clears == clears_before {
+        return false;
+    }
+    matches.clear();
+    *current = 0;
+    if !query.is_empty() {
+        *matches = search_terminal(term, query, case_sensitive, regex);
+        *current = matches.len().saturating_sub(1);
+    }
+    true
+}
+
 /// Normalize clipboard text before sending it to the shell. Control characters
 /// other than CR/TAB are dropped so an embedded `ESC[201~` cannot terminate
 /// bracketed paste and turn the remainder into typed input.
@@ -5516,10 +5674,16 @@ fn normalize_paste(text: &str) -> String {
 }
 
 fn url_scheme_allowed(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
     let allowed = ["http://", "https://", "mailto:"];
     allowed.iter().any(|scheme| {
         url.get(..scheme.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+            && url
+                .get(scheme.len()..)
+                .is_some_and(|body| !body.trim().is_empty())
     })
 }
 
@@ -5560,6 +5724,51 @@ pub fn run_desktop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_backpressure_wakes_before_wait_and_exits_on_shutdown() {
+        let queued: PtyQueue = Arc::new(Mutex::new(VecDeque::new()));
+        for i in 0..257usize {
+            queued.lock().unwrap().push_back((
+                i,
+                PtyEvent::Error {
+                    message: String::new(),
+                },
+            ));
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_queue = Arc::clone(&queued);
+        let worker_shutdown = Arc::clone(&shutdown);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            enqueue_pty_event(
+                &worker_queue,
+                99,
+                PtyEvent::Exit { code: Some(0) },
+                || {
+                    let _ = wake_tx.send(());
+                },
+                worker_shutdown.as_ref(),
+            );
+        });
+        // The UI is woken even though the queue is still over capacity and the
+        // helper remains in its back-pressure wait.
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader must wake UI before back-pressure wait");
+        assert_eq!(queued.lock().unwrap().len(), 258);
+        assert!(!worker.is_finished(), "reader should still be waiting");
+
+        shutdown.store(true, Ordering::Release);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = worker.join();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("back-pressure wait must exit once shutdown is set");
+    }
 
     #[test]
     fn titlebar_logo_has_transparent_background_and_tints_to_foreground() {
@@ -5700,6 +5909,19 @@ mod tests {
         let found = find_urls("see (https://example.com/a). and www.test.org, ok");
         let urls: Vec<&str> = found.iter().map(|(_, _, url)| url.as_str()).collect();
         assert_eq!(urls, vec!["https://example.com/a", "https://www.test.org"]);
+    }
+
+    #[test]
+    fn url_scheme_allowlist_rejects_empty_bodies_and_controls() {
+        assert!(url_scheme_allowed("https://example.com"));
+        assert!(url_scheme_allowed("HTTP://example.com/path"));
+        assert!(url_scheme_allowed("mailto:user@example.com"));
+        assert!(!url_scheme_allowed("https://"));
+        assert!(!url_scheme_allowed("https://   "));
+        assert!(!url_scheme_allowed("mailto:"));
+        assert!(!url_scheme_allowed("https://example.com\n--flag"));
+        assert!(!url_scheme_allowed("https://example.com\x1b]0;x"));
+        assert!(!url_scheme_allowed("file:///etc/passwd"));
     }
 
     #[test]
@@ -6144,6 +6366,121 @@ mod tests {
         let found = find_urls("see http://a.example and https://b.example");
         let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
         assert_eq!(urls, vec!["http://a.example", "https://b.example"]);
+    }
+
+    #[test]
+    fn find_urls_ignores_file_scheme_that_cannot_be_opened() {
+        let found = find_urls("see file:///etc/passwd and https://example.com");
+        let urls: Vec<&str> = found.iter().map(|(_, _, u)| u.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com"]);
+    }
+
+    #[test]
+    fn search_and_palette_paste_caps_large_multibyte_input() {
+        let huge = "🦀سلامé".repeat(10_000);
+        assert!(huge.len() > 100_000);
+        let mut search = String::new();
+        assert!(append_input_limited(
+            &mut search,
+            &huge,
+            SEARCH_INPUT_MAX_CHARS
+        ));
+        assert_eq!(search.chars().count(), SEARCH_INPUT_MAX_CHARS);
+        assert!(search.starts_with("🦀سلام"));
+        assert!(!append_input_limited(
+            &mut search,
+            "more",
+            SEARCH_INPUT_MAX_CHARS
+        ));
+        let mut palette = String::new();
+        assert!(append_input_limited(
+            &mut palette,
+            &huge,
+            PALETTE_INPUT_MAX_CHARS
+        ));
+        assert_eq!(palette.chars().count(), PALETTE_INPUT_MAX_CHARS);
+
+        // Partial fills stop exactly at the cap without splitting a scalar.
+        let mut partial = String::new();
+        assert!(append_input_limited(
+            &mut partial,
+            &"é".repeat(240),
+            PALETTE_INPUT_MAX_CHARS
+        ));
+        assert!(append_input_limited(
+            &mut partial,
+            &"🦀".repeat(40),
+            PALETTE_INPUT_MAX_CHARS
+        ));
+        assert_eq!(partial.chars().count(), PALETTE_INPUT_MAX_CHARS);
+        assert!(partial.ends_with('🦀'));
+        assert_eq!(truncate_chars("é🦀a", 2), "é🦀");
+        assert_eq!(truncate_chars("abc", 8), "abc");
+
+        let mut clean = String::new();
+        assert!(append_input_limited(
+            &mut clean,
+            "a\nb\x1bc",
+            SEARCH_INPUT_MAX_CHARS
+        ));
+        assert_eq!(clean, "abc");
+    }
+
+    #[test]
+    fn scrollback_clear_recomputes_search_matches() {
+        let mut term = Terminal::new(20, 3, 50);
+        term.feed(b"needle one\r\nneedle two\r\nneedle three\r\nneedle four");
+        let clears_before = term.scrollback_clears;
+        let mut matches = search_terminal(&term, "needle", false, false);
+        let mut current = matches.len().saturating_sub(1);
+        assert!(term.scrollback_len() > 0);
+        assert_eq!(matches.len(), 4);
+        term.feed(b"\x1b[3J");
+        assert!(refresh_search_after_scrollback_clear(
+            &term,
+            clears_before,
+            "needle",
+            false,
+            false,
+            &mut matches,
+            &mut current,
+        ));
+        assert_eq!(term.scrollback_len(), 0);
+        let expected = search_terminal(&term, "needle", false, false);
+        assert_eq!(matches.len(), expected.len());
+        assert!(matches.len() < 4);
+        for (got, want) in matches.iter().zip(expected.iter()) {
+            assert_eq!(
+                (got.abs_row, got.start, got.end),
+                (want.abs_row, want.start, want.end)
+            );
+        }
+        assert_eq!(current, expected.len().saturating_sub(1));
+        assert!(!refresh_search_after_scrollback_clear(
+            &term,
+            term.scrollback_clears,
+            "needle",
+            false,
+            false,
+            &mut matches,
+            &mut current,
+        ));
+    }
+
+    #[test]
+    fn window_title_falls_back_and_strips_controls() {
+        assert_eq!(window_title_for(""), "Darky");
+        assert_eq!(window_title_for("   "), "Darky");
+        assert_eq!(window_title_for("\x1b\x07"), "Darky");
+        assert_eq!(window_title_for("  ~/project  "), "~/project");
+        assert_eq!(window_title_for("bad\x1b[31m"), "bad[31m");
+    }
+
+    #[test]
+    fn palette_close_exits_only_when_last_tab_is_gone() {
+        assert!(palette_close_closes_window(0));
+        assert!(!palette_close_closes_window(1));
+        assert!(!palette_close_closes_window(3));
     }
 
     #[test]

@@ -459,14 +459,25 @@ fn wait_child_exit_code(child: &SharedChild) -> Option<i32> {
     }
 }
 
+/// Convert a child PID to the actual `kill(2)` target, rejecting invalid PIDs
+/// (`<= 1` would signal init/our own process group; values above `i32::MAX`
+/// would wrap into a negative process-group target).
 #[cfg(unix)]
-fn signal_process(pid: u32, signal: i32, process_group: bool) {
+fn signal_target(pid: u32, process_group: bool) -> Option<i32> {
     if pid > 1 && pid <= i32::MAX as u32 {
-        let target = if process_group {
+        Some(if process_group {
             -(pid as i32)
         } else {
             pid as i32
-        };
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn signal_process(pid: u32, signal: i32, process_group: bool) {
+    if let Some(target) = signal_target(pid, process_group) {
         // SAFETY: `target` is a validated positive PID (or its process group)
         // and `signal` is a valid signal number supplied by this module.
         unsafe {
@@ -720,6 +731,127 @@ mod tests {
         assert!(err.contains("queue is full"), "unexpected error: {err}");
         manager.close(id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_write_backpressure_is_nonblocking_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("darky-pty-backpressure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stall.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some(script.to_string_lossy().into_owned()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn stall script");
+        let chunk = vec![b'x'; 64 * 1024];
+        let started = Instant::now();
+        let mut err = None;
+        for _ in 0..2048 {
+            if let Err(e) = manager.write_bytes(id, &chunk) {
+                err = Some(e);
+                break;
+            }
+        }
+        let elapsed = started.elapsed();
+        let err = err.expect("stalled PTY writer queue grew without bound");
+        assert!(err.contains("queue is full"), "unexpected error: {err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "writes blocked caller for {elapsed:?}"
+        );
+        let pending = manager
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .expect("session")
+            .pending
+            .load(Ordering::Acquire);
+        assert!(
+            pending <= MAX_PENDING_WRITE_BYTES,
+            "pending bytes {pending} exceeded cap {MAX_PENDING_WRITE_BYTES}"
+        );
+        // Writing after the queue is full must keep failing fast, not block.
+        let rejected_at = Instant::now();
+        assert!(manager.write_bytes(id, b"x").is_err());
+        assert!(rejected_at.elapsed() < Duration::from_millis(250));
+        manager.close(id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_close_reaps_child_without_zombie() {
+        let manager = PtyManager::new();
+        let id = manager
+            .spawn(
+                Some("/bin/sh".to_string()),
+                None,
+                80,
+                24,
+                0,
+                0,
+                false,
+                |_| {},
+            )
+            .expect("spawn shell");
+        let pid = {
+            let sessions = manager.sessions.lock().unwrap();
+            sessions.get(&id).expect("session").pid.expect("child pid")
+        };
+        assert!(pid_exists(pid as i32), "child should be alive");
+        manager.close(id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_exists(pid as i32) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_exists(pid as i32),
+            "child {pid} was left as a zombie after close()"
+        );
+        assert!(!manager.sessions.lock().unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn signal_target_rejects_invalid_pids_for_sighup() {
+        let hup = libc::SIGHUP;
+        assert_eq!(signal_target(0, false), None);
+        assert_eq!(signal_target(0, true), None);
+        assert_eq!(signal_target(1, false), None);
+        assert_eq!(signal_target(1, true), None);
+        assert_eq!(signal_target(i32::MAX as u32 + 1, false), None);
+        assert_eq!(signal_target(i32::MAX as u32 + 1, true), None);
+        assert_eq!(signal_target(u32::MAX, false), None);
+        assert_eq!(signal_target(u32::MAX, true), None);
+        assert_eq!(signal_target(2, false), Some(2));
+        assert_eq!(signal_target(2, true), Some(-2));
+        assert_eq!(signal_target(i32::MAX as u32, false), Some(i32::MAX));
+        assert_eq!(signal_target(i32::MAX as u32, true), Some(-i32::MAX));
+        // Calling the signalling helper with invalid PIDs is a no-op (should
+        // never panic or deliver SIGHUP to init/our own process group).
+        signal_process(0, hup, false);
+        signal_process(0, hup, true);
+        signal_process(1, hup, false);
+        signal_process(1, hup, true);
+        signal_process(i32::MAX as u32 + 1, hup, false);
+        signal_process(i32::MAX as u32 + 1, hup, true);
+        signal_process(u32::MAX, hup, false);
+        signal_process(u32::MAX, hup, true);
     }
 
     #[test]

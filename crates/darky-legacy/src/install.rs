@@ -754,22 +754,34 @@ pub fn install_full(mut opts: InstallOptions) -> i32 {
 
 /// Helper for the CLI: read all stdin as a single line (used by tests/prompts).
 pub fn read_line_from_stdin() -> String {
-    let mut s = String::new();
-    let mut buf = [0u8; 1];
     let stdin = io::stdin();
-    let mut handle = stdin.lock();
-    while let Ok(n) = handle.read(&mut buf) {
+    read_line_from(stdin.lock())
+}
+
+/// Read bytes up to a newline and decode them as UTF-8. Decoding only after
+/// the full line is buffered prevents multi-byte characters (Persian, emoji)
+/// from being split into individual Latin-1 code points.
+fn read_line_from<R: Read>(mut reader: R) -> String {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 1];
+    while let Ok(n) = reader.read(&mut buf) {
         if n == 0 || buf[0] == b'\n' {
             break;
         }
-        s.push(buf[0] as char);
+        bytes.push(buf[0]);
     }
-    s
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_line_preserves_utf8_persian_and_emoji() {
+        let line = read_line_from("سلام 🦀\nignored".as_bytes());
+        assert_eq!(line, "سلام 🦀");
+    }
 
     #[test]
     fn default_install_leaves_theme_to_the_picker() {

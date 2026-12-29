@@ -7,6 +7,7 @@ on:
   schedule:
     - cron: '0 3 * * 1'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,14 +20,17 @@ jobs:
   fast-gate:
     name: Fast gate (fmt, clippy, test)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
 
       - name: Install native Linux build dependencies
         run: |
@@ -50,12 +54,15 @@ jobs:
   supply-chain:
     name: Supply-chain security (audit + deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           workspaces: ". -> target"
 
@@ -76,9 +83,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           components: miri, rust-src
 
@@ -88,17 +97,17 @@ jobs:
           sudo apt-get install -y clang llvm
 
       - name: Miri (pure-Rust UB and memory safety on darky-term)
-        run: cargo +nightly miri test -p darky-term
+        run: cargo +nightly miri test -p darky-term --locked
 
       - name: AddressSanitizer (darky-core and darky-term)
         env:
           RUSTFLAGS: "-Zsanitizer=address"
         run: |
-          cargo +nightly test --target x86_64-unknown-linux-gnu \
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu \
             -p darky-core -p darky-term
 
       - name: ThreadSanitizer (PTY threads in darky-core)
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
         run: |
-          cargo +nightly test --target x86_64-unknown-linux-gnu -p darky-core
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu -p darky-core

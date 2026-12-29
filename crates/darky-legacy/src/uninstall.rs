@@ -694,9 +694,10 @@ pub fn remove_darky_cli_inner(force_confirm: bool) -> bool {
     if file_has(&autostart, "darky-lightdark.sh") || file_has(&autostart, "darky-theme") {
         let _ = fs::remove_file(&autostart);
     }
-    app::run_quiet("pkill", &["-f", "darky-lightdark.sh"]);
-    // The Rust watcher records its own pid; stop only that process.
-    crate::extras::stop_watcher();
+    // Stop only processes whose command line points at darky-lightdark.sh
+    // itself, then the Rust watcher recorded in its pid file.
+    extras::stop_legacy_watcher();
+    extras::stop_watcher();
 
     // Old shell watcher helpers (the Rust binary replaces them).
     let _ = fs::remove_file(lib.join("darky-lightdark.sh"));
@@ -862,12 +863,19 @@ pub fn remove_darky_configs_inner(force_confirm: bool) -> bool {
 /// skipped. A `config.json.darky-backup` is restored, otherwise the config
 /// directory is removed when empty.
 pub fn remove_darky_terminal(force_confirm: bool) -> bool {
+    remove_darky_terminal_at(
+        &app::home(),
+        &app::config_home().join("darky"),
+        force_confirm,
+    )
+}
+
+fn remove_darky_terminal_at(home: &Path, cfg_dir: &Path, force_confirm: bool) -> bool {
     println!();
     println!("{}━━━ Step 4c: Darky app ━━━{}", app::BOLD, app::RESET);
 
-    let home = app::home();
-    let cfg_dir = app::config_home().join("darky");
     let cfg = cfg_dir.join("config.json");
+    let conf = cfg_dir.join("darky.conf");
     let backup = app::backup_path(&cfg);
     let app_bin = home.join(".local/bin/darky");
     let desktop = home.join(".local/share/applications/darky.desktop");
@@ -875,6 +883,7 @@ pub fn remove_darky_terminal(force_confirm: bool) -> bool {
 
     let mut found = false;
     found |= cfg.is_file();
+    found |= conf.is_file();
     found |= backup.is_file();
     found |= app_bin.exists();
     found |= desktop.is_file();
@@ -893,6 +902,7 @@ pub fn remove_darky_terminal(force_confirm: bool) -> bool {
     }
 
     let _ = fs::remove_file(&cfg);
+    let _ = fs::remove_file(&conf);
     if backup.is_file() {
         if app::copy_file(&backup, &cfg) {
             let _ = fs::remove_file(&backup);
@@ -905,7 +915,7 @@ pub fn remove_darky_terminal(force_confirm: bool) -> bool {
         }
     } else {
         // rmdir semantics: only remove it when nothing else lives there.
-        let _ = fs::remove_dir(&cfg_dir);
+        let _ = fs::remove_dir(cfg_dir);
     }
 
     if app_bin.is_file() && binary_is_darky_app(&app_bin) {
@@ -1289,4 +1299,64 @@ fn extract_uuid(s: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "darky-uninstall-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn remove_darky_terminal_deletes_darky_conf_and_empty_config_dir() {
+        let root = temp_root("conf");
+        let home = root.join("home");
+        let cfg_dir = root.join("config/darky");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.json"), "{}\n").unwrap();
+        fs::write(cfg_dir.join("darky.conf"), "theme blue\n").unwrap();
+
+        assert!(remove_darky_terminal_at(&home, &cfg_dir, true));
+        assert!(!cfg_dir.join("config.json").exists());
+        assert!(!cfg_dir.join("darky.conf").exists());
+        assert!(!cfg_dir.exists(), "config directory should be removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_darky_terminal_restores_config_backup_but_drops_darky_conf() {
+        let root = temp_root("backup");
+        let home = root.join("home");
+        let cfg_dir = root.join("config/darky");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.json"), "{\"theme\":\"red\"}\n").unwrap();
+        fs::write(
+            cfg_dir.join("config.json.darky-backup"),
+            "{\"theme\":\"blue\"}\n",
+        )
+        .unwrap();
+        fs::write(cfg_dir.join("darky.conf"), "theme red\n").unwrap();
+
+        assert!(remove_darky_terminal_at(&home, &cfg_dir, true));
+        assert_eq!(
+            fs::read_to_string(cfg_dir.join("config.json")).unwrap(),
+            "{\"theme\":\"blue\"}\n"
+        );
+        assert!(!cfg_dir.join("config.json.darky-backup").exists());
+        assert!(!cfg_dir.join("darky.conf").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

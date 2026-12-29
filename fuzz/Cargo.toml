@@ -10,6 +10,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
+[dependencies.darky]
+path = "../crates/darky-app"
+default-features = false
+features = ["fuzzing"]
+
 [dependencies.darky-term]
 path = "../crates/darky-term"
 
@@ -17,22 +22,29 @@ path = "../crates/darky-term"
 path = "../crates/darky-render"
 
 [[bin]]
-name = "fuzz_terminal_advance"
-path = "fuzz_targets/fuzz_terminal_advance.rs"
+name = "term_parser"
+path = "fuzz_targets/term_parser.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_inline_graphics"
-path = "fuzz_targets/fuzz_inline_graphics.rs"
+name = "config_parsers"
+path = "fuzz_targets/config_parsers.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_config_parser"
-path = "fuzz_targets/fuzz_config_parser.rs"
+name = "png_and_graphics"
+path = "fuzz_targets/png_and_graphics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "uri_and_osc7"
+path = "fuzz_targets/uri_and_osc7.rs"
 test = false
 doc = false
 bench = false

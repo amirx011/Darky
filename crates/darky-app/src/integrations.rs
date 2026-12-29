@@ -640,11 +640,28 @@ pub fn find_starship() -> Option<PathBuf> {
     find_starship_in(path_env.as_deref(), home.as_deref())
 }
 
+const STARSHIP_VERSION: &str = "1.28.1";
+
 fn starship_release_arch(machine: &str) -> Option<&'static str> {
     match machine.trim() {
         "x86_64" | "amd64" => Some("x86_64-unknown-linux-musl"),
         "aarch64" | "arm64" => Some("aarch64-unknown-linux-musl"),
-        "armv7l" | "armv7" => Some("armv7-unknown-linux-gnueabihf"),
+        "armv7l" | "armv7" => Some("arm-unknown-linux-musleabihf"),
+        _ => None,
+    }
+}
+
+fn starship_release_checksum(machine: &str) -> Option<&'static str> {
+    match starship_release_arch(machine)? {
+        "x86_64-unknown-linux-musl" => {
+            Some("e37c84a07c3ed34da273934c2474380ddac1f1c67a6593051e8a938b04e3e168")
+        }
+        "aarch64-unknown-linux-musl" => {
+            Some("d75976c3c9dc52da148657e7615ac04f7aa93ae0c87e5c67cd938e252812bdb4")
+        }
+        "arm-unknown-linux-musleabihf" => {
+            Some("560a789306e9c4bd8846755c0e4f6a01b0aecfcf55026b1ccd17da1bdc30d5b1")
+        }
         _ => None,
     }
 }
@@ -652,7 +669,7 @@ fn starship_release_arch(machine: &str) -> Option<&'static str> {
 pub fn starship_release_url(machine: &str) -> Option<String> {
     let arch = starship_release_arch(machine)?;
     Some(format!(
-        "https://github.com/starship/starship/releases/latest/download/starship-{arch}.tar.gz"
+        "https://github.com/starship/starship/releases/download/v{STARSHIP_VERSION}/starship-{arch}.tar.gz"
     ))
 }
 
@@ -686,6 +703,14 @@ pub fn verify_starship_archive(archive: &Path, checksum_file: &Path) -> Result<S
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the Starship checksum file is malformed".to_string());
+    }
+    verify_starship_archive_sha256(archive, &expected)
+}
+
+fn verify_starship_archive_sha256(archive: &Path, expected: &str) -> Result<String, String> {
+    let expected = expected.to_ascii_lowercase();
     if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("the Starship checksum file is malformed".to_string());
     }
@@ -759,6 +784,8 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
         .unwrap_or_else(|| std::env::consts::ARCH.to_string());
     let url = starship_release_url(&machine)
         .ok_or_else(|| format!("unsupported architecture for Starship: {machine}"))?;
+    let expected_checksum = starship_release_checksum(&machine)
+        .ok_or_else(|| format!("no pinned Starship checksum for: {machine}"))?;
     let curl = find_in_env("curl").ok_or_else(|| "curl is not installed".to_string())?;
     let tar = find_in_env("tar").ok_or_else(|| "tar is not installed".to_string())?;
     let tmp = private_staging_dir("starship")?;
@@ -777,24 +804,12 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
                 short_error(&output)
             ));
         }
-        let checksum_url = format!("{url}.sha256");
-        let checksum_file = tmp.join("starship.tar.gz.sha256");
-        let output = Command::new(&curl)
-            .args(["-fsSL", "--connect-timeout", "20", "--max-time", "60"])
-            .arg(&checksum_url)
-            .arg("-o")
-            .arg(&checksum_file)
-            .output()
-            .map_err(|err| format!("could not run curl: {err}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "could not download Starship checksum: {}",
-                short_error(&output)
-            ));
-        }
-        let entry = verify_starship_archive(&archive, &checksum_file)?;
+        let entry = verify_starship_archive_sha256(&archive, expected_checksum)?;
+        // The archive was verified to contain exactly one regular top-level
+        // `starship` entry. Avoid GNU-only tar options so BusyBox tar works;
+        // the destination binary is copied with explicit 0755 permissions.
         let output = Command::new(&tar)
-            .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
+            .args(["-xzf"])
             .arg(&archive)
             .arg("-C")
             .arg(&tmp)
@@ -808,7 +823,10 @@ pub fn install_starship_local() -> Result<PathBuf, String> {
             ));
         }
         let binary = tmp.join("starship");
-        if !binary.is_file() {
+        if !fs::symlink_metadata(&binary)
+            .map(|meta| meta.file_type().is_file())
+            .unwrap_or(false)
+        {
             return Err("the Starship archive did not contain a binary".to_string());
         }
         let dest = home.join(".local/bin/starship");
@@ -1217,13 +1235,26 @@ mod tests {
     fn starship_release_url_maps_supported_arches() {
         assert_eq!(
             starship_release_url("x86_64").unwrap(),
-            "https://github.com/starship/starship/releases/latest/download/starship-x86_64-unknown-linux-musl.tar.gz"
+            "https://github.com/starship/starship/releases/download/v1.28.1/starship-x86_64-unknown-linux-musl.tar.gz"
         );
         assert!(starship_release_url("aarch64")
             .unwrap()
             .contains("aarch64-unknown-linux-musl"));
         assert!(starship_release_url("armv7l").is_some());
         assert!(starship_release_url("riscv64").is_none());
+    }
+
+    #[test]
+    fn starship_release_is_pinned_with_sha256_checksums() {
+        for machine in ["x86_64", "aarch64", "armv7l"] {
+            let url = starship_release_url(machine).expect("supported arch");
+            assert!(url.contains("/releases/download/v1.28.1/"), "{url}");
+            assert!(!url.contains("/latest/"), "{url}");
+            let checksum = starship_release_checksum(machine).expect("checksum");
+            assert_eq!(checksum.len(), 64);
+            assert!(checksum.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert!(starship_release_checksum("riscv64").is_none());
     }
 
     #[test]

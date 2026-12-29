@@ -2009,7 +2009,9 @@ impl<'a> FrameBuilder<'a> {
             .graphics
             .placements
             .iter()
-            .filter(|p| p.alt_screen == on_alt && (p.alt_screen || p.abs_row >= oldest))
+            .filter(|p| {
+                !p.hidden && p.alt_screen == on_alt && (p.alt_screen || p.abs_row >= oldest)
+            })
             .collect();
         placements.sort_by_key(|p| p.z_index);
         for placement in placements {
@@ -2838,7 +2840,7 @@ impl<'a> FrameBuilder<'a> {
         let shown = if query.is_empty() {
             msg.palette_placeholder.to_string()
         } else {
-            query.clone()
+            crate::truncate_chars(&query, crate::PALETTE_INPUT_MAX_CHARS).to_string()
         };
         let clip = Some((x + pad, y, x + w - pad, y + h));
         self.text(
@@ -5235,6 +5237,50 @@ mod tests {
         assert!(
             !has_text(&scene.ui_texts, "toast-message"),
             "toast must not leak into ui_texts"
+        );
+    }
+
+    #[test]
+    fn palette_display_truncates_multibyte_query_safely() {
+        let presets = darky_render::presets();
+        let config = Config::defaults(&presets);
+        let theme = darky_render::theme::resolve_theme(&presets, &config.theme, "dark", None)
+            .expect("theme");
+        let mut ui = UiState::default();
+        let long: String = "🦀سلام".repeat(100);
+        let overlays = FrameOverlays {
+            search: None,
+            palette: Some(PaletteOverlay {
+                query: long.clone(),
+                items: vec!["needle-command".to_string()],
+                selected: 0,
+            }),
+            paste_confirm: false,
+            search_matches: &[],
+            search_current: None,
+            split_handles: &[],
+        };
+        let scene = build_test_scene(
+            800.0,
+            600.0,
+            Lang::En,
+            &config,
+            &presets,
+            theme,
+            &mut ui,
+            overlays,
+        );
+        let item = scene
+            .overlay_texts
+            .iter()
+            .find(|item| item.spans.iter().any(|span| span.text.starts_with("🦀سلام")))
+            .expect("palette query text");
+        let shown = &item.spans[0].text;
+        assert_eq!(shown.chars().count(), crate::PALETTE_INPUT_MAX_CHARS);
+        assert!(long.starts_with(shown.as_str()));
+        assert_eq!(
+            shown,
+            crate::truncate_chars(&long, crate::PALETTE_INPUT_MAX_CHARS)
         );
     }
 

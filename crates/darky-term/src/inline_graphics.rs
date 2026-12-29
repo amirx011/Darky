@@ -50,6 +50,9 @@ pub struct Placement {
     pub cursor_moved: bool,
     /// Whether the placement belongs to the alternate screen.
     pub alt_screen: bool,
+    /// Alternate-screen placements that scrolled off the screen stay in the
+    /// table (so id-based deletes/eviction remain consistent) but are not drawn.
+    pub hidden: bool,
 }
 
 #[derive(Default, Debug)]
@@ -142,6 +145,7 @@ impl InlineGraphics {
             None => (body, &[][..]),
         };
         if control_bytes.len() > MAX_CONTROL_BYTES {
+            self.chunk = None;
             let quiet = control_text_quiet(control_bytes);
             let more = control_text_more(control_bytes);
             if more {
@@ -157,6 +161,7 @@ impl InlineGraphics {
                 continue;
             };
             if control.len() >= MAX_CONTROL_ENTRIES {
+                self.chunk = None;
                 let quiet = control_value(&control, "q")
                     .and_then(|v| v.parse::<u8>().ok())
                     .unwrap_or(0);
@@ -591,6 +596,7 @@ impl InlineGraphics {
             z_index,
             cursor_moved,
             alt_screen,
+            hidden: false,
         });
         (effective_cols, effective_rows)
     }
@@ -621,7 +627,8 @@ fn control_text_more(bytes: &[u8]) -> bool {
         .is_some_and(|v| v == 1)
 }
 
-fn decode_raw(
+/// Decode direct RGB/RGBA transmission payloads with dimension/size caps.
+pub fn decode_raw(
     bytes: &[u8],
     format: u32,
     width: Option<&str>,
@@ -649,7 +656,8 @@ fn decode_raw(
     Some((w, h, rgba))
 }
 
-fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// Decode PNG transmission payloads with dimension/size caps.
+pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(bytes),
         png::Limits {

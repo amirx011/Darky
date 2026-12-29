@@ -154,10 +154,49 @@ fn parse_conf_bool(value: &str) -> Option<bool> {
 }
 
 fn strip_conf_comment(line: &str) -> &str {
-    match line.find('#') {
-        Some(index) => line[..index].trim(),
-        None => line.trim(),
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            prev_ws = ch.is_whitespace();
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            prev_ws = false;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            prev_ws = false;
+        } else if ch == '\\' {
+            escaped = true;
+            prev_ws = false;
+        } else if ch == '#' && prev_ws {
+            return line[..index].trim();
+        } else {
+            prev_ws = ch.is_whitespace();
+        }
     }
+    line.trim()
+}
+
+/// Reject config values that could inject extra `darky.conf` lines or embed
+/// terminal control characters. Empty values are handled by each field.
+fn has_control_chars(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+/// Defense in depth for programmatically-constructed `Config` values written
+/// to `darky.conf`: keep each emitted directive on a single line.
+fn conf_value(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Whether the resolved appearance is light for `mode` and the desktop's
@@ -249,7 +288,7 @@ pub fn default_keybindings() -> std::collections::BTreeMap<String, String> {
 }
 
 pub fn is_known_action(action: &str) -> bool {
-    default_keybindings().contains_key(action)
+    KEYBINDING_ACTIONS.contains(&action)
 }
 
 impl Config {
@@ -331,7 +370,7 @@ impl Config {
             cfg.opacity = (v as f32).clamp(0.6, 1.0);
         }
         if let Some(v) = obj.get("fontFamily").and_then(|v| v.as_str()) {
-            if !v.trim().is_empty() {
+            if !v.trim().is_empty() && !has_control_chars(v) {
                 cfg.font_family = v.to_string();
             }
         }
@@ -353,7 +392,9 @@ impl Config {
             cfg.cursor_blink = v;
         }
         if let Some(v) = obj.get("shell").and_then(|v| v.as_str()) {
-            cfg.shell = v.to_string();
+            if !has_control_chars(v) {
+                cfg.shell = v.to_string();
+            }
         }
         if let Some(v) = obj.get("starshipTheme").and_then(|v| v.as_str()) {
             if STARSHIP_THEMES.contains(&v) {
@@ -372,9 +413,12 @@ impl Config {
         if let Some(map) = obj.get("keybindings").and_then(|v| v.as_object()) {
             for (action, value) in map {
                 if let Some(shortcut) = value.as_str() {
-                    if !shortcut.trim().is_empty() && is_known_action(action) {
-                        cfg.keybindings
-                            .insert(action.clone(), shortcut.trim().to_string());
+                    let shortcut = shortcut.trim();
+                    if !shortcut.is_empty()
+                        && !has_control_chars(shortcut)
+                        && is_known_action(action)
+                    {
+                        cfg.keybindings.insert(action.clone(), shortcut.to_string());
                     }
                 }
             }
@@ -482,7 +526,7 @@ impl Config {
                     }
                 }
                 "font_family" | "fontfamily" => {
-                    if !value.is_empty() {
+                    if !value.is_empty() && !has_control_chars(value) {
                         self.font_family = value.to_string();
                     }
                 }
@@ -518,7 +562,9 @@ impl Config {
                     }
                 }
                 "shell" => {
-                    self.shell = value.to_string();
+                    if !has_control_chars(value) {
+                        self.shell = value.to_string();
+                    }
                 }
                 "starship_theme" | "starshiptheme" => {
                     if STARSHIP_THEMES.contains(&value) {
@@ -543,7 +589,10 @@ impl Config {
                 "keybinding" | "bind" => {
                     if let Some((action, shortcut)) = value.split_once(char::is_whitespace) {
                         let shortcut = shortcut.trim();
-                        if !shortcut.is_empty() && is_known_action(action) {
+                        if !shortcut.is_empty()
+                            && !has_control_chars(shortcut)
+                            && is_known_action(action)
+                        {
                             self.keybindings
                                 .insert(action.to_string(), shortcut.to_string());
                         }
@@ -581,39 +630,45 @@ impl Config {
         out.push_str("# This file mirrors ~/.config/darky/config.json. When present it is\n");
         out.push_str("# applied on top of config.json, and the app rewrites it when settings\n");
         out.push_str("# change. Edit it by hand and Darky picks up changes while running.\n\n");
+        let clean = |value: &str| conf_value(value);
         out.push_str("# ── Appearance ───────────────────────────────────────────\n");
         out.push_str("# theme: blue, orange, purple, green, teal, rose\n");
-        out.push_str(&format!("theme {}\n", self.theme));
+        out.push_str(&format!("theme {}\n", clean(&self.theme)));
         out.push_str("# mode: dark, light, system (follow the desktop)\n");
-        out.push_str(&format!("mode {}\n", self.mode));
+        out.push_str(&format!("mode {}\n", clean(&self.mode)));
         out.push_str("# preset: glass, matte, solid, custom\n");
-        out.push_str(&format!("preset {}\n", self.preset));
+        out.push_str(&format!("preset {}\n", clean(&self.preset)));
         out.push_str(&format!("opacity {}\n", num(self.opacity, 2)));
         out.push_str("\n# ── Typography and surface ───────────────────────────────\n");
-        out.push_str(&format!("font_family {}\n", self.font_family));
+        out.push_str(&format!("font_family {}\n", clean(&self.font_family)));
         out.push_str(&format!("font_size {}\n", num(self.font_size, 0)));
         out.push_str(&format!("line_height {}\n", num(self.line_height, 2)));
         out.push_str(&format!("padding {}\n", num(self.padding, 0)));
         out.push_str("\n# ── Cursor ───────────────────────────────────────────────\n");
         out.push_str("# cursor_style: block, bar, underline\n");
-        out.push_str(&format!("cursor_style {}\n", self.cursor_style));
+        out.push_str(&format!("cursor_style {}\n", clean(&self.cursor_style)));
         out.push_str(&format!("cursor_blink {}\n", yes_no(self.cursor_blink)));
         out.push_str("\n# ── Shell, prompt and behaviour ──────────────────────────\n");
         out.push_str("# shell: absolute path, or empty to use $SHELL\n");
-        if self.shell.trim().is_empty() {
+        let shell = clean(&self.shell);
+        if shell.trim().is_empty() {
             out.push_str("shell\n");
         } else {
-            out.push_str(&format!("shell {}\n", self.shell));
+            out.push_str(&format!("shell {shell}\n"));
         }
         out.push_str("# starship_theme: darky-blue ... darky-rose-light\n");
-        out.push_str(&format!("starship_theme {}\n", self.starship_theme));
+        out.push_str(&format!("starship_theme {}\n", clean(&self.starship_theme)));
         out.push_str(&format!("close_on_exit {}\n", yes_no(self.close_on_exit)));
         out.push_str(&format!("confirm_paste {}\n", yes_no(self.confirm_paste)));
         out.push_str(&format!("allow_osc52 {}\n", yes_no(self.allow_osc52)));
         out.push_str("\n# ── Keybindings ──────────────────────────────────────────\n");
         out.push_str("# keybinding <action> <shortcut>; actions are listed in README.md\n");
         for (action, shortcut) in &self.keybindings {
-            out.push_str(&format!("keybinding {action} {shortcut}\n"));
+            out.push_str(&format!(
+                "keybinding {} {}\n",
+                clean(action),
+                clean(shortcut)
+            ));
         }
         out
     }
@@ -763,6 +818,19 @@ mod tests {
         assert!(mode_is_light("system", Some(true)));
         assert!(theme_for_color(&p, "blue-light", false).is_some());
         assert!(theme_for_color(&p, "teal", true).unwrap().light);
+    }
+
+    #[test]
+    fn known_actions_match_default_keybindings() {
+        let defaults = default_keybindings();
+        assert_eq!(KEYBINDING_ACTIONS.len(), defaults.len());
+        for action in KEYBINDING_ACTIONS {
+            assert!(is_known_action(action), "{action} should be known");
+            assert!(defaults.contains_key(action), "{action} missing default");
+        }
+        assert!(!is_known_action(""));
+        assert!(!is_known_action("bogus_action"));
+        assert!(!is_known_action("copy "));
     }
 
     #[test]
@@ -984,5 +1052,47 @@ mod tests {
         shorthand.apply_conf("theme teal-light # comment\n", &p);
         assert_eq!(shorthand.theme, "teal");
         assert_eq!(shorthand.mode, "light");
+    }
+
+    #[test]
+    fn json_newlines_cannot_inject_conf_directives() {
+        let p = presets();
+        let cfg = Config::from_json(
+            r#"{
+                "shell": "/bin/bash\nallow_osc52 yes",
+                "fontFamily": "Mono\r\nallow_osc52 yes",
+                "keybindings": {"copy": "Ctrl+Shift+#\nallow_osc52 yes"}
+            }"#,
+            &p,
+        );
+        assert_eq!(cfg.shell, "");
+        assert_eq!(cfg.font_family, p.defaults.font_family);
+        assert_eq!(cfg.keybindings["copy"], "Ctrl+Shift+C");
+        let conf = cfg.to_conf();
+        assert!(!conf.contains("allow_osc52 yes"), "{conf}");
+        let mut reloaded = Config::defaults(&p);
+        reloaded.apply_conf(&conf, &p);
+        assert!(!reloaded.allow_osc52);
+    }
+
+    #[test]
+    fn hash_shortcuts_survive_conf_roundtrip_and_apply_conf_rejects_controls() {
+        let p = presets();
+        let mut cfg = Config::defaults(&p);
+        cfg.keybindings.insert("copy".into(), "Ctrl+Shift+#".into());
+        let conf = cfg.to_conf();
+        assert!(conf.contains("keybinding copy Ctrl+Shift+#"), "{conf}");
+        let mut parsed = Config::defaults(&p);
+        parsed.apply_conf(&conf, &p);
+        assert_eq!(parsed.keybindings["copy"], "Ctrl+Shift+#");
+        // A component of a shortcut may contain `#` without starting a comment.
+        let mut direct = Config::defaults(&p);
+        direct.apply_conf("keybinding copy Ctrl+# # trailing comment\n", &p);
+        assert_eq!(direct.keybindings["copy"], "Ctrl+#");
+        // Control characters in values are rejected rather than embedded.
+        let mut controls = Config::defaults(&p);
+        controls.apply_conf("font_family Bad\x1bName\nshell /bin/sh\x07\n", &p);
+        assert_eq!(controls.font_family, p.defaults.font_family);
+        assert_eq!(controls.shell, "");
     }
 }

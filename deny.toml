@@ -1,3 +1,8 @@
+[advisories]
+version = 2
+yanked = "deny"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+
 [licenses]
 # Only permissive licences are allowed for dependencies. Dependencies that
 # offer a choice (for example `MIT OR Apache-2.0 OR LGPL-2.1-or-later`) pass
@@ -40,7 +45,7 @@ allow = ["GPL-3.0-or-later"]
 name = "darky-term"
 
 [bans]
-multiple-versions = "allow"
+multiple-versions = "warn"
 wildcards = "deny"
 
 [sources]
