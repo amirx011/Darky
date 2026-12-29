@@ -689,7 +689,8 @@ fn load_aurorae_icon(path: &Path) -> Option<SourceIcon> {
         resources_dir: path.parent().map(Path::to_path_buf),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_str(&text, &options).ok()?;
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_str(&text, &options, &resolvers).ok()?;
     let is_sprite = AURORAE_SPRITE_IDS
         .iter()
         .any(|id| tree.node_by_id(id).is_some());
@@ -770,7 +771,8 @@ fn rasterize_svg(
         resources_dir: resources_dir.map(Path::to_path_buf),
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_str(svg, &options, &resolvers).ok()?;
     let original = tree.size();
     let w = original.width();
     let h = original.height();

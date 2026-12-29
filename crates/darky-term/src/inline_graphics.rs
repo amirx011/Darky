@@ -682,10 +682,11 @@ pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             return None;
         }
     }
-    if reader.output_buffer_size() > MAX_IMAGE_BYTES {
+    let output_size = reader.output_buffer_size()?;
+    if output_size > MAX_IMAGE_BYTES {
         return None;
     }
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let mut buf = vec![0; output_size];
     let info = reader.next_frame(&mut buf).ok()?;
     let data = &buf[..info.buffer_size()];
     let pixels = (info.width as usize).checked_mul(info.height as usize)?;
